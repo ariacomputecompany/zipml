@@ -381,6 +381,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             response = json.loads(response_path.read_text(encoding="utf-8"))
             self.assertTrue(response["success"])
             self.assertIn("status", response["payload"])
+            self.assertFalse(request_path.exists())
 
     def test_preference_session_runs_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

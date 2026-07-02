@@ -320,9 +320,11 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
         samples_per_window: 2,
     };
 
+    let responder_requests_dir = requests_dir.clone();
+    let responder_responses_dir = responses_dir.clone();
     let responder = thread::spawn(move || {
         let request_path = loop {
-            let mut entries = fs::read_dir(&requests_dir)
+            let mut entries = fs::read_dir(&responder_requests_dir)
                 .expect("read request dir")
                 .filter_map(Result::ok)
                 .collect::<Vec<_>>();
@@ -356,7 +358,7 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
             error: None,
         };
         fs::write(
-            responses_dir.join(format!("{}.json", request.request_id)),
+            responder_responses_dir.join(format!("{}.json", request.request_id)),
             serde_json::to_vec_pretty(&response).expect("response bytes"),
         )
         .expect("write response");
@@ -366,6 +368,14 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
     let session = backend.start_session(&request).expect("start session");
     assert_eq!(session.backend_name, "pytorch_sft");
     responder.join().expect("responder");
+    assert!(fs::read_dir(&requests_dir)
+        .expect("requests dir after rpc")
+        .next()
+        .is_none());
+    assert!(fs::read_dir(&responses_dir)
+        .expect("responses dir after rpc")
+        .next()
+        .is_none());
 }
 
 #[test]

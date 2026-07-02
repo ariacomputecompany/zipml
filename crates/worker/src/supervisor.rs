@@ -412,15 +412,34 @@ impl WorkerSupervisor {
         loop {
             if response_path.exists() {
                 let response: TrainerWorkerRpcResponse = self.home.read_json(&response_path)?;
+                cleanup_rpc_transport_files(&request_path, &response_path)?;
                 return Ok(response);
             }
             if std::time::Instant::now() >= deadline {
+                cleanup_rpc_transport_files(&request_path, &response_path)?;
                 return Err(WorkerRuntimeError::InvalidState(format!(
                     "trainer rpc timed out for worker {worker_id}"
                 )));
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+fn cleanup_rpc_transport_files(
+    request_path: &std::path::Path,
+    response_path: &std::path::Path,
+) -> Result<(), WorkerRuntimeError> {
+    remove_file_if_exists(request_path)?;
+    remove_file_if_exists(response_path)?;
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &std::path::Path) -> Result<(), WorkerRuntimeError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(WorkerRuntimeError::Io(error)),
     }
 }
 
@@ -806,6 +825,22 @@ mod tests {
             health.status.as_str(),
             "ready" | "degraded_missing_torch"
         ));
+        assert!(fs::read_dir(
+            supervisor
+                .home
+                .worker_requests_dir(&supervisor.node.node_id, "worker-pytorch")
+        )
+        .expect("requests dir after health rpc")
+        .next()
+        .is_none());
+        assert!(fs::read_dir(
+            supervisor
+                .home
+                .worker_responses_dir(&supervisor.node.node_id, "worker-pytorch")
+        )
+        .expect("responses dir after health rpc")
+        .next()
+        .is_none());
 
         supervisor
             .trainer_rpc(

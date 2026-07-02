@@ -7,7 +7,7 @@ use shared::{
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -689,9 +689,10 @@ impl PytorchRlTrainerBackend {
         let deadline = std::time::Instant::now() + self.control_plane.timeout;
         while std::time::Instant::now() < deadline {
             if response_path.exists() {
+                let response_body = fs::read_to_string(&response_path).map_err(io_error)?;
+                cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
                 let response: TrainerWorkerRpcResponse =
-                    serde_json::from_str(&fs::read_to_string(&response_path).map_err(io_error)?)
-                        .map_err(json_error)?;
+                    serde_json::from_str(&response_body).map_err(json_error)?;
                 if !response.success {
                     let message = response
                         .error
@@ -707,10 +708,26 @@ impl PytorchRlTrainerBackend {
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
+
         Err(RlRuntimeError::Backend(format!(
             "trainer worker request timed out after {:?}",
             self.control_plane.timeout
         )))
+    }
+}
+
+fn cleanup_rpc_transport_files(request_path: &Path, response_path: &Path) -> std::io::Result<()> {
+    remove_file_if_exists(request_path)?;
+    remove_file_if_exists(response_path)?;
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1585,9 +1602,11 @@ mod tests {
         )
         .expect("backend");
 
+        let responder_requests_dir = requests_dir.clone();
+        let responder_responses_dir = responses_dir.clone();
         let responder = thread::spawn(move || {
             let request_path = loop {
-                let mut entries = fs::read_dir(&requests_dir)
+                let mut entries = fs::read_dir(&responder_requests_dir)
                     .expect("read request dir")
                     .filter_map(Result::ok)
                     .collect::<Vec<_>>();
@@ -1620,7 +1639,7 @@ mod tests {
                 error: None,
             };
             fs::write(
-                responses_dir.join(format!("{}.json", request.request_id)),
+                responder_responses_dir.join(format!("{}.json", request.request_id)),
                 serde_json::to_vec_pretty(&response).expect("response bytes"),
             )
             .expect("write response");
@@ -1634,6 +1653,14 @@ mod tests {
             .expect("start session");
         assert_eq!(session.backend_name, "pytorch_rl");
         responder.join().expect("responder");
+        assert!(fs::read_dir(&requests_dir)
+            .expect("requests dir after rpc")
+            .next()
+            .is_none());
+        assert!(fs::read_dir(&responses_dir)
+            .expect("responses dir after rpc")
+            .next()
+            .is_none());
     }
 
     #[test]

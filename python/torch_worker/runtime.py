@@ -204,6 +204,7 @@ class TrainerWorkerRuntime:
             )
             response = self.dispatch_request(request)
             atomic_json_write(response_path, response.to_json())
+            request_path.unlink(missing_ok=True)
 
     def handle_request(self, request: JsonDict) -> JsonDict:
         return self.dispatch_request(WorkerRpcRequest.from_json(request)).to_json()

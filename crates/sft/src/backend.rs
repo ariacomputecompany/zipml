@@ -820,14 +820,15 @@ impl PytorchSftTrainerBackend {
             method,
             payload: serde_json::to_value(payload).map_err(json_error)?,
         };
-        write_json(request_path, &request)?;
+        write_json(request_path.clone(), &request)?;
 
         let deadline = std::time::Instant::now() + self.control_plane.timeout;
         while std::time::Instant::now() < deadline {
             if response_path.exists() {
+                let response_body = fs::read_to_string(&response_path).map_err(io_error)?;
+                cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
                 let response: TrainerWorkerRpcResponse =
-                    serde_json::from_str(&fs::read_to_string(&response_path).map_err(io_error)?)
-                        .map_err(json_error)?;
+                    serde_json::from_str(&response_body).map_err(json_error)?;
                 if !response.success {
                     let message = response
                         .error
@@ -842,6 +843,8 @@ impl PytorchSftTrainerBackend {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+
+        cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
 
         Err(SftRuntimeError::Backend(format!(
             "trainer worker request timed out after {:?}",
@@ -1068,6 +1071,20 @@ fn empty_gradients_for_state(vocab_size: usize, state: &TrainerState) -> Gradien
             adapter_left: None,
             adapter_right: None,
         },
+    }
+}
+
+fn cleanup_rpc_transport_files(request_path: &Path, response_path: &Path) -> std::io::Result<()> {
+    remove_file_if_exists(request_path)?;
+    remove_file_if_exists(response_path)?;
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
