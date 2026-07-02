@@ -15,8 +15,3 @@
 ## Engineer 10
 
 - add host-backed runtime tests for large fanout, vectorized throughput, and environment crash handling
-
-## Engineer 15
-
-- extend peer allow/block enforcement into transport admission and remaining runtime connectivity orchestration
-- extend sensitive action audit logging across artifact and remaining connectivity flows

@@ -1,8 +1,15 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::runtime::TransportCapabilityTier;
+use crate::{
+    authorize_runtime_request, AuthorizationDeniedReason, AuthorizationRequest,
+    AuthorizationStatus, RoleKind, RuntimeSecuritySnapshot, SensitiveActionAuditEvent,
+    SensitiveActionKind, WorkloadKind,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +64,7 @@ pub enum TransportAdmissionRejectionReason {
     PayloadTooLarge,
     NoViablePath,
     TrafficClassNotConfigured,
+    PeerBlocked,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -362,6 +370,49 @@ impl TransportPolicy {
         envelope: &TransportEnvelope,
         peer: &TransportPeerCapabilities,
     ) -> TransportAdmissionDecision {
+        self.admit_with_security(direction, occupancy, envelope, peer, None)
+    }
+
+    pub fn admit_with_security(
+        &self,
+        direction: TransportQueueDirection,
+        occupancy: &TransportQueueOccupancy,
+        envelope: &TransportEnvelope,
+        peer: &TransportPeerCapabilities,
+        security: Option<&TransportSecurityContext>,
+    ) -> TransportAdmissionDecision {
+        if let Some(security) = security {
+            let decision = security
+                .authorize_peer_connect(&envelope.source_device_id, &envelope.target_device_id);
+            let audit = security.audit_peer_connect(
+                &envelope.source_device_id,
+                &envelope.target_device_id,
+                &decision,
+            );
+            if decision.status == AuthorizationStatus::Denied {
+                return TransportAdmissionDecision::rejected_with_audit(
+                    TransportAdmissionRejectionReason::PeerBlocked,
+                    audit,
+                    decision
+                        .denied_reason
+                        .unwrap_or(AuthorizationDeniedReason::PeerBlocked),
+                );
+            }
+            let mut admission = self.admit_without_security(direction, occupancy, envelope, peer);
+            admission.security_audits.push(audit);
+            return admission;
+        }
+
+        self.admit_without_security(direction, occupancy, envelope, peer)
+    }
+
+    fn admit_without_security(
+        &self,
+        direction: TransportQueueDirection,
+        occupancy: &TransportQueueOccupancy,
+        envelope: &TransportEnvelope,
+        peer: &TransportPeerCapabilities,
+    ) -> TransportAdmissionDecision {
         let class = match self.class_policy(envelope.traffic_class) {
             Some(class) => class,
             None => {
@@ -401,6 +452,8 @@ impl TransportPolicy {
                 admitted: true,
                 rejection_reason: None,
                 selected_path: Some(selection),
+                security_denied_reason: None,
+                security_audits: Vec::new(),
             },
             Err(reason) => TransportAdmissionDecision::rejected(reason),
         }
@@ -563,6 +616,10 @@ pub struct TransportAdmissionDecision {
     pub rejection_reason: Option<TransportAdmissionRejectionReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_path: Option<TransportPathSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_denied_reason: Option<AuthorizationDeniedReason>,
+    #[serde(default)]
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl TransportAdmissionDecision {
@@ -571,6 +628,102 @@ impl TransportAdmissionDecision {
             admitted: false,
             rejection_reason: Some(reason),
             selected_path: None,
+            security_denied_reason: None,
+            security_audits: Vec::new(),
+        }
+    }
+
+    fn rejected_with_audit(
+        reason: TransportAdmissionRejectionReason,
+        audit: SensitiveActionAuditEvent,
+        denied_reason: AuthorizationDeniedReason,
+    ) -> Self {
+        Self {
+            admitted: false,
+            rejection_reason: Some(reason),
+            selected_path: None,
+            security_denied_reason: Some(denied_reason),
+            security_audits: vec![audit],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransportSecurityContext {
+    pub network_id: String,
+    pub role: RoleKind,
+    pub workload_kind: WorkloadKind,
+    pub snapshots: Vec<TransportWorkerSecurity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransportWorkerSecurity {
+    pub device_id: String,
+    pub snapshot: RuntimeSecuritySnapshot,
+}
+
+impl TransportSecurityContext {
+    fn authorize_peer_connect(
+        &self,
+        source_device_id: &str,
+        target_device_id: &str,
+    ) -> crate::AuthorizationDecision {
+        let Some(snapshot) = self
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.device_id == source_device_id)
+            .map(|snapshot| &snapshot.snapshot)
+        else {
+            return crate::AuthorizationDecision {
+                request_id: format!("{source_device_id}-connect-{target_device_id}"),
+                status: AuthorizationStatus::Denied,
+                denied_reason: Some(AuthorizationDeniedReason::AttestationExpired),
+                policy_ids: Vec::new(),
+                audit_required: true,
+                expires_at: None,
+            };
+        };
+        authorize_runtime_request(
+            snapshot,
+            &AuthorizationRequest {
+                request_id: format!("{source_device_id}-connect-{target_device_id}"),
+                network_id: self.network_id.clone(),
+                principal_device_id: Some(source_device_id.to_string()),
+                principal_user_id: None,
+                action: SensitiveActionKind::ConnectPeer,
+                role: Some(self.role),
+                workload_kind: Some(self.workload_kind),
+                resource_kind: None,
+                resource_id: None,
+                target_device_id: Some(target_device_id.to_string()),
+            },
+        )
+    }
+
+    fn audit_peer_connect(
+        &self,
+        source_device_id: &str,
+        target_device_id: &str,
+        decision: &crate::AuthorizationDecision,
+    ) -> SensitiveActionAuditEvent {
+        SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", decision.request_id),
+            network_id: self.network_id.clone(),
+            action: SensitiveActionKind::ConnectPeer,
+            status: decision.status,
+            principal_device_id: Some(source_device_id.to_string()),
+            principal_user_id: None,
+            role: Some(self.role),
+            workload_kind: Some(self.workload_kind),
+            resource_kind: None,
+            resource_id: None,
+            target_device_id: Some(target_device_id.to_string()),
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339(),
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
         }
     }
 }
@@ -637,9 +790,16 @@ pub struct TransportDataplaneStatus {
     pub peer_paths: Vec<TransportPeerPathStatus>,
 }
 
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{RolePermissionPolicyRecord, WorkerTrustRecord};
 
     #[test]
     fn transport_policy_validates_complete_class_coverage() {
@@ -746,6 +906,83 @@ mod tests {
         assert_eq!(allocations[0].granted_bytes_per_sec, 8 * 1024 * 1024);
         assert!(allocations[1].granted_bytes_per_sec >= 96 * 1024 * 1024);
         assert!(allocations[2].granted_bytes_per_sec >= 24 * 1024 * 1024);
+    }
+
+    #[test]
+    fn transport_admission_rejects_blocked_peer_connectivity_with_audit() {
+        let policy = TransportPolicy::default();
+        let peer = TransportPeerCapabilities {
+            device_id: "device-2".to_string(),
+            supports_direct_quic: true,
+            supports_direct_tcp: true,
+            supports_relay: true,
+            max_payload_bytes: 8 * 1024 * 1024,
+        };
+        let occupancy = TransportQueueOccupancy { items: 0, bytes: 0 };
+        let regular = TransportEnvelope {
+            traffic_class: TransportTrafficClass::Rollout,
+            payload_bytes: 1024,
+            source_device_id: "device-1".to_string(),
+            target_device_id: "device-2".to_string(),
+        };
+        let security = TransportSecurityContext {
+            network_id: "net-1".to_string(),
+            role: RoleKind::Actor,
+            workload_kind: WorkloadKind::RlRollout,
+            snapshots: vec![TransportWorkerSecurity {
+                device_id: "device-1".to_string(),
+                snapshot: RuntimeSecuritySnapshot {
+                    worker_trust: Some(WorkerTrustRecord {
+                        device_id: "device-1".to_string(),
+                        network_id: "net-1".to_string(),
+                        pool_id: Some("pool-a".to_string()),
+                        trust_tier: "privileged".to_string(),
+                        attestation_mode: "signed_heartbeat".to_string(),
+                        allow_public_peering: false,
+                        allow_untrusted_artifact_write: false,
+                        allowed_roles: vec!["actor".to_string()],
+                        allowed_workloads: vec!["rl_rollout".to_string()],
+                        verified_at: "2026-07-01T00:00:00Z".to_string(),
+                        expires_at: None,
+                    }),
+                    role_policies: vec![RolePermissionPolicyRecord {
+                        rule_id: "actor-role".to_string(),
+                        network_id: "net-1".to_string(),
+                        role: "actor".to_string(),
+                        allowed_capabilities: vec!["manage_peers".to_string()],
+                        required_trust_tier: "standard".to_string(),
+                        allowed_workloads: vec!["rl_rollout".to_string()],
+                        allow_cross_pool_claims: false,
+                        updated_at: "2026-07-01T00:00:00Z".to_string(),
+                    }],
+                    artifact_policies: Vec::new(),
+                    peer_policies: Vec::new(),
+                },
+            }],
+        };
+
+        let decision = policy.admit_with_security(
+            TransportQueueDirection::Egress,
+            &occupancy,
+            &regular,
+            &peer,
+            Some(&security),
+        );
+
+        assert!(!decision.admitted);
+        assert_eq!(
+            decision.rejection_reason,
+            Some(TransportAdmissionRejectionReason::PeerBlocked)
+        );
+        assert_eq!(
+            decision.security_denied_reason,
+            Some(AuthorizationDeniedReason::PeerBlocked)
+        );
+        assert_eq!(decision.security_audits.len(), 1);
+        assert_eq!(
+            decision.security_audits[0].action,
+            SensitiveActionKind::ConnectPeer
+        );
     }
 
     #[test]
