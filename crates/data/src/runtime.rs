@@ -1,15 +1,17 @@
 use shared::{
-    CorpusSourceKind, CorpusSourceRecord, CorpusTransformKind, CurriculumSnapshotRecord,
-    CurriculumStageRecord, CurriculumStrategy, DatasetLineageRecordRow, HardNegativeRecordRow,
+    CorpusSourceKind, CorpusSourceRecord, CorpusTransformKind, CounterexampleKind,
+    CounterexamplePairRecord, CurriculumSnapshotRecord, CurriculumStageRecord, CurriculumStrategy,
+    DatasetLineageRecordRow, DatasetVersionSnapshotRecord, HardNegativeRecordRow,
     HardNegativeViolationKind, NormalizedTrajectoryRecord, TeacherOrchestrationRunRecord,
-    TrajectoryQualityLabel,
+    TrajectoryQualityLabel, WorkloadKind,
 };
 
 use crate::backend::{CorpusCatalog, InMemoryCorpusCatalog};
 use crate::types::{
-    CurriculumBuildReport, CurriculumBuildRequest, DataRuntimeError, HardNegativeMiningPolicy,
-    IngestionReport, RawTrajectory, RepositoryExample, RepositoryIngestionRequest,
-    TeacherOrchestrationSpec, TrajectoryIngestionRequest,
+    CurriculumBuildReport, CurriculumBuildRequest, DataRuntimeError, DatasetVersionReport,
+    DatasetVersionRequest, HardNegativeMiningPolicy, IngestionReport, RawTrajectory,
+    RepositoryExample, RepositoryIngestionRequest, SyntheticCorpusGenerationReport,
+    SyntheticCorpusGenerationRequest, TeacherOrchestrationSpec, TrajectoryIngestionRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -63,6 +65,13 @@ where
                 actual: request.source_kind,
             });
         }
+        validate_source_metadata(
+            &request.source_id,
+            request.source_kind,
+            &request.source_uri,
+            &request.license_label,
+            &request.attribution,
+        )?;
 
         let source = build_source_record(
             &request.source_id,
@@ -80,7 +89,7 @@ where
             .examples
             .iter()
             .map(|example| normalize_repository_example(example, &source, &request.created_at))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let lineage: Vec<_> = trajectories
             .iter()
             .map(|trajectory| {
@@ -92,6 +101,8 @@ where
             &self.hard_negative_policy,
             &request.created_at,
         );
+        let counterexamples =
+            mine_counterexamples(&trajectories, &hard_negatives, &request.created_at);
 
         for trajectory in &trajectories {
             self.catalog.upsert_trajectory(trajectory.clone());
@@ -101,6 +112,9 @@ where
         }
         for record in &hard_negatives {
             self.catalog.upsert_hard_negative(record.clone());
+        }
+        for record in &counterexamples {
+            self.catalog.upsert_counterexample(record.clone());
         }
 
         Ok(IngestionReport {
@@ -112,6 +126,10 @@ where
             hard_negative_ids: hard_negatives
                 .into_iter()
                 .map(|record| record.hard_negative_id)
+                .collect(),
+            counterexample_ids: counterexamples
+                .into_iter()
+                .map(|record| record.counterexample_id)
                 .collect(),
             teacher_run_id: None,
         })
@@ -143,6 +161,13 @@ where
                 });
             }
         }
+        validate_source_metadata(
+            &request.source_id,
+            request.source_kind,
+            &request.source_uri,
+            &request.license_label,
+            &request.attribution,
+        )?;
 
         let source = build_source_record(
             &request.source_id,
@@ -183,7 +208,7 @@ where
             .trajectories
             .iter()
             .map(|trajectory| normalize_raw_trajectory(trajectory, &source, &request.created_at))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let lineage: Vec<_> = trajectories
             .iter()
             .map(|trajectory| {
@@ -201,6 +226,8 @@ where
             &self.hard_negative_policy,
             &request.created_at,
         );
+        let counterexamples =
+            mine_counterexamples(&trajectories, &hard_negatives, &request.created_at);
 
         for trajectory in &trajectories {
             self.catalog.upsert_trajectory(trajectory.clone());
@@ -210,6 +237,9 @@ where
         }
         for record in &hard_negatives {
             self.catalog.upsert_hard_negative(record.clone());
+        }
+        for record in &counterexamples {
+            self.catalog.upsert_counterexample(record.clone());
         }
 
         Ok(IngestionReport {
@@ -222,7 +252,39 @@ where
                 .into_iter()
                 .map(|record| record.hard_negative_id)
                 .collect(),
+            counterexample_ids: counterexamples
+                .into_iter()
+                .map(|record| record.counterexample_id)
+                .collect(),
             teacher_run_id: teacher_run.map(|record| record.teacher_run_id),
+        })
+    }
+
+    pub fn generate_synthetic_corpus(
+        &mut self,
+        request: SyntheticCorpusGenerationRequest,
+    ) -> Result<SyntheticCorpusGenerationReport, DataRuntimeError> {
+        let ingestion = self.ingest_trajectories(TrajectoryIngestionRequest {
+            source_id: request.source_id,
+            dataset_id: request.dataset_id.clone(),
+            source_kind: CorpusSourceKind::SyntheticTrajectory,
+            source_uri: request.source_uri,
+            source_revision: request.source_revision,
+            license_label: request.license_label,
+            attribution: request.attribution,
+            teacher: Some(request.teacher),
+            trajectories: request.trajectories,
+            created_at: request.created_at.clone(),
+        })?;
+        let dataset_version = self.publish_dataset_version(DatasetVersionRequest {
+            dataset_version_id: request.dataset_version_id,
+            dataset_id: request.dataset_id,
+            workload_kind: request.workload_kind,
+            created_at: request.created_at,
+        })?;
+        Ok(SyntheticCorpusGenerationReport {
+            ingestion,
+            dataset_version,
         })
     }
 
@@ -333,6 +395,118 @@ where
             trajectory_ids,
         })
     }
+
+    pub fn publish_dataset_version(
+        &mut self,
+        request: DatasetVersionRequest,
+    ) -> Result<DatasetVersionReport, DataRuntimeError> {
+        let mut trajectories: Vec<_> = self
+            .catalog
+            .as_ref()
+            .trajectories
+            .iter()
+            .filter(|trajectory| trajectory.dataset_id == request.dataset_id)
+            .cloned()
+            .collect();
+        if trajectories.is_empty() {
+            return Err(DataRuntimeError::EmptyDatasetVersion {
+                dataset_id: request.dataset_id,
+            });
+        }
+        trajectories.sort_by(|left, right| left.trajectory_id.cmp(&right.trajectory_id));
+
+        let mut sources: Vec<_> = self
+            .catalog
+            .as_ref()
+            .sources
+            .iter()
+            .filter(|source| source.dataset_id == request.dataset_id)
+            .cloned()
+            .collect();
+        sources.sort_by(|left, right| left.source_id.cmp(&right.source_id));
+
+        let mut teacher_runs: Vec<_> = self
+            .catalog
+            .as_ref()
+            .teacher_runs
+            .iter()
+            .filter(|run| run.dataset_id == request.dataset_id)
+            .cloned()
+            .collect();
+        teacher_runs.sort_by(|left, right| left.teacher_run_id.cmp(&right.teacher_run_id));
+
+        let mut hard_negative_ids: Vec<_> = self
+            .catalog
+            .as_ref()
+            .hard_negatives
+            .iter()
+            .filter(|record| record.dataset_id == request.dataset_id)
+            .map(|record| record.hard_negative_id.clone())
+            .collect();
+        hard_negative_ids.sort();
+
+        let mut counterexample_ids: Vec<_> = self
+            .catalog
+            .as_ref()
+            .counterexamples
+            .iter()
+            .filter(|record| record.dataset_id == request.dataset_id)
+            .map(|record| record.counterexample_id.clone())
+            .collect();
+        counterexample_ids.sort();
+
+        let source_ids: Vec<_> = sources
+            .iter()
+            .map(|source| source.source_id.clone())
+            .collect();
+        let teacher_run_ids: Vec<_> = teacher_runs
+            .iter()
+            .map(|run| run.teacher_run_id.clone())
+            .collect();
+        let trajectory_ids: Vec<_> = trajectories
+            .iter()
+            .map(|trajectory| trajectory.trajectory_id.clone())
+            .collect();
+        let sample_count = trajectory_ids.len() as u64;
+        let token_count = trajectories
+            .iter()
+            .map(|trajectory| trajectory.token_count)
+            .sum();
+        let content_hash = stable_hash(
+            std::iter::once(request.dataset_id.as_str())
+                .chain(std::iter::once(workload_kind_label(request.workload_kind)))
+                .chain(source_ids.iter().map(|value| value.as_str()))
+                .chain(teacher_run_ids.iter().map(|value| value.as_str()))
+                .chain(trajectory_ids.iter().map(|value| value.as_str()))
+                .chain(hard_negative_ids.iter().map(|value| value.as_str()))
+                .chain(counterexample_ids.iter().map(|value| value.as_str())),
+        );
+
+        self.catalog
+            .upsert_dataset_version(DatasetVersionSnapshotRecord {
+                dataset_version_id: request.dataset_version_id.clone(),
+                dataset_id: request.dataset_id.clone(),
+                workload_kind: request.workload_kind,
+                source_ids,
+                teacher_run_ids,
+                trajectory_ids: trajectory_ids.clone(),
+                hard_negative_ids: hard_negative_ids.clone(),
+                counterexample_ids: counterexample_ids.clone(),
+                sample_count,
+                token_count,
+                content_hash: content_hash.clone(),
+                created_at: request.created_at,
+            });
+
+        Ok(DatasetVersionReport {
+            dataset_version_id: request.dataset_version_id,
+            dataset_id: request.dataset_id,
+            trajectory_ids,
+            hard_negative_ids,
+            counterexample_ids,
+            content_hash,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +540,26 @@ fn build_source_record(
     }
 }
 
+fn validate_source_metadata(
+    source_id: &str,
+    source_kind: CorpusSourceKind,
+    source_uri: &str,
+    license_label: &str,
+    attribution: &str,
+) -> Result<(), DataRuntimeError> {
+    if license_label.trim().is_empty() || attribution.trim().is_empty() {
+        return Err(DataRuntimeError::MissingAttribution {
+            source_id: source_id.to_string(),
+        });
+    }
+    if source_kind == CorpusSourceKind::PublicRepository && !source_uri.starts_with("https://") {
+        return Err(DataRuntimeError::InvalidPublicRepositoryUri {
+            source_id: source_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn build_teacher_run(
     teacher: &TeacherOrchestrationSpec,
     source: &CorpusSourceRecord,
@@ -392,8 +586,15 @@ fn normalize_repository_example(
     example: &RepositoryExample,
     source: &CorpusSourceRecord,
     created_at: &str,
-) -> NormalizedTrajectoryRecord {
-    let quality_label = if example.failure_tags.is_empty() {
+) -> Result<NormalizedTrajectoryRecord, DataRuntimeError> {
+    let changed_paths = normalize_changed_paths(&example.changed_paths);
+    if changed_paths.is_empty() {
+        return Err(DataRuntimeError::InvalidChangedPaths {
+            sample_id: example.sample_id.clone(),
+        });
+    }
+    let failure_tags = normalize_failure_tags(&example.failure_tags);
+    let quality_label = if failure_tags.is_empty() {
         TrajectoryQualityLabel::Canonical
     } else {
         TrajectoryQualityLabel::HardNegative
@@ -401,52 +602,63 @@ fn normalize_repository_example(
     let difficulty_score = example.difficulty_hint.unwrap_or_else(|| {
         ((example.token_count / 64) as u32)
             .saturating_add(example.tool_call_count.saturating_mul(7))
-            .saturating_add((example.changed_paths.len() as u32).saturating_mul(3))
-            .saturating_add((example.failure_tags.len() as u32).saturating_mul(5))
+            .saturating_add((changed_paths.len() as u32).saturating_mul(3))
+            .saturating_add((failure_tags.len() as u32).saturating_mul(5))
             .min(100)
     });
     let lineage_id = format!("lineage:{}:{}", source.source_id, example.sample_id);
+    let changed_path_digest = changed_paths.join(",");
 
-    NormalizedTrajectoryRecord {
+    Ok(NormalizedTrajectoryRecord {
         trajectory_id: format!("traj:{}:{}", source.source_id, example.sample_id),
         dataset_id: source.dataset_id.clone(),
         source_id: source.source_id.clone(),
         source_kind: source.source_kind,
         quality_label,
-        task_category: example.task_category.clone(),
-        language: example.language.clone(),
+        task_category: normalize_label(&example.task_category),
+        language: normalize_label(&example.language),
         turn_count: 2,
         tool_call_count: example.tool_call_count,
         token_count: example.token_count,
         difficulty_score,
-        failure_tags: example.failure_tags.clone(),
+        failure_tags,
         lineage_id,
         content_hash: stable_hash([
             source.source_id.as_str(),
             example.sample_id.as_str(),
-            example.instruction.as_str(),
-            example.response.as_str(),
+            example.instruction.trim(),
+            example.response.trim(),
+            changed_path_digest.as_str(),
         ]),
         storage_uri: format!("{}#{}", source.source_uri, example.sample_id),
         created_at: created_at.to_string(),
-    }
+    })
 }
 
 fn normalize_raw_trajectory(
     trajectory: &RawTrajectory,
     source: &CorpusSourceRecord,
     created_at: &str,
-) -> NormalizedTrajectoryRecord {
-    let tool_call_count = trajectory.tool_call_count.unwrap_or_else(|| {
-        trajectory
-            .turns
-            .iter()
-            .filter(|turn| turn.tool_name.is_some())
-            .count() as u32
-    });
-    let token_count = trajectory_token_count(trajectory);
+) -> Result<NormalizedTrajectoryRecord, DataRuntimeError> {
+    let turns: Vec<_> = trajectory
+        .turns
+        .iter()
+        .filter(|turn| !turn.content.trim().is_empty())
+        .collect();
+    if turns.is_empty() {
+        return Err(DataRuntimeError::InvalidTrajectoryTurns {
+            sample_id: trajectory.sample_id.clone(),
+        });
+    }
+    let tool_call_count = trajectory
+        .tool_call_count
+        .unwrap_or_else(|| turns.iter().filter(|turn| turn.tool_name.is_some()).count() as u32);
+    let token_count = trajectory
+        .token_count
+        .unwrap_or_else(|| turns.iter().map(|turn| turn.token_count).sum());
+    let failure_tags = normalize_failure_tags(&trajectory.failure_tags);
     let quality_label = trajectory.quality_hint.unwrap_or_else(|| {
-        if !trajectory.failure_tags.is_empty() {
+        if !failure_tags.is_empty() {
             TrajectoryQualityLabel::HardNegative
         } else if source.source_kind == CorpusSourceKind::SyntheticTrajectory {
             TrajectoryQualityLabel::Synthetic
@@ -457,37 +669,37 @@ fn normalize_raw_trajectory(
     let difficulty_score = trajectory.difficulty_hint.unwrap_or_else(|| {
         ((token_count / 96) as u32)
             .saturating_add(tool_call_count.saturating_mul(8))
-            .saturating_add((trajectory.turns.len() as u32).saturating_mul(2))
-            .saturating_add((trajectory.failure_tags.len() as u32).saturating_mul(5))
+            .saturating_add((turns.len() as u32).saturating_mul(2))
+            .saturating_add((failure_tags.len() as u32).saturating_mul(5))
             .min(100)
     });
     let lineage_id = format!("lineage:{}:{}", source.source_id, trajectory.sample_id);
 
-    NormalizedTrajectoryRecord {
+    Ok(NormalizedTrajectoryRecord {
         trajectory_id: format!("traj:{}:{}", source.source_id, trajectory.sample_id),
         dataset_id: source.dataset_id.clone(),
         source_id: source.source_id.clone(),
         source_kind: source.source_kind,
         quality_label,
-        task_category: trajectory.task_category.clone(),
-        language: trajectory.language.clone(),
-        turn_count: trajectory.turns.len() as u32,
+        task_category: normalize_label(&trajectory.task_category),
+        language: normalize_label(&trajectory.language),
+        turn_count: turns.len() as u32,
         tool_call_count,
         token_count,
         difficulty_score,
-        failure_tags: trajectory.failure_tags.clone(),
+        failure_tags,
         lineage_id,
         content_hash: stable_hash(
             std::iter::once(source.source_id.as_str())
                 .chain(std::iter::once(trajectory.sample_id.as_str()))
-                .chain(trajectory.turns.iter().map(|turn| turn.content.as_str())),
+                .chain(turns.iter().map(|turn| turn.content.trim())),
         ),
         storage_uri: trajectory
             .storage_uri
             .clone()
             .unwrap_or_else(|| format!("{}#{}", source.source_uri, trajectory.sample_id)),
         created_at: created_at.to_string(),
-    }
+    })
 }
 
 fn trajectory_token_count(trajectory: &RawTrajectory) -> u64 {
@@ -584,6 +796,39 @@ fn mine_hard_negatives(
     records
 }
 
+fn mine_counterexamples(
+    trajectories: &[NormalizedTrajectoryRecord],
+    hard_negatives: &[HardNegativeRecordRow],
+    created_at: &str,
+) -> Vec<CounterexamplePairRecord> {
+    let mut records = Vec::new();
+    for hard_negative in hard_negatives {
+        let Some(positive) = trajectories
+            .iter()
+            .find(|trajectory| trajectory.trajectory_id == hard_negative.anchor_trajectory_id)
+        else {
+            continue;
+        };
+        let Some(negative) = trajectories
+            .iter()
+            .find(|trajectory| trajectory.trajectory_id == hard_negative.negative_trajectory_id)
+        else {
+            continue;
+        };
+
+        records.push(CounterexamplePairRecord {
+            counterexample_id: format!("cx:{}:{}", positive.trajectory_id, negative.trajectory_id),
+            dataset_id: negative.dataset_id.clone(),
+            positive_trajectory_id: positive.trajectory_id.clone(),
+            negative_trajectory_id: negative.trajectory_id.clone(),
+            counterexample_kind: counterexample_kind_from_tags(&negative.failure_tags),
+            score_margin: hard_negative.score_margin,
+            created_at: created_at.to_string(),
+        });
+    }
+    records
+}
+
 fn map_violation_kind(
     tags: &[String],
     priority: &[HardNegativeViolationKind],
@@ -607,6 +852,22 @@ fn map_violation_kind(
     }
 
     HardNegativeViolationKind::Other
+}
+
+fn counterexample_kind_from_tags(tags: &[String]) -> CounterexampleKind {
+    if tags.iter().any(|tag| tag == "false_finish") {
+        CounterexampleKind::FalseFinish
+    } else if tags.iter().any(|tag| tag == "wrong_tool") {
+        CounterexampleKind::WrongTool
+    } else if tags.iter().any(|tag| tag == "retry_spiral") {
+        CounterexampleKind::RetrySpiral
+    } else if tags.iter().any(|tag| tag == "schema_violation") {
+        CounterexampleKind::SchemaViolation
+    } else if tags.iter().any(|tag| tag == "unsafe_action") {
+        CounterexampleKind::UnsafeAction
+    } else {
+        CounterexampleKind::QualityContrast
+    }
 }
 
 fn sort_for_curriculum(
@@ -673,6 +934,49 @@ fn source_rank(kind: CorpusSourceKind) -> u8 {
         CorpusSourceKind::SyntheticTrajectory => 3,
         CorpusSourceKind::ReplayTrace => 4,
     }
+}
+
+fn workload_kind_label(kind: WorkloadKind) -> &'static str {
+    match kind {
+        WorkloadKind::Sft => "sft",
+        WorkloadKind::AdapterSft => "adapter_sft",
+        WorkloadKind::Dpo => "dpo",
+        WorkloadKind::Orpo => "orpo",
+        WorkloadKind::Kto => "kto",
+        WorkloadKind::OnlineDpo => "online_dpo",
+        WorkloadKind::RewardModel => "reward_model",
+        WorkloadKind::RlLearn => "rl_learn",
+        WorkloadKind::RlRollout => "rl_rollout",
+        WorkloadKind::Evaluation => "evaluation",
+        WorkloadKind::SyncTrain => "sync_train",
+        WorkloadKind::AsyncTrain => "async_train",
+    }
+}
+
+fn normalize_failure_tags(tags: &[String]) -> Vec<String> {
+    let mut normalized: Vec<_> = tags
+        .iter()
+        .map(|tag| normalize_label(tag))
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn normalize_changed_paths(paths: &[String]) -> Vec<String> {
+    let mut normalized: Vec<_> = paths
+        .iter()
+        .map(|path| path.trim().replace('\\', "/"))
+        .filter(|path| !path.is_empty() && !path.starts_with('/') && !path.contains(".."))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn normalize_label(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
 }
 
 fn seeded_tiebreak(seed: u64, trajectory_id: &str) -> u64 {

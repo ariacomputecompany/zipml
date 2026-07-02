@@ -1,6 +1,7 @@
 use shared::{
-    CorpusSourceRecord, CurriculumSnapshotRecord, CurriculumStageRecord, DatasetLineageRecordRow,
-    HardNegativeRecordRow, NormalizedTrajectoryRecord, TeacherOrchestrationRunRecord,
+    CorpusSourceRecord, CounterexamplePairRecord, CurriculumSnapshotRecord, CurriculumStageRecord,
+    DatasetLineageRecordRow, DatasetVersionSnapshotRecord, HardNegativeRecordRow,
+    NormalizedTrajectoryRecord, TeacherOrchestrationRunRecord,
 };
 
 pub trait CorpusCatalog {
@@ -9,8 +10,10 @@ pub trait CorpusCatalog {
     fn upsert_trajectory(&mut self, trajectory: NormalizedTrajectoryRecord);
     fn upsert_lineage(&mut self, lineage: DatasetLineageRecordRow);
     fn upsert_hard_negative(&mut self, record: HardNegativeRecordRow);
+    fn upsert_counterexample(&mut self, record: CounterexamplePairRecord);
     fn upsert_curriculum(&mut self, snapshot: CurriculumSnapshotRecord);
     fn upsert_curriculum_stage(&mut self, stage: CurriculumStageRecord);
+    fn upsert_dataset_version(&mut self, snapshot: DatasetVersionSnapshotRecord);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -20,8 +23,10 @@ pub struct InMemoryCorpusCatalog {
     pub trajectories: Vec<NormalizedTrajectoryRecord>,
     pub lineage_records: Vec<DatasetLineageRecordRow>,
     pub hard_negatives: Vec<HardNegativeRecordRow>,
+    pub counterexamples: Vec<CounterexamplePairRecord>,
     pub curricula: Vec<CurriculumSnapshotRecord>,
     pub curriculum_stages: Vec<CurriculumStageRecord>,
+    pub dataset_versions: Vec<DatasetVersionSnapshotRecord>,
 }
 
 fn upsert_by<T, K, F>(items: &mut Vec<T>, item: T, key: F)
@@ -66,6 +71,12 @@ impl CorpusCatalog for InMemoryCorpusCatalog {
         });
     }
 
+    fn upsert_counterexample(&mut self, record: CounterexamplePairRecord) {
+        upsert_by(&mut self.counterexamples, record, |item| {
+            item.counterexample_id.clone()
+        });
+    }
+
     fn upsert_curriculum(&mut self, snapshot: CurriculumSnapshotRecord) {
         upsert_by(&mut self.curricula, snapshot, |item| {
             item.curriculum_id.clone()
@@ -75,6 +86,12 @@ impl CorpusCatalog for InMemoryCorpusCatalog {
     fn upsert_curriculum_stage(&mut self, stage: CurriculumStageRecord) {
         upsert_by(&mut self.curriculum_stages, stage, |item| {
             item.stage_id.clone()
+        });
+    }
+
+    fn upsert_dataset_version(&mut self, snapshot: DatasetVersionSnapshotRecord) {
+        upsert_by(&mut self.dataset_versions, snapshot, |item| {
+            item.dataset_version_id.clone()
         });
     }
 }

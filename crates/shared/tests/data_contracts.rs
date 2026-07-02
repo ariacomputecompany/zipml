@@ -1,16 +1,17 @@
 use shared::{
     canonical_schema_manifest, CorpusSource, CorpusSourceKind, CorpusSourceRecord,
-    CorpusTransformKind, CurriculumSnapshot, CurriculumSnapshotRecord, CurriculumStage,
-    CurriculumStageRecord, CurriculumStrategy, DataArtifactKind, DataCursorKind, DataLeaseState,
-    DataRequeueReason, DataRetentionPolicy, DataRetentionPolicyKind, DatasetLineageRecord,
-    DatasetLineageRecordRow, DatasetProgressCursor, DatasetProgressCursorRecord, DatasetShardLease,
-    DatasetShardLeaseRecord, DatasetShardManifest, DatasetShardManifestRecord, DatasetShardState,
-    HardNegativeRecord, HardNegativeRecordRow, HardNegativeViolationKind, NormalizedTrajectory,
-    NormalizedTrajectoryRecord, ReplayDedupRecord, ReplayDedupRecordRow, ReplayDedupScope,
-    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndex, ReplayTraceIndexRecord,
-    ReplayTraceIngestion, ReplayTraceIngestionRecord, ReplayTraceState, ReplayVersionFilter,
-    RoleKind, TeacherInferenceMode, TeacherOrchestrationRun, TeacherOrchestrationRunRecord,
-    TrajectoryQualityLabel, WorkloadKind,
+    CorpusTransformKind, CounterexampleKind, CounterexamplePair, CounterexamplePairRecord,
+    CurriculumSnapshot, CurriculumSnapshotRecord, CurriculumStage, CurriculumStageRecord,
+    CurriculumStrategy, DataArtifactKind, DataCursorKind, DataLeaseState, DataRequeueReason,
+    DataRetentionPolicy, DataRetentionPolicyKind, DatasetLineageRecord, DatasetLineageRecordRow,
+    DatasetProgressCursor, DatasetProgressCursorRecord, DatasetShardLease, DatasetShardLeaseRecord,
+    DatasetShardManifest, DatasetShardManifestRecord, DatasetShardState, DatasetVersionSnapshot,
+    DatasetVersionSnapshotRecord, HardNegativeRecord, HardNegativeRecordRow,
+    HardNegativeViolationKind, NormalizedTrajectory, NormalizedTrajectoryRecord, ReplayDedupRecord,
+    ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndex,
+    ReplayTraceIndexRecord, ReplayTraceIngestion, ReplayTraceIngestionRecord, ReplayTraceState,
+    ReplayVersionFilter, RoleKind, TeacherInferenceMode, TeacherOrchestrationRun,
+    TeacherOrchestrationRunRecord, TrajectoryQualityLabel, WorkloadKind,
 };
 
 fn sample_replay_trace() -> ReplayTrace {
@@ -289,6 +290,15 @@ fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
         score_margin: 18,
         created_at: "2026-07-01T00:00:04Z".to_string(),
     };
+    let counterexample = CounterexamplePair {
+        counterexample_id: "cx-1".to_string(),
+        dataset_id: trajectory.dataset_id.clone(),
+        positive_trajectory_id: "traj-anchor".to_string(),
+        negative_trajectory_id: trajectory.trajectory_id.clone(),
+        counterexample_kind: CounterexampleKind::WrongTool,
+        score_margin: 18,
+        created_at: "2026-07-01T00:00:04Z".to_string(),
+    };
     let curriculum = CurriculumSnapshot {
         curriculum_id: "curriculum-1".to_string(),
         workload_kind: WorkloadKind::AdapterSft,
@@ -312,6 +322,20 @@ fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
         hard_negative_ratio_bps: 2500,
         trajectory_ids: vec!["traj-0".to_string(), trajectory.trajectory_id.clone()],
     };
+    let dataset_version = DatasetVersionSnapshot {
+        dataset_version_id: "dataset-version-1".to_string(),
+        dataset_id: "agent-train".to_string(),
+        workload_kind: WorkloadKind::AdapterSft,
+        source_ids: vec![source.source_id.clone()],
+        teacher_run_ids: vec![teacher.teacher_run_id.clone()],
+        trajectory_ids: vec![trajectory.trajectory_id.clone()],
+        hard_negative_ids: vec![hard_negative.hard_negative_id.clone()],
+        counterexample_ids: vec![counterexample.counterexample_id.clone()],
+        sample_count: 1,
+        token_count: 2_048,
+        content_hash: "fnv1a:dataset-version".to_string(),
+        created_at: "2026-07-01T00:00:06Z".to_string(),
+    };
 
     let persisted_source = serde_json::from_value::<CorpusSourceRecord>(
         serde_json::to_value(&source).expect("serialize source"),
@@ -333,6 +357,10 @@ fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
         serde_json::to_value(&hard_negative).expect("serialize hard negative"),
     )
     .expect("deserialize hard negative");
+    let persisted_counterexample = serde_json::from_value::<CounterexamplePairRecord>(
+        serde_json::to_value(&counterexample).expect("serialize counterexample"),
+    )
+    .expect("deserialize counterexample");
     let persisted_curriculum = serde_json::from_value::<CurriculumSnapshotRecord>(
         serde_json::to_value(&curriculum).expect("serialize curriculum"),
     )
@@ -341,6 +369,10 @@ fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
         serde_json::to_value(&stage).expect("serialize stage"),
     )
     .expect("deserialize stage");
+    let persisted_dataset_version = serde_json::from_value::<DatasetVersionSnapshotRecord>(
+        serde_json::to_value(&dataset_version).expect("serialize dataset version"),
+    )
+    .expect("deserialize dataset version");
 
     assert_eq!(
         persisted_source.source_kind,
@@ -363,10 +395,16 @@ fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
         HardNegativeViolationKind::WrongTool
     );
     assert_eq!(
+        persisted_counterexample.counterexample_kind,
+        CounterexampleKind::WrongTool
+    );
+    assert_eq!(
         persisted_curriculum.strategy,
         CurriculumStrategy::InterleaveHardNegatives
     );
     assert_eq!(persisted_stage.trajectory_ids.len(), 2);
+    assert_eq!(persisted_dataset_version.sample_count, 1);
+    assert_eq!(persisted_dataset_version.counterexample_ids.len(), 1);
 }
 
 #[test]
@@ -378,7 +416,7 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
         .map(|table| table.table_name.as_str())
         .collect();
 
-    assert_eq!(schema.schema_version, 9);
+    assert_eq!(schema.schema_version, 10);
     assert!(table_names.contains(&"dataset_shard_manifests"));
     assert!(table_names.contains(&"dataset_shard_leases"));
     assert!(table_names.contains(&"dataset_progress_cursors"));
@@ -391,8 +429,10 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
     assert!(table_names.contains(&"normalized_trajectories"));
     assert!(table_names.contains(&"dataset_lineage_records"));
     assert!(table_names.contains(&"hard_negative_records"));
+    assert!(table_names.contains(&"counterexample_pairs"));
     assert!(table_names.contains(&"curriculum_snapshots"));
     assert!(table_names.contains(&"curriculum_stages"));
+    assert!(table_names.contains(&"dataset_version_snapshots"));
     assert!(table_names.contains(&"environment_contracts"));
     assert!(table_names.contains(&"environment_workers"));
     assert!(table_names.contains(&"observation_action_bindings"));

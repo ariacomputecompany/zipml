@@ -137,6 +137,17 @@ pub enum HardNegativeViolationKind {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum CounterexampleKind {
+    FalseFinish,
+    WrongTool,
+    RetrySpiral,
+    SchemaViolation,
+    UnsafeAction,
+    QualityContrast,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum CurriculumStrategy {
     StableDifficulty,
     InterleaveHardNegatives,
@@ -382,6 +393,17 @@ pub struct HardNegativeRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CounterexamplePair {
+    pub counterexample_id: String,
+    pub dataset_id: String,
+    pub positive_trajectory_id: String,
+    pub negative_trajectory_id: String,
+    pub counterexample_kind: CounterexampleKind,
+    pub score_margin: i32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CurriculumSnapshot {
     pub curriculum_id: String,
     pub workload_kind: WorkloadKind,
@@ -406,4 +428,20 @@ pub struct CurriculumStage {
     pub sample_budget: u64,
     pub hard_negative_ratio_bps: u32,
     pub trajectory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetVersionSnapshot {
+    pub dataset_version_id: String,
+    pub dataset_id: String,
+    pub workload_kind: WorkloadKind,
+    pub source_ids: Vec<String>,
+    pub teacher_run_ids: Vec<String>,
+    pub trajectory_ids: Vec<String>,
+    pub hard_negative_ids: Vec<String>,
+    pub counterexample_ids: Vec<String>,
+    pub sample_count: u64,
+    pub token_count: u64,
+    pub content_hash: String,
+    pub created_at: String,
 }

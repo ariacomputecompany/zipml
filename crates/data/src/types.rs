@@ -20,6 +20,16 @@ pub enum DataRuntimeError {
     InvalidStageSize { curriculum_id: String },
     #[error("curriculum {curriculum_id} matched no trajectories")]
     EmptyCurriculum { curriculum_id: String },
+    #[error("public repository source {source_id} must use an https URI")]
+    InvalidPublicRepositoryUri { source_id: String },
+    #[error("source {source_id} requires non-empty license and attribution")]
+    MissingAttribution { source_id: String },
+    #[error("repository sample {sample_id} requires at least one normalized changed path")]
+    InvalidChangedPaths { sample_id: String },
+    #[error("trajectory sample {sample_id} requires at least one non-empty turn")]
+    InvalidTrajectoryTurns { sample_id: String },
+    #[error("dataset {dataset_id} has no trajectories to snapshot")]
+    EmptyDatasetVersion { dataset_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +132,7 @@ pub struct IngestionReport {
     pub source_id: String,
     pub trajectory_ids: Vec<String>,
     pub hard_negative_ids: Vec<String>,
+    pub counterexample_ids: Vec<String>,
     pub teacher_run_id: Option<String>,
 }
 
@@ -141,4 +152,43 @@ pub struct CurriculumBuildReport {
     pub curriculum_id: String,
     pub stage_ids: Vec<String>,
     pub trajectory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetVersionRequest {
+    pub dataset_version_id: String,
+    pub dataset_id: String,
+    pub workload_kind: WorkloadKind,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetVersionReport {
+    pub dataset_version_id: String,
+    pub dataset_id: String,
+    pub trajectory_ids: Vec<String>,
+    pub hard_negative_ids: Vec<String>,
+    pub counterexample_ids: Vec<String>,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntheticCorpusGenerationRequest {
+    pub source_id: String,
+    pub dataset_id: String,
+    pub source_uri: String,
+    pub source_revision: String,
+    pub license_label: String,
+    pub attribution: String,
+    pub teacher: TeacherOrchestrationSpec,
+    pub trajectories: Vec<RawTrajectory>,
+    pub dataset_version_id: String,
+    pub workload_kind: WorkloadKind,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntheticCorpusGenerationReport {
+    pub ingestion: IngestionReport,
+    pub dataset_version: DatasetVersionReport,
 }

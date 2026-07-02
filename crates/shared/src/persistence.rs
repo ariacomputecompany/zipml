@@ -48,8 +48,10 @@ pub enum PersistenceEntityKind {
     NormalizedTrajectory,
     DatasetLineageRecord,
     HardNegativeRecord,
+    CounterexamplePair,
     CurriculumSnapshot,
     CurriculumStage,
+    DatasetVersionSnapshot,
     ReplayTrace,
     ReplayTraceIngestion,
     ReplayTraceIndex,
@@ -374,6 +376,17 @@ pub struct HardNegativeRecordRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CounterexamplePairRecord {
+    pub counterexample_id: String,
+    pub dataset_id: String,
+    pub positive_trajectory_id: String,
+    pub negative_trajectory_id: String,
+    pub counterexample_kind: crate::data::CounterexampleKind,
+    pub score_margin: i32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CurriculumSnapshotRecord {
     pub curriculum_id: String,
     pub workload_kind: WorkloadKind,
@@ -398,6 +411,22 @@ pub struct CurriculumStageRecord {
     pub sample_budget: u64,
     pub hard_negative_ratio_bps: u32,
     pub trajectory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetVersionSnapshotRecord {
+    pub dataset_version_id: String,
+    pub dataset_id: String,
+    pub workload_kind: WorkloadKind,
+    pub source_ids: Vec<String>,
+    pub teacher_run_ids: Vec<String>,
+    pub trajectory_ids: Vec<String>,
+    pub hard_negative_ids: Vec<String>,
+    pub counterexample_ids: Vec<String>,
+    pub sample_count: u64,
+    pub token_count: u64,
+    pub content_hash: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -948,7 +977,7 @@ pub type PersistedDestructiveActionPolicyRecord = DestructiveActionPolicyRecord;
 
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 9,
+        schema_version: 10,
         tables: vec![
             table(
                 "networks",
@@ -1123,6 +1152,18 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                 ],
             ),
             table(
+                "counterexample_pairs",
+                PersistenceEntityKind::CounterexamplePair,
+                vec![
+                    pk("counterexample_id"),
+                    text("dataset_id"),
+                    text("positive_trajectory_id"),
+                    text("negative_trajectory_id"),
+                    text("counterexample_kind"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
                 "curriculum_snapshots",
                 PersistenceEntityKind::CurriculumSnapshot,
                 vec![
@@ -1142,6 +1183,18 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("dataset_id"),
                     json_col("trajectory_ids"),
                     bigint("sample_budget"),
+                ],
+            ),
+            table(
+                "dataset_version_snapshots",
+                PersistenceEntityKind::DatasetVersionSnapshot,
+                vec![
+                    pk("dataset_version_id"),
+                    text("dataset_id"),
+                    text("workload_kind"),
+                    json_col("trajectory_ids"),
+                    text("content_hash"),
+                    ts("created_at"),
                 ],
             ),
             table(
