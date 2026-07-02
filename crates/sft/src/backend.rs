@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use shared::{
-    RoleAssignment, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    ExternalTrainerBackend, RoleAssignment, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainingJob,
 };
 
 use crate::types::{
@@ -109,6 +110,11 @@ pub struct PytorchSftTrainerBackend {
     assets: NativeTrainerAssets,
     config: NativeTrainerConfig,
     control_plane: TrainerWorkerControlPlane,
+}
+
+pub enum SelectedSftTrainerBackend {
+    Native(NativeSftTrainerBackend),
+    Pytorch(PytorchSftTrainerBackend),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -841,6 +847,107 @@ impl PytorchSftTrainerBackend {
             "trainer worker request timed out after {:?}",
             self.control_plane.timeout
         )))
+    }
+}
+
+pub fn select_trainer_backend(
+    job: &TrainingJob,
+    assets: NativeTrainerAssets,
+    config: NativeTrainerConfig,
+    control_plane: Option<TrainerWorkerControlPlane>,
+) -> Result<SelectedSftTrainerBackend, SftRuntimeError> {
+    match job.trainer_backend {
+        ExternalTrainerBackend::ZipmlNative => Ok(SelectedSftTrainerBackend::Native(
+            NativeSftTrainerBackend::new(assets, config)?,
+        )),
+        ExternalTrainerBackend::PytorchWorker => {
+            Ok(SelectedSftTrainerBackend::Pytorch(match control_plane {
+                Some(control_plane) => PytorchSftTrainerBackend::new(assets, config, control_plane),
+                None => PytorchSftTrainerBackend::from_env(assets, config),
+            }?))
+        }
+        backend => Err(SftRuntimeError::Backend(format!(
+            "unsupported sft trainer backend: {backend:?}"
+        ))),
+    }
+}
+
+impl LocalTrainerBackend for SelectedSftTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Native(backend) => backend.backend_name(),
+            Self::Pytorch(backend) => backend.backend_name(),
+        }
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, SftRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.start_session(request),
+            Self::Pytorch(backend) => backend.start_session(request),
+        }
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.restore_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.restore_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn run_micro_batch(
+        &mut self,
+        session: &BackendSession,
+        slice: &MicroBatchSlice,
+    ) -> Result<BackendMicroBatchResult, SftRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.run_micro_batch(session, slice),
+            Self::Pytorch(backend) => backend.run_micro_batch(session, slice),
+        }
+    }
+
+    fn finish_optimizer_step(
+        &mut self,
+        session: &BackendSession,
+        window_id: &str,
+        optimizer_step: u64,
+    ) -> Result<BackendUpdateResult, SftRuntimeError> {
+        match self {
+            Self::Native(backend) => {
+                backend.finish_optimizer_step(session, window_id, optimizer_step)
+            }
+            Self::Pytorch(backend) => {
+                backend.finish_optimizer_step(session, window_id, optimizer_step)
+            }
+        }
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.write_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.write_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn publish_export(
+        &mut self,
+        session: &BackendSession,
+        export: &ExportArtifact,
+    ) -> Result<(), SftRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.publish_export(session, export),
+            Self::Pytorch(backend) => backend.publish_export(session, export),
+        }
     }
 }
 

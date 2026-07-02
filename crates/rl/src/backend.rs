@@ -1,8 +1,9 @@
 use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use shared::{
-    ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace, RolloutTraceEnvelope,
-    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    ExternalTrainerBackend, ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace,
+    RolloutTraceEnvelope, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainingJob,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -98,6 +99,12 @@ pub struct PytorchRlTrainerBackend {
     assets: NativeRlTrainerAssets,
     config: NativeRlConfig,
     control_plane: TrainerWorkerControlPlane,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectedRlTrainerBackend {
+    Native(NativeRlTrainerBackend),
+    Pytorch(PytorchRlTrainerBackend),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -704,6 +711,91 @@ impl PytorchRlTrainerBackend {
             "trainer worker request timed out after {:?}",
             self.control_plane.timeout
         )))
+    }
+}
+
+pub fn select_trainer_backend(
+    job: &TrainingJob,
+    assets: NativeRlTrainerAssets,
+    config: NativeRlConfig,
+    control_plane: Option<TrainerWorkerControlPlane>,
+) -> Result<SelectedRlTrainerBackend, RlRuntimeError> {
+    match job.trainer_backend {
+        ExternalTrainerBackend::ZipmlNative => Ok(SelectedRlTrainerBackend::Native(
+            NativeRlTrainerBackend::new(assets, config)?,
+        )),
+        ExternalTrainerBackend::PytorchWorker => {
+            Ok(SelectedRlTrainerBackend::Pytorch(match control_plane {
+                Some(control_plane) => PytorchRlTrainerBackend::new(assets, config, control_plane),
+                None => PytorchRlTrainerBackend::from_env(assets, config),
+            }?))
+        }
+        backend => Err(RlRuntimeError::Backend(format!(
+            "unsupported rl trainer backend: {backend:?}"
+        ))),
+    }
+}
+
+impl RlTrainerBackend for SelectedRlTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Native(backend) => backend.backend_name(),
+            Self::Pytorch(backend) => backend.backend_name(),
+        }
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, RlRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.start_session(request),
+            Self::Pytorch(backend) => backend.start_session(request),
+        }
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.restore_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.restore_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn run_update(
+        &mut self,
+        session: &BackendSession,
+        request: &BackendUpdateRequest,
+    ) -> Result<BackendUpdateResult, RlRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.run_update(session, request),
+            Self::Pytorch(backend) => backend.run_update(session, request),
+        }
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.write_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.write_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn publish_policy(
+        &mut self,
+        session: &BackendSession,
+        publication: &RlPolicyPublicationRecord,
+    ) -> Result<(), RlRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.publish_policy(session, publication),
+            Self::Pytorch(backend) => backend.publish_policy(session, publication),
+        }
     }
 }
 
@@ -1542,6 +1634,41 @@ mod tests {
             .expect("start session");
         assert_eq!(session.backend_name, "pytorch_rl");
         responder.join().expect("responder");
+    }
+
+    #[test]
+    fn select_trainer_backend_uses_job_backend_kind() {
+        let root = artifact_root("select-backend");
+        let native_job = identity().job;
+        let native_backend = select_trainer_backend(
+            &native_job,
+            trainer_assets(),
+            NativeRlConfig {
+                artifact_root: root.join("native"),
+                ..NativeRlConfig::default()
+            },
+            None,
+        )
+        .expect("native backend");
+        assert_eq!(native_backend.backend_name(), "zipml-native-rl");
+
+        let mut pytorch_job = native_job;
+        pytorch_job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
+        let pytorch_backend = select_trainer_backend(
+            &pytorch_job,
+            trainer_assets(),
+            NativeRlConfig {
+                artifact_root: root.join("pytorch"),
+                ..NativeRlConfig::default()
+            },
+            Some(TrainerWorkerControlPlane::new(
+                root.join("requests"),
+                root.join("responses"),
+                Duration::from_secs(2),
+            )),
+        )
+        .expect("pytorch backend");
+        assert_eq!(pytorch_backend.backend_name(), "pytorch_rl");
     }
 
     fn build_backend(root: &Path) -> Result<NativeRlTrainerBackend, RlRuntimeError> {

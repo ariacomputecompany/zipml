@@ -4,11 +4,11 @@ use std::thread;
 use std::time::Duration;
 
 use sft::{
-    BackendSession, BackendStartRequest, CheckpointCadence, DatasetShardAssignment, ExportPolicy,
-    LocalTrainerBackend, NativeAdapterAsset, NativeModelAsset, NativePrecisionRecipe,
-    NativeSftTrainerBackend, NativeTrainerAssets, NativeTrainerConfig, NativeTrainingSample,
-    PytorchSftTrainerBackend, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity,
-    SimpleTokenizer, TrainerWorkerControlPlane,
+    select_trainer_backend, BackendSession, BackendStartRequest, CheckpointCadence,
+    DatasetShardAssignment, ExportPolicy, LocalTrainerBackend, NativeAdapterAsset,
+    NativeModelAsset, NativePrecisionRecipe, NativeSftTrainerBackend, NativeTrainerAssets,
+    NativeTrainerConfig, NativeTrainingSample, PytorchSftTrainerBackend, SftLearnerRuntime,
+    SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer, TrainerWorkerControlPlane,
 };
 use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
@@ -366,6 +366,37 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
     let session = backend.start_session(&request).expect("start session");
     assert_eq!(session.backend_name, "pytorch_sft");
     responder.join().expect("responder");
+}
+
+#[test]
+fn select_trainer_backend_uses_job_backend_kind() {
+    let workspace = tempdir().expect("tempdir");
+    let (native_job, _, _) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
+    let native_backend = select_trainer_backend(
+        &native_job,
+        trainer_assets(),
+        trainer_config(workspace.path()),
+        None,
+    )
+    .expect("native backend");
+    assert_eq!(native_backend.backend_name(), "native_sft");
+
+    let mut pytorch_job = native_job;
+    pytorch_job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
+    let requests_dir = workspace.path().join("select-requests");
+    let responses_dir = workspace.path().join("select-responses");
+    let pytorch_backend = select_trainer_backend(
+        &pytorch_job,
+        trainer_assets(),
+        trainer_config(workspace.path()),
+        Some(TrainerWorkerControlPlane::new(
+            requests_dir,
+            responses_dir,
+            Duration::from_secs(2),
+        )),
+    )
+    .expect("pytorch backend");
+    assert_eq!(pytorch_backend.backend_name(), "pytorch_sft");
 }
 
 fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {

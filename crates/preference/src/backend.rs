@@ -9,7 +9,10 @@ use crate::{
     PreferenceWindowResult, PreparedPreferenceStep, RuntimeCheckpoint,
 };
 use serde::{Deserialize, Serialize};
-use shared::{TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse};
+use shared::{
+    ExternalTrainerBackend, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendSession {
@@ -100,6 +103,12 @@ impl TrainerWorkerControlPlane {
 pub struct PytorchPreferenceBackend {
     artifact_root: PathBuf,
     control_plane: TrainerWorkerControlPlane,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectedPreferenceBackend {
+    Native(NativePreferenceBackend),
+    Pytorch(PytorchPreferenceBackend),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,6 +321,90 @@ impl PytorchPreferenceBackend {
             "trainer worker request timed out after {:?}",
             self.control_plane.timeout
         )))
+    }
+}
+
+pub fn select_trainer_backend(
+    seed: &PreferenceSessionSeed,
+    artifact_root: PathBuf,
+    control_plane: Option<TrainerWorkerControlPlane>,
+) -> Result<SelectedPreferenceBackend, PreferenceRuntimeError> {
+    match seed.job.trainer_backend {
+        ExternalTrainerBackend::ZipmlNative => Ok(SelectedPreferenceBackend::Native(
+            NativePreferenceBackend::new(artifact_root)?,
+        )),
+        ExternalTrainerBackend::PytorchWorker => {
+            Ok(SelectedPreferenceBackend::Pytorch(match control_plane {
+                Some(control_plane) => PytorchPreferenceBackend::new(artifact_root, control_plane),
+                None => PytorchPreferenceBackend::from_env(artifact_root),
+            }?))
+        }
+        backend => Err(PreferenceRuntimeError::Backend(format!(
+            "unsupported preference trainer backend: {backend:?}"
+        ))),
+    }
+}
+
+impl PreferenceTrainerBackend for SelectedPreferenceBackend {
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Native(backend) => backend.backend_name(),
+            Self::Pytorch(backend) => backend.backend_name(),
+        }
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, PreferenceRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.start_session(request),
+            Self::Pytorch(backend) => backend.start_session(request),
+        }
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<(), PreferenceRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.restore_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.restore_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn run_window(
+        &mut self,
+        session: &BackendSession,
+        request: &BackendWindowRequest,
+    ) -> Result<BackendWindowResult, PreferenceRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.run_window(session, request),
+            Self::Pytorch(backend) => backend.run_window(session, request),
+        }
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<(), PreferenceRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.write_checkpoint(session, checkpoint),
+            Self::Pytorch(backend) => backend.write_checkpoint(session, checkpoint),
+        }
+    }
+
+    fn publish_metrics(
+        &mut self,
+        session: &BackendSession,
+        publication: &PreferenceMetricPublication,
+    ) -> Result<(), PreferenceRuntimeError> {
+        match self {
+            Self::Native(backend) => backend.publish_metrics(session, publication),
+            Self::Pytorch(backend) => backend.publish_metrics(session, publication),
+        }
     }
 }
 
@@ -851,6 +944,29 @@ mod tests {
         let session = backend.start_session(&request).expect("start session");
         assert_eq!(session.backend_name, "pytorch_preference");
         responder.join().expect("responder");
+    }
+
+    #[test]
+    fn select_trainer_backend_uses_job_backend_kind() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let seed = demo_seed(WorkloadKind::Dpo);
+        let native_backend =
+            select_trainer_backend(&seed, workspace.path().join("native"), None).expect("native");
+        assert_eq!(native_backend.backend_name(), "zipml-native-preference");
+
+        let mut pytorch_seed = seed;
+        pytorch_seed.job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
+        let backend = select_trainer_backend(
+            &pytorch_seed,
+            workspace.path().join("pytorch"),
+            Some(TrainerWorkerControlPlane::new(
+                workspace.path().join("requests"),
+                workspace.path().join("responses"),
+                Duration::from_secs(2),
+            )),
+        )
+        .expect("pytorch");
+        assert_eq!(backend.backend_name(), "pytorch_preference");
     }
 }
 
