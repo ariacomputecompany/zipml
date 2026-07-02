@@ -137,6 +137,47 @@ CREATE TABLE IF NOT EXISTS replay_traces (
     FOREIGN KEY(job_id) REFERENCES training_jobs(job_id)
 );
 
+CREATE TABLE IF NOT EXISTS rollout_engine_status_snapshots (
+    engine_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    execution_island_id TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    ring_position INTEGER NOT NULL,
+    assigned_capacity_units INTEGER NOT NULL,
+    backend_contract_hash TEXT,
+    compatibility_class TEXT NOT NULL,
+    fast_path_eligible INTEGER NOT NULL,
+    island_class TEXT NOT NULL,
+    transport_tier TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    backend_version TEXT NOT NULL,
+    active_weight_version_label TEXT,
+    determinism_mode TEXT NOT NULL,
+    paused_request_count INTEGER NOT NULL,
+    resumed_request_count INTEGER NOT NULL,
+    refit_in_progress INTEGER NOT NULL,
+    refit_method TEXT,
+    refit_propagation_lag_ms INTEGER,
+    memory_regions_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollout_engine_status_session
+    ON rollout_engine_status_snapshots(session_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_rollout_engine_status_network
+    ON rollout_engine_status_snapshots(network_id, group_id, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS planner_status (
     job_id TEXT PRIMARY KEY,
     planner_status TEXT NOT NULL,

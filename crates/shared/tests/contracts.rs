@@ -1161,7 +1161,7 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
     let manifest = canonical_schema_manifest();
     let json = serde_json::to_value(&manifest).expect("serialize manifest");
 
-    assert_eq!(manifest.schema_version, 6);
+    assert_eq!(manifest.schema_version, 7);
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::DatasetCacheEntry
             && table.table_name == "dataset_cache_entries"
@@ -1173,6 +1173,10 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::ArtifactLineage
             && table.table_name == "artifact_lineage"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::RolloutEngineStatus
+            && table.table_name == "rollout_engine_status_snapshots"
     }));
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::ArtifactTransferSession
@@ -1215,7 +1219,7 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
         table.entity_kind == PersistenceEntityKind::RecoveryEvent
             && table.table_name == "recovery_events"
     }));
-    assert_eq!(manifest.tables.len(), 48);
+    assert_eq!(manifest.tables.len(), 49);
     let recovery_table = manifest
         .tables
         .iter()
@@ -2589,7 +2593,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
     let manifest = canonical_schema_manifest();
     let manifest_json = serde_json::to_value(&manifest).expect("serialize schema manifest");
 
-    assert_eq!(manifest.schema_version, 6);
+    assert_eq!(manifest.schema_version, 7);
     assert!(serde_json::to_string(&contract).is_ok());
     assert!(serde_json::to_string(&worker).is_ok());
     assert!(serde_json::to_string(&binding).is_ok());

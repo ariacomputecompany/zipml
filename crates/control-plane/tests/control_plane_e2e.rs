@@ -13,13 +13,16 @@ use shared::{
     DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
     DirectPeerCandidate, ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest,
     IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
-    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedWorkSessionRecord,
-    RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest,
-    ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace,
-    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord,
-    RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
-    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportPolicy,
-    WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
+    PersistedWorkSessionRecord, ProviderCompatibilityClass, RecoveryEventRecord,
+    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
+    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
+    RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
+    RolloutDeterminismMode, RolloutEngineMemoryRegionStatus, RolloutMemoryRegion,
+    RolloutWeightRefitMethod, SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
+    TransportCapabilityTier, TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -278,6 +281,50 @@ fn engineer_two_flow_is_durable_and_queryable() {
         .expect("upsert work session");
 
     control_plane
+        .upsert_rollout_engine_status(PersistedRolloutEngineStatusRecord {
+            engine_id: "actor-engine-1".to_string(),
+            device_id: "device-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            network_id: "net-1".to_string(),
+            group_id: "group-1".to_string(),
+            execution_island_id: "island-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            role: RoleKind::Learner,
+            ring_position: 0,
+            assigned_capacity_units: 8,
+            backend_contract_hash: Some("contract-hash-1".to_string()),
+            compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+            fast_path_eligible: true,
+            island_class: shared::ExecutionIslandClass::ProviderHomogeneousFastPod,
+            transport_tier: TransportCapabilityTier::DirectPreferred,
+            backend: "zipml-native-rollout".to_string(),
+            backend_version: "0.1.0".to_string(),
+            active_weight_version_label: Some("policy-v3".to_string()),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            paused_request_count: 2,
+            resumed_request_count: 5,
+            refit_in_progress: true,
+            refit_method: Some(RolloutWeightRefitMethod::FromDistributed),
+            refit_propagation_lag_ms: Some(42),
+            memory_regions: vec![
+                RolloutEngineMemoryRegionStatus {
+                    region: RolloutMemoryRegion::Weights,
+                    resident: true,
+                    bytes_reserved: Some(4096),
+                },
+                RolloutEngineMemoryRegionStatus {
+                    region: RolloutMemoryRegion::KvCache,
+                    resident: true,
+                    bytes_reserved: Some(2048),
+                },
+            ],
+            updated_at: "2026-07-01T00:09:00Z".to_string(),
+        })
+        .expect("upsert rollout engine status");
+
+    control_plane
         .register_replay_trace(ReplayTrace {
             replay_trace_id: "trace-1".to_string(),
             job_id: "job-1".to_string(),
@@ -421,20 +468,29 @@ fn engineer_two_flow_is_durable_and_queryable() {
             .recovery_state,
         shared::RecoveryState::Healthy
     );
+    let job_status = control_plane.job_status("job-1").expect("job status");
+    assert_eq!(job_status.status, "queued");
+    assert_eq!(job_status.active_segment_id.as_deref(), Some("segment-1"));
+    let session = job_status.session.expect("session status");
+    assert_eq!(session.state_owner_device_id, "device-1");
     assert_eq!(
-        control_plane
-            .job_status("job-1")
-            .expect("job status")
-            .status,
-        "queued"
+        session.rollout_engine.expect("rollout engine").active_weight_version_label,
+        Some("policy-v3".to_string())
     );
+
+    let scheduler_status = control_plane
+        .scheduler_status("net-1")
+        .expect("scheduler status");
+    assert_eq!(scheduler_status.scheduler_events.len(), 1);
+    assert_eq!(scheduler_status.role_groups.len(), 1);
+    assert_eq!(scheduler_status.role_groups[0].group_id, "group-1");
+    assert_eq!(scheduler_status.role_groups[0].member_count, 1);
     assert_eq!(
-        control_plane
-            .scheduler_status("net-1")
-            .expect("scheduler status")
-            .scheduler_events
-            .len(),
-        1
+        scheduler_status.role_groups[0]
+            .rollout_engine
+            .as_ref()
+            .and_then(|engine| engine.refit_method),
+        Some(RolloutWeightRefitMethod::FromDistributed)
     );
     assert_eq!(
         control_plane

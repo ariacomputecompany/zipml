@@ -4,6 +4,7 @@ mod types;
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use time::format_description::well_known::Rfc3339;
@@ -20,19 +21,21 @@ use shared::{
     FailoverDecision, HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
     JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
     NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PausePlan,
-    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedWorkSessionRecord,
-    PlannerTelemetrySnapshot, ProviderTelemetrySnapshot, RecoveryEventRecord, RecoveryEventStatus,
-    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot,
-    RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow,
-    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord,
-    ResumeMode, ResumePlan, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
-    SchedulerBatchMetrics, SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary,
-    SchedulerReadinessStatus, SchedulerReadinessThresholds, SchedulerTelemetrySnapshot,
-    SecuredResourceKind, SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
-    StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest,
-    SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse,
-    WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
+    PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
+    RecoveryEventRecord, RecoveryEventStatus, RecoveryFailureKind, RecoveryRetryStatus,
+    RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry,
+    RecoveryTelemetrySnapshot, RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy,
+    ReplayDedupRecordRow, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    RestoreOperationRecord, ResumeMode, ResumePlan, RetentionPolicyRecord, RoleGroupStatus,
+    RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, SchedulerBatchMetrics,
+    SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
+    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecuredResourceKind,
+    SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
+    StateTransferPolicy, StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent,
+    SubmitWorkRequest, SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot,
+    WorkJobStatusResponse, WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus,
+    WorkerTrustRecord, WorkloadKind,
 };
 
 pub use error::{ControlPlaneError, ErrorCode, ErrorDetail, Result};
@@ -933,6 +936,88 @@ impl ControlPlane {
                 session.state_sequence_position.map(|value| value as i64),
                 session.last_error,
                 session.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_rollout_engine_status(
+        &self,
+        status: PersistedRolloutEngineStatusRecord,
+    ) -> Result<()> {
+        self.ensure_job_exists(&status.job_id)?;
+        self.ensure_work_session_exists(&status.session_id)?;
+        self.ensure_network_exists(&status.network_id)?;
+        self.ensure_device_id_exists(&status.device_id)?;
+        self.ensure_model_exists(&status.model_version_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO rollout_engine_status_snapshots (
+                engine_id, device_id, job_id, session_id, network_id, group_id,
+                execution_island_id, model_version_id, workload_kind, role, ring_position,
+                assigned_capacity_units, backend_contract_hash, compatibility_class,
+                fast_path_eligible, island_class, transport_tier, backend, backend_version,
+                active_weight_version_label, determinism_mode, paused_request_count,
+                resumed_request_count, refit_in_progress, refit_method,
+                refit_propagation_lag_ms, memory_regions_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+            ON CONFLICT(engine_id) DO UPDATE SET
+                device_id = excluded.device_id,
+                job_id = excluded.job_id,
+                session_id = excluded.session_id,
+                network_id = excluded.network_id,
+                group_id = excluded.group_id,
+                execution_island_id = excluded.execution_island_id,
+                model_version_id = excluded.model_version_id,
+                workload_kind = excluded.workload_kind,
+                role = excluded.role,
+                ring_position = excluded.ring_position,
+                assigned_capacity_units = excluded.assigned_capacity_units,
+                backend_contract_hash = excluded.backend_contract_hash,
+                compatibility_class = excluded.compatibility_class,
+                fast_path_eligible = excluded.fast_path_eligible,
+                island_class = excluded.island_class,
+                transport_tier = excluded.transport_tier,
+                backend = excluded.backend,
+                backend_version = excluded.backend_version,
+                active_weight_version_label = excluded.active_weight_version_label,
+                determinism_mode = excluded.determinism_mode,
+                paused_request_count = excluded.paused_request_count,
+                resumed_request_count = excluded.resumed_request_count,
+                refit_in_progress = excluded.refit_in_progress,
+                refit_method = excluded.refit_method,
+                refit_propagation_lag_ms = excluded.refit_propagation_lag_ms,
+                memory_regions_json = excluded.memory_regions_json,
+                updated_at = excluded.updated_at",
+            params![
+                status.engine_id,
+                status.device_id,
+                status.job_id,
+                status.session_id,
+                status.network_id,
+                status.group_id,
+                status.execution_island_id,
+                status.model_version_id,
+                enum_json(status.workload_kind)?,
+                enum_json(status.role)?,
+                status.ring_position as i64,
+                status.assigned_capacity_units as i64,
+                status.backend_contract_hash,
+                enum_json(status.compatibility_class)?,
+                status.fast_path_eligible,
+                enum_json(status.island_class)?,
+                enum_json(status.transport_tier)?,
+                status.backend,
+                status.backend_version,
+                status.active_weight_version_label,
+                enum_json(status.determinism_mode)?,
+                status.paused_request_count as i64,
+                status.resumed_request_count as i64,
+                status.refit_in_progress,
+                status.refit_method.map(enum_json).transpose()?,
+                status.refit_propagation_lag_ms.map(|value| value as i64),
+                serde_json::to_string(&status.memory_regions)?,
+                status.updated_at,
             ],
         )?;
         Ok(())
@@ -1935,6 +2020,10 @@ impl ControlPlane {
             .ok_or_else(|| {
                 ControlPlaneError::not_found("job_missing", format!("job {} not found", job_id))
             })?;
+        let session = self.latest_work_session_for_job_locked(&conn, job_id)?;
+        let active_segment_id = session
+            .as_ref()
+            .and_then(|record| record.active_segment_id.clone());
         Ok(WorkJobStatusResponse {
             success: true,
             observability_manifest_version: canonical_observability_manifest().schema_version,
@@ -1947,11 +2036,14 @@ impl ControlPlane {
             processed_items: job.5,
             execution_time_ms: job.6,
             time_to_first_result_ms: None,
-            active_segment_id: None,
+            active_segment_id,
             error: job.7,
             assignments: Vec::<JobAssignmentStatus>::new(),
             execution_plan: None,
-            session: None,
+            session: session
+                .as_ref()
+                .map(|record| self.build_work_session_status_locked(&conn, record))
+                .transpose()?,
             job_telemetry: Some(JobTelemetrySnapshot {
                 job_id: job_id.to_string(),
                 network_id: job.0.clone(),
@@ -2060,7 +2152,7 @@ impl ControlPlane {
                 },
             },
             work_queue: Vec::<WorkQueueEntryStatus>::new(),
-            role_groups: Vec::new(),
+            role_groups: self.role_group_statuses_locked(&conn, network_id)?,
             state_residency: Vec::new(),
             recovery_events: self.recovery_events_locked(&conn, network_id)?,
             scheduler_events: self.scheduler_events_locked(&conn, network_id)?,
@@ -3349,6 +3441,232 @@ impl ControlPlane {
         .map_err(Into::into)
     }
 
+    fn latest_work_session_for_job_locked(
+        &self,
+        conn: &Connection,
+        job_id: &str,
+    ) -> Result<Option<PersistedWorkSessionRecord>> {
+        conn.query_row(
+            "SELECT session_id, job_id, network_id, model_version_id, status, active_segment_id,
+                    state_owner_device_id, state_transfer_policy, state_sequence_position,
+                    last_error, updated_at
+             FROM work_sessions
+             WHERE job_id = ?1
+             ORDER BY updated_at DESC, session_id DESC
+             LIMIT 1",
+            [job_id],
+            |row| {
+                Ok(PersistedWorkSessionRecord {
+                    session_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    network_id: row.get(2)?,
+                    model_version_id: row.get(3)?,
+                    status: row.get(4)?,
+                    active_segment_id: row.get(5)?,
+                    state_owner_device_id: row.get(6)?,
+                    state_transfer_policy: row.get(7)?,
+                    state_sequence_position: row.get::<_, Option<i64>>(8)?.map(|value| value as u32),
+                    last_error: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn latest_rollout_engine_status_for_session_locked(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Option<RolloutEngineStatus>> {
+        conn.query_row(
+            "SELECT engine_id, backend, backend_version, active_weight_version_label,
+                    determinism_mode, paused_request_count, resumed_request_count,
+                    refit_in_progress, refit_method, refit_propagation_lag_ms,
+                    memory_regions_json
+             FROM rollout_engine_status_snapshots
+             WHERE session_id = ?1
+             ORDER BY updated_at DESC, engine_id ASC
+             LIMIT 1",
+            [session_id],
+            |row| {
+                Ok(RolloutEngineStatus {
+                    engine_id: row.get(0)?,
+                    backend: row.get(1)?,
+                    backend_version: row.get(2)?,
+                    active_weight_version_label: row.get(3)?,
+                    determinism_mode: parse_json_column(row.get(4)?)?,
+                    paused_request_count: row.get::<_, i64>(5)? as u32,
+                    resumed_request_count: row.get::<_, i64>(6)? as u32,
+                    refit_in_progress: row.get(7)?,
+                    refit_method: parse_json_column_opt(row.get(8)?)?,
+                    refit_propagation_lag_ms: row.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                    memory_regions: parse_json_column(row.get(10)?)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn role_group_statuses_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<Vec<RoleGroupStatus>> {
+        let mut stmt = conn.prepare(
+            "SELECT group_id, session_id, job_id, model_version_id, workload_kind, role,
+                    execution_island_id, compatibility_class, backend_contract_hash,
+                    fast_path_eligible, island_class, transport_tier, engine_id, backend,
+                    backend_version, active_weight_version_label, determinism_mode,
+                    paused_request_count, resumed_request_count, refit_in_progress,
+                    refit_method, refit_propagation_lag_ms, memory_regions_json
+             FROM rollout_engine_status_snapshots
+             WHERE network_id = ?1
+             ORDER BY updated_at DESC, engine_id ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                parse_json_column::<WorkloadKind>(row.get(4)?)?,
+                parse_json_column::<RoleKind>(row.get(5)?)?,
+                row.get::<_, String>(6)?,
+                parse_json_column(row.get(7)?)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, bool>(9)?,
+                parse_json_column(row.get(10)?)?,
+                parse_json_column(row.get(11)?)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                parse_json_column(row.get(16)?)?,
+                row.get::<_, i64>(17)? as u32,
+                row.get::<_, i64>(18)? as u32,
+                row.get::<_, bool>(19)?,
+                parse_json_column_opt(row.get(20)?)?,
+                row.get::<_, Option<i64>>(21)?.map(|value| value as u64),
+                parse_json_column(row.get(22)?)?,
+            ))
+        })?;
+
+        let mut grouped = BTreeMap::<String, RoleGroupStatus>::new();
+        for row in rows {
+            let (
+                group_id,
+                session_id,
+                job_id,
+                model_version_id,
+                workload_kind,
+                role,
+                execution_island_id,
+                compatibility_class,
+                backend_contract_hash,
+                fast_path_eligible,
+                island_class,
+                transport_tier,
+                engine_id,
+                backend,
+                backend_version,
+                active_weight_version_label,
+                determinism_mode,
+                paused_request_count,
+                resumed_request_count,
+                refit_in_progress,
+                refit_method,
+                refit_propagation_lag_ms,
+                memory_regions,
+            ) = row?;
+
+            if let Some(status) = grouped.get_mut(&group_id) {
+                status.member_count += 1;
+                continue;
+            }
+
+            grouped.insert(
+                group_id.clone(),
+                RoleGroupStatus {
+                    group_id,
+                    session_id,
+                    job_id,
+                    network_id: network_id.to_string(),
+                    model_version_id,
+                    workload_kind,
+                    role,
+                    execution_island_id,
+                    compatibility_class,
+                    backend_contract_hash,
+                    fast_path_eligible,
+                    island_class,
+                    transport_tier,
+                    member_count: 1,
+                    lease: None,
+                    workload: None,
+                    members: Vec::new(),
+                    role_telemetry: None,
+                    provider_telemetry: None,
+                    rollout_engine: Some(RolloutEngineStatus {
+                        engine_id,
+                        backend,
+                        backend_version,
+                        active_weight_version_label,
+                        determinism_mode,
+                        paused_request_count,
+                        resumed_request_count,
+                        refit_in_progress,
+                        refit_method,
+                        refit_propagation_lag_ms,
+                        memory_regions,
+                    }),
+                },
+            );
+        }
+
+        Ok(grouped.into_values().collect())
+    }
+
+    fn build_work_session_status_locked(
+        &self,
+        conn: &Connection,
+        record: &PersistedWorkSessionRecord,
+    ) -> Result<WorkSessionStatus> {
+        let checkpoint = self.latest_checkpoint_for_session_locked(conn, &record.session_id)?;
+        Ok(WorkSessionStatus {
+            session_id: record.session_id.clone(),
+            status: record.status.clone(),
+            active_segment_id: record.active_segment_id.clone(),
+            state_owner_device_id: record.state_owner_device_id.clone(),
+            state_transfer_policy: parse_state_transfer_policy(&record.state_transfer_policy)?,
+            state_sequence_position: record.state_sequence_position,
+            latest_batch_size: None,
+            latest_active_work_items: None,
+            latest_deferred_work_items: None,
+            lease_work_ids: Vec::new(),
+            lease_target_worker_count: None,
+            lease_target_batch_size: None,
+            cohort_key: None,
+            cohort_total_items: None,
+            cohort_ready_items: None,
+            cohort_blocked_items: None,
+            cohort_leased_items: None,
+            cohort_active_items: None,
+            state_checkpoint_device_id: checkpoint.as_ref().map(|value| value.custody_device_id.clone()),
+            state_checkpoint_created_at: checkpoint.as_ref().map(|value| value.created_at.clone()),
+            updated_at: record.updated_at.clone(),
+            last_error: record.last_error.clone(),
+            checkpoint: None,
+            replicas: Vec::new(),
+            recent_batches: Vec::new(),
+            role_telemetry: None,
+            rollout_engine: self.latest_rollout_engine_status_for_session_locked(conn, &record.session_id)?,
+            observability_events: Vec::new(),
+        })
+    }
+
     fn latest_checkpoint_for_session_locked(
         &self,
         conn: &Connection,
@@ -4158,6 +4476,18 @@ fn enum_label<T: serde::Serialize>(value: T) -> serde_json::Result<String> {
     match serde_json::to_value(value)? {
         serde_json::Value::String(label) => Ok(label),
         other => serde_json::to_string(&other),
+    }
+}
+
+fn parse_state_transfer_policy(value: &str) -> Result<StateTransferPolicy> {
+    match value {
+        "co_located" => Ok(StateTransferPolicy::CoLocated),
+        "checkpoint_handoff" => Ok(StateTransferPolicy::CheckpointHandoff),
+        "live_state_handoff" => Ok(StateTransferPolicy::LiveStateHandoff),
+        other => Err(ControlPlaneError::invalid(
+            "invalid_state_transfer_policy",
+            format!("unsupported state transfer policy {other}"),
+        )),
     }
 }
 

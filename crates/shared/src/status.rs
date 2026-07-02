@@ -234,7 +234,7 @@ pub struct WorkReplicaStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutEngineMemoryRegionStatus {
     pub region: RolloutMemoryRegion,
     pub resident: bool,

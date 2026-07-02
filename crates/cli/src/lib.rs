@@ -250,6 +250,32 @@ pub fn render_scheduler_status(
             item.lease_owner_device_id.as_deref().unwrap_or("unleased")
         )?;
     }
+    for group in response.role_groups.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- role_group={} role={:?} members={} fast_path={} engine={} paused={} resumed={} refit_in_progress={}",
+            group.group_id,
+            group.role,
+            group.member_count,
+            group.fast_path_eligible,
+            group.rollout_engine
+                .as_ref()
+                .map(|engine| engine.engine_id.as_str())
+                .unwrap_or("none"),
+            group.rollout_engine
+                .as_ref()
+                .map(|engine| engine.paused_request_count)
+                .unwrap_or(0),
+            group.rollout_engine
+                .as_ref()
+                .map(|engine| engine.resumed_request_count)
+                .unwrap_or(0),
+            group.rollout_engine
+                .as_ref()
+                .map(|engine| engine.refit_in_progress)
+                .unwrap_or(false)
+        )?;
+    }
     Ok(out)
 }
 
@@ -379,6 +405,35 @@ pub fn render_job_status(response: &WorkJobStatusResponse, format: OutputFormat)
             assignment.assigned_capacity_units,
             assignment.failure_reason.as_deref().unwrap_or("none")
         )?;
+    }
+    if let Some(session) = &response.session {
+        writeln!(
+            &mut out,
+            "session={} state_owner={} transfer_policy={:?} checkpoint_device={}",
+            session.session_id,
+            session.state_owner_device_id,
+            session.state_transfer_policy,
+            session
+                .state_checkpoint_device_id
+                .as_deref()
+                .unwrap_or("none")
+        )?;
+        if let Some(engine) = &session.rollout_engine {
+            writeln!(
+                &mut out,
+                "rollout_engine={} backend={} weights={} paused={} resumed={} refit_in_progress={} regions={}",
+                engine.engine_id,
+                engine.backend,
+                engine
+                    .active_weight_version_label
+                    .as_deref()
+                    .unwrap_or("none"),
+                engine.paused_request_count,
+                engine.resumed_request_count,
+                engine.refit_in_progress,
+                engine.memory_regions.len()
+            )?;
+        }
     }
     Ok(out)
 }

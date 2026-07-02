@@ -103,11 +103,91 @@ fn fixture_scheduler() -> serde_json::Value {
         "status": "ready",
         "updated_at": "2026-07-01T00:00:00Z"
       }],
-      "role_groups": [],
+      "role_groups": [{
+        "group_id": "group-1",
+        "session_id": "session-1",
+        "job_id": "job-1",
+        "network_id": "net-1",
+        "model_version_id": "model-v1",
+        "workload_kind": "rl_rollout",
+        "role": "actor",
+        "execution_island_id": "island-1",
+        "compatibility_class": "metal_fast_path",
+        "backend_contract_hash": "contract-hash-1",
+        "fast_path_eligible": true,
+        "island_class": "provider_homogeneous_fast_pod",
+        "transport_tier": "direct_preferred",
+        "member_count": 1,
+        "members": [],
+        "rollout_engine": {
+          "engine_id": "actor-engine-1",
+          "backend": "zipml-native-rollout",
+          "backend_version": "0.1.0",
+          "active_weight_version_label": "policy-v3",
+          "determinism_mode": "deterministic",
+          "paused_request_count": 2,
+          "resumed_request_count": 5,
+          "refit_in_progress": true,
+          "refit_method": "from_distributed",
+          "refit_propagation_lag_ms": 42,
+          "memory_regions": [{
+            "region": "weights",
+            "resident": true,
+            "bytes_reserved": 4096
+          }]
+        }
+      }],
       "state_residency": [],
       "recovery_events": [],
       "scheduler_events": [],
       "observability_manifest_version": 1
+    })
+}
+
+fn fixture_job_status() -> serde_json::Value {
+    json!({
+      "success": true,
+      "observability_manifest_version": 1,
+      "job_id": "job-1",
+      "network_id": "net-1",
+      "workload_kind": "rl_rollout",
+      "model_version_id": "model-v1",
+      "status": "running",
+      "processed_items": 128,
+      "execution_time_ms": 6400,
+      "active_segment_id": "segment-1",
+      "error": null,
+      "assignments": [],
+      "session": {
+        "session_id": "session-1",
+        "status": "ready",
+        "active_segment_id": "segment-1",
+        "state_owner_device_id": "device-1",
+        "state_transfer_policy": "checkpoint_handoff",
+        "state_sequence_position": 32,
+        "updated_at": "2026-07-01T00:00:00Z",
+        "state_checkpoint_device_id": "device-1",
+        "state_checkpoint_created_at": "2026-07-01T00:00:00Z",
+        "replicas": [],
+        "recent_batches": [],
+        "rollout_engine": {
+          "engine_id": "actor-engine-1",
+          "backend": "zipml-native-rollout",
+          "backend_version": "0.1.0",
+          "active_weight_version_label": "policy-v3",
+          "determinism_mode": "deterministic",
+          "paused_request_count": 2,
+          "resumed_request_count": 5,
+          "refit_in_progress": true,
+          "refit_method": "from_distributed",
+          "refit_propagation_lag_ms": 42,
+          "memory_regions": [{
+            "region": "weights",
+            "resident": true,
+            "bytes_reserved": 4096
+          }]
+        }
+      }
     })
 }
 
@@ -211,6 +291,36 @@ fn scheduler_status_renders_json() {
         .success()
         .stdout(predicate::str::contains("\"network_id\": \"net-1\""))
         .stdout(predicate::str::contains("\"ready\": true"));
+}
+
+#[test]
+fn scheduler_status_renders_rollout_group_summary_in_text() {
+    let temp = TempDir::new().unwrap();
+    let path = write_json(&temp, "scheduler.json", fixture_scheduler());
+
+    bin()
+        .args(["status", "scheduler"])
+        .arg(path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("role_group=group-1"))
+        .stdout(predicate::str::contains("engine=actor-engine-1"))
+        .stdout(predicate::str::contains("refit_in_progress=true"));
+}
+
+#[test]
+fn job_status_renders_rollout_engine_summary_in_text() {
+    let temp = TempDir::new().unwrap();
+    let path = write_json(&temp, "job-status.json", fixture_job_status());
+
+    bin()
+        .args(["job", "status"])
+        .arg(path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("session=session-1"))
+        .stdout(predicate::str::contains("rollout_engine=actor-engine-1"))
+        .stdout(predicate::str::contains("weights=policy-v3"));
 }
 
 #[test]

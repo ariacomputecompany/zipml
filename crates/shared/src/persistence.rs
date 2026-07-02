@@ -10,9 +10,15 @@ use crate::domain::{
 };
 use crate::failover::{RecoveryFailureKind, RecoveryRoleState, StaleWorkAction};
 use crate::rollout::RolloutRoutingProvenance;
-use crate::runtime::{RoleKind, WorkClaimMode, WorkloadKind};
+use crate::runtime::{
+    ExecutionIslandClass, RoleKind, TransportCapabilityTier, WorkClaimMode, WorkloadKind,
+};
 use crate::status::{
     ArtifactTransferSessionStatus, CheckpointRestoreStatus, RetentionPolicyStatus,
+    RolloutEngineMemoryRegionStatus,
+};
+use crate::{
+    ProviderCompatibilityClass, RolloutDeterminismMode, RolloutWeightRefitMethod,
 };
 use crate::verification::{GateStatus, ReleaseStage, VerificationRunnerKind};
 
@@ -33,6 +39,7 @@ pub enum PersistenceEntityKind {
     ReplayTraceIndex,
     ReplayCacheEntry,
     ReplayDedupRecord,
+    RolloutEngineStatus,
     EnvironmentContract,
     EnvironmentWorker,
     ObservationActionBinding,
@@ -349,6 +356,43 @@ pub struct ReplayCacheEntryRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
     pub bytes_cached: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedRolloutEngineStatusRecord {
+    pub engine_id: String,
+    pub device_id: String,
+    pub job_id: String,
+    pub session_id: String,
+    pub network_id: String,
+    pub group_id: String,
+    pub execution_island_id: String,
+    pub model_version_id: String,
+    pub workload_kind: WorkloadKind,
+    pub role: RoleKind,
+    pub ring_position: u32,
+    pub assigned_capacity_units: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_contract_hash: Option<String>,
+    pub compatibility_class: ProviderCompatibilityClass,
+    pub fast_path_eligible: bool,
+    pub island_class: ExecutionIslandClass,
+    pub transport_tier: TransportCapabilityTier,
+    pub backend: String,
+    pub backend_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    pub determinism_mode: RolloutDeterminismMode,
+    pub paused_request_count: u32,
+    pub resumed_request_count: u32,
+    pub refit_in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refit_method: Option<RolloutWeightRefitMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refit_propagation_lag_ms: Option<u64>,
+    #[serde(default)]
+    pub memory_regions: Vec<RolloutEngineMemoryRegionStatus>,
     pub updated_at: String,
 }
 
@@ -751,7 +795,7 @@ pub struct ReleaseGateReportRecord {
 
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 6,
+        schema_version: 7,
         tables: vec![
             table(
                 "networks",
@@ -921,6 +965,19 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("dedup_key"),
                     text("status"),
                     ts("created_at"),
+                ],
+            ),
+            table(
+                "rollout_engine_status_snapshots",
+                PersistenceEntityKind::RolloutEngineStatus,
+                vec![
+                    pk("engine_id"),
+                    text("device_id"),
+                    text("job_id"),
+                    text("session_id"),
+                    text("group_id"),
+                    text("backend"),
+                    ts("updated_at"),
                 ],
             ),
             table(
