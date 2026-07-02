@@ -1,30 +1,34 @@
 use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity};
 use serde::{Deserialize, Serialize};
-use shared::{ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace, RolloutTraceEnvelope};
+use shared::{
+    ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace, RolloutTraceEnvelope,
+    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendSession {
     pub session_id: String,
     pub backend_name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendStartRequest {
     pub identity: RlRuntimeIdentity,
     pub config: RlRuntimeConfig,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendUpdateRequest {
     pub update_id: String,
     pub target_policy_sequence: u64,
     pub admitted_replays: Vec<ReplayTrace>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendUpdateResult {
     pub committed_step: u64,
     pub backend_state_reference: String,
@@ -62,6 +66,70 @@ pub trait RlTrainerBackend {
         session: &BackendSession,
         publication: &RlPolicyPublicationRecord,
     ) -> Result<(), RlRuntimeError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainerWorkerControlPlane {
+    pub requests_dir: PathBuf,
+    pub responses_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+impl TrainerWorkerControlPlane {
+    pub fn new(requests_dir: PathBuf, responses_dir: PathBuf, timeout: Duration) -> Self {
+        Self {
+            requests_dir,
+            responses_dir,
+            timeout,
+        }
+    }
+
+    pub fn from_env() -> Result<Self, RlRuntimeError> {
+        Ok(Self {
+            requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
+            responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
+            timeout: Duration::from_secs(5),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PytorchRlTrainerBackend {
+    assets: NativeRlTrainerAssets,
+    config: NativeRlConfig,
+    control_plane: TrainerWorkerControlPlane,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchRlStartPayload {
+    trainer_kind: String,
+    request: BackendStartRequest,
+    assets: NativeRlTrainerAssets,
+    config: NativeRlConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchRlRestorePayload {
+    trainer_kind: String,
+    checkpoint: RlLearnerCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchRlUpdatePayload {
+    trainer_kind: String,
+    request: BackendUpdateRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchRlCheckpointPayload {
+    trainer_kind: String,
+    checkpoint: RlLearnerCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchRlPublicationPayload {
+    trainer_kind: String,
+    publication: RlPolicyPublicationRecord,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -556,6 +624,89 @@ impl NativeRlTrainerBackend {
     }
 }
 
+impl PytorchRlTrainerBackend {
+    pub fn new(
+        assets: NativeRlTrainerAssets,
+        config: NativeRlConfig,
+        control_plane: TrainerWorkerControlPlane,
+    ) -> Result<Self, RlRuntimeError> {
+        let config = config.validate()?;
+        fs::create_dir_all(config.artifact_root.join("checkpoints")).map_err(io_error)?;
+        fs::create_dir_all(config.artifact_root.join("publications")).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.requests_dir).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.responses_dir).map_err(io_error)?;
+        Ok(Self {
+            assets,
+            config,
+            control_plane,
+        })
+    }
+
+    pub fn from_env(
+        assets: NativeRlTrainerAssets,
+        config: NativeRlConfig,
+    ) -> Result<Self, RlRuntimeError> {
+        Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
+    }
+
+    fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: TrainerWorkerRpcMethod,
+        session_id: Option<&str>,
+        payload: &T,
+    ) -> Result<R, RlRuntimeError> {
+        let request_id = next_request_id();
+        let request_path = self
+            .control_plane
+            .requests_dir
+            .join(format!("{request_id}.json"));
+        let response_path = self
+            .control_plane
+            .responses_dir
+            .join(format!("{request_id}.json"));
+        if response_path.exists() {
+            fs::remove_file(&response_path).map_err(io_error)?;
+        }
+        let request = TrainerWorkerRpcRequest {
+            request_id: request_id.clone(),
+            session_id: session_id.map(ToOwned::to_owned),
+            method,
+            payload: serde_json::to_value(payload).map_err(json_error)?,
+        };
+        fs::write(
+            &request_path,
+            serde_json::to_vec_pretty(&request).map_err(json_error)?,
+        )
+        .map_err(io_error)?;
+
+        let deadline = std::time::Instant::now() + self.control_plane.timeout;
+        while std::time::Instant::now() < deadline {
+            if response_path.exists() {
+                let response: TrainerWorkerRpcResponse =
+                    serde_json::from_str(&fs::read_to_string(&response_path).map_err(io_error)?)
+                        .map_err(json_error)?;
+                if !response.success {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "trainer worker request failed".to_string());
+                    return Err(RlRuntimeError::Backend(message));
+                }
+                let payload = response.payload.ok_or_else(|| {
+                    RlRuntimeError::Backend("trainer worker response payload missing".to_string())
+                })?;
+                return serde_json::from_value(payload).map_err(json_error);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        Err(RlRuntimeError::Backend(format!(
+            "trainer worker request timed out after {:?}",
+            self.control_plane.timeout
+        )))
+    }
+}
+
 impl RlTrainerBackend for NativeRlTrainerBackend {
     fn backend_name(&self) -> &'static str {
         "zipml-native-rl"
@@ -723,6 +874,91 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
             .published_policy_ids
             .push(publication.publication_id.clone());
         self.persist_publication_bundle(session, publication)?;
+        Ok(())
+    }
+}
+
+impl RlTrainerBackend for PytorchRlTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        "pytorch_rl"
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, RlRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::StartSession,
+            None,
+            &PytorchRlStartPayload {
+                trainer_kind: "rl".to_string(),
+                request: request.clone(),
+                assets: self.assets.clone(),
+                config: self.config.clone(),
+            },
+        )
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::RestoreCheckpoint,
+            Some(&session.session_id),
+            &PytorchRlRestorePayload {
+                trainer_kind: "rl".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn run_update(
+        &mut self,
+        session: &BackendSession,
+        request: &BackendUpdateRequest,
+    ) -> Result<BackendUpdateResult, RlRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::RunRlUpdate,
+            Some(&session.session_id),
+            &PytorchRlUpdatePayload {
+                trainer_kind: "rl".to_string(),
+                request: request.clone(),
+            },
+        )
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::WriteCheckpoint,
+            Some(&session.session_id),
+            &PytorchRlCheckpointPayload {
+                trainer_kind: "rl".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn publish_policy(
+        &mut self,
+        session: &BackendSession,
+        publication: &RlPolicyPublicationRecord,
+    ) -> Result<(), RlRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::PublishPolicy,
+            Some(&session.session_id),
+            &PytorchRlPublicationPayload {
+                trainer_kind: "rl".to_string(),
+                publication: publication.clone(),
+            },
+        )?;
         Ok(())
     }
 }
@@ -943,6 +1179,20 @@ fn json_error(error: serde_json::Error) -> RlRuntimeError {
     RlRuntimeError::Backend(error.to_string())
 }
 
+fn env_required(name: &str) -> Result<String, RlRuntimeError> {
+    std::env::var(name).map_err(|_| {
+        RlRuntimeError::Backend(format!("missing required environment variable {name}"))
+    })
+}
+
+fn next_request_id() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("rl-{nonce}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +1205,8 @@ mod tests {
     };
     use std::env;
     use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::Duration;
     use time::OffsetDateTime;
 
     #[test]
@@ -1217,6 +1469,79 @@ mod tests {
         assert!(update.effective_learning_rate > 0.0);
         assert!(update.importance_weight_mean <= 1.05);
         assert!(update.importance_weight_mean >= 0.95);
+    }
+
+    #[test]
+    fn pytorch_backend_client_emits_rl_worker_contract() {
+        let root = artifact_root("pytorch-contract");
+        let requests_dir = root.join("requests");
+        let responses_dir = root.join("responses");
+        fs::create_dir_all(&requests_dir).expect("requests dir");
+        fs::create_dir_all(&responses_dir).expect("responses dir");
+
+        let mut backend = PytorchRlTrainerBackend::new(
+            trainer_assets(),
+            NativeRlConfig {
+                artifact_root: root.clone(),
+                ..NativeRlConfig::default()
+            },
+            TrainerWorkerControlPlane::new(
+                requests_dir.clone(),
+                responses_dir.clone(),
+                Duration::from_secs(2),
+            ),
+        )
+        .expect("backend");
+
+        let responder = thread::spawn(move || {
+            let request_path = loop {
+                let mut entries = fs::read_dir(&requests_dir)
+                    .expect("read request dir")
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>();
+                entries.sort_by_key(|entry| entry.file_name());
+                if let Some(entry) = entries.into_iter().next() {
+                    break entry.path();
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            let request: TrainerWorkerRpcRequest =
+                serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
+                    .expect("request json");
+            assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+            assert_eq!(request.payload["trainer_kind"], "rl");
+            assert_eq!(
+                request.payload["request"]["identity"]["job"]["job_id"],
+                "job-rl-1"
+            );
+
+            let response = TrainerWorkerRpcResponse {
+                request_id: request.request_id.clone(),
+                success: true,
+                payload: Some(
+                    serde_json::to_value(BackendSession {
+                        session_id: "native-rl:job-rl-1:device-1".to_string(),
+                        backend_name: "pytorch_rl".to_string(),
+                    })
+                    .expect("payload"),
+                ),
+                error: None,
+            };
+            fs::write(
+                responses_dir.join(format!("{}.json", request.request_id)),
+                serde_json::to_vec_pretty(&response).expect("response bytes"),
+            )
+            .expect("write response");
+        });
+
+        let session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("start session");
+        assert_eq!(session.backend_name, "pytorch_rl");
+        responder.join().expect("responder");
     }
 
     fn build_backend(root: &Path) -> Result<NativeRlTrainerBackend, RlRuntimeError> {

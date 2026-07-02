@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use shared::{
     ArtifactManifestRecord, ArtifactTierLocationRecord, AuthorizationDeniedReason,
     CheckpointPublicationRecord, OptimizerStateShardRecord, PersistedCheckpointRecord, ReplayTrace,
@@ -12,7 +14,7 @@ use shared::{
     WorkloadKind,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RlRuntimeConfig {
     pub max_replay_traces_per_update: usize,
     pub min_replay_traces_per_update: usize,
@@ -49,7 +51,7 @@ impl RlRuntimeConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlRuntimeSeed {
     pub job: TrainingJob,
     pub assignment: RoleAssignment,
@@ -60,7 +62,7 @@ pub struct RlRuntimeSeed {
     pub security: RuntimeSecuritySnapshot,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlPersistedReplaySeed {
     pub job: TrainingJob,
     pub assignment: RoleAssignment,
@@ -74,13 +76,13 @@ pub struct RlPersistedReplaySeed {
     pub security: RuntimeSecuritySnapshot,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RlRuntimeIdentity {
     pub job: TrainingJob,
     pub assignment: RoleAssignment,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RlLearnerCheckpoint {
     pub record: PersistedCheckpointRecord,
     pub publication: CheckpointPublicationRecord,
@@ -94,7 +96,7 @@ pub struct RlLearnerCheckpoint {
     pub applied_replay_trace_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RlRuntimeMetrics {
     pub updates_started: u64,
     pub updates_committed: u64,
@@ -106,7 +108,7 @@ pub struct RlRuntimeMetrics {
     pub blocked_updates: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RlUpdateReport {
     pub status: RlLearnerStatusSnapshot,
     pub update_state: Option<RlLearnerUpdateState>,

@@ -238,6 +238,130 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 (root / "artifacts" / "metrics" / "metrics-1.json").exists()
             )
 
+    def test_rl_session_runs_update_and_publishes_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = TrainerWorkerRuntime(
+                worker_id="worker-rl",
+                runtime_family="rl",
+                protocol="zipml_trainer_worker_v1",
+                paths=make_paths(root),
+            )
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "rl-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "assets": {
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                            "reference_model_version_id": "reference-v1",
+                            "reward_model_version_id": "reward-v1",
+                            "verifier_model_version_id": "verifier-v1",
+                        },
+                        "config": {
+                            "algorithm": "ppo",
+                            "learning_rate_micros": 50000,
+                            "clip_range_micros": 200000,
+                            "value_loss_coef_micros": 500000,
+                            "kl_coef_micros": 80000,
+                            "entropy_coef_micros": 10000,
+                            "max_grad_norm_micros": 1000000,
+                            "minibatch_target_samples": 8,
+                            "gradient_accumulation_steps": 4,
+                            "reward_normalization_epsilon_micros": 1000,
+                            "off_policy_clip_micros": 250000,
+                            "initial_loss_scale": 128.0,
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-rl-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "assignment": {"device_id": "device-1"},
+                            }
+                        },
+                    },
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+
+            update = runtime.handle_request(
+                {
+                    "request_id": "rl-update",
+                    "session_id": session_id,
+                    "method": "run_rl_update",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "request": {
+                            "update_id": "update-1",
+                            "target_policy_sequence": 7,
+                            "admitted_replays": [
+                                {
+                                    "replay_trace_id": "replay-a",
+                                    "sample_count": 2,
+                                    "token_count": 128,
+                                    "content_hash": "hash-a",
+                                    "max_logprob_drift_micros": 220000,
+                                    "reward_model_version_id": "reward-v1",
+                                }
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(update["success"])
+            self.assertEqual(update["payload"]["committed_step"], 1)
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "rl-ckpt",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "rl-ckpt-1"},
+                            "backend_state_reference": update["payload"][
+                                "backend_state_reference"
+                            ],
+                            "committed_step": 1,
+                            "policy_sequence": 7,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"])
+            self.assertTrue(
+                (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "state.json").exists()
+            )
+
+            publication = runtime.handle_request(
+                {
+                    "request_id": "rl-pub",
+                    "session_id": session_id,
+                    "method": "publish_policy",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "publication": {
+                            "publication_id": "pub-7",
+                            "policy": {"sequence": 7},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(publication["success"])
+            self.assertTrue(
+                (root / "artifacts" / "publications" / "pub-7.json").exists()
+            )
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
     def test_sft_session_runs_micro_batch_and_writes_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
