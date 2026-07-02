@@ -3,7 +3,8 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use shared::{
-    AuthorizationDeniedReason, CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace,
+    ArtifactManifestRecord, ArtifactTierLocationRecord, AuthorizationDeniedReason,
+    CheckpointPublicationRecord, OptimizerStateShardRecord, PersistedCheckpointRecord, ReplayTrace,
     ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode, RlActorVersionState,
     RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
     RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
@@ -83,6 +84,9 @@ pub struct RlRuntimeIdentity {
 pub struct RlLearnerCheckpoint {
     pub record: PersistedCheckpointRecord,
     pub publication: CheckpointPublicationRecord,
+    pub artifact_manifest: ArtifactManifestRecord,
+    pub tier_locations: Vec<ArtifactTierLocationRecord>,
+    pub optimizer_state_shards: Vec<OptimizerStateShardRecord>,
     pub backend_state_reference: String,
     pub committed_step: u64,
     pub policy_sequence: u64,

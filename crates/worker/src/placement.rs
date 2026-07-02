@@ -1,60 +1,9 @@
-use serde::{Deserialize, Serialize};
-use shared::{RoleKind, SchedulerBlockedReason, WorkloadKind};
+use shared::{
+    PlacementCandidate, PlacementDecision, PlacementRequest, PlacementWorkerState,
+    SchedulerBlockedReason,
+};
 
 use crate::WorkerRuntimeError;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlacementRequest {
-    pub assignment_id: String,
-    pub role: RoleKind,
-    pub workload_kind: WorkloadKind,
-    pub required_capacity_units: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preferred_worker_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub required_device_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_version_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlacementWorkerState {
-    pub worker_id: String,
-    pub device_id: String,
-    pub online: bool,
-    pub capacity_units: u32,
-    pub active_capacity_units: u32,
-    pub inflight_samples: u32,
-    #[serde(default)]
-    pub supported_roles: Vec<RoleKind>,
-    #[serde(default)]
-    pub loaded_model_version_ids: Vec<String>,
-}
-
-impl PlacementWorkerState {
-    pub fn available_capacity_units(&self) -> u32 {
-        self.capacity_units
-            .saturating_sub(self.active_capacity_units)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlacementCandidate {
-    pub worker_id: String,
-    pub score: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocked_reason: Option<SchedulerBlockedReason>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlacementDecision {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_worker_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocked_reason: Option<SchedulerBlockedReason>,
-    #[serde(default)]
-    pub candidates: Vec<PlacementCandidate>,
-}
 
 pub fn place_assignment(
     request: &PlacementRequest,

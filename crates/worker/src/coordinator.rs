@@ -1,41 +1,6 @@
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-
-use crate::transport::SampleTransportStatus;
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct DrainCoordinatorConfig {
-    pub pause_backpressure_ratio: f64,
-    pub resume_backpressure_ratio: f64,
-    pub max_inflight_items: usize,
-}
-
-impl Default for DrainCoordinatorConfig {
-    fn default() -> Self {
-        Self {
-            pause_backpressure_ratio: 0.80,
-            resume_backpressure_ratio: 0.35,
-            max_inflight_items: 128,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DrainDirectiveKind {
-    Continue,
-    PauseIngress,
-    DrainLearner,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DrainDirective {
-    pub kind: DrainDirectiveKind,
-    #[serde(default)]
-    pub paused_worker_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
+use shared::{DrainCoordinatorConfig, DrainDirective, DrainDirectiveKind, SampleTransportStatus};
 
 pub struct LearnerDrainCoordinator {
     config: DrainCoordinatorConfig,

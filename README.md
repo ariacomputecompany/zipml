@@ -131,6 +131,7 @@ No silent fallback between modes.
 - device bootstrap and identity
 - provider selection and runtime binding
 - resource locking and local lifecycle management
+- host-local runtime state under `~/.zipml`
 - durable checkpoint interactions
 - transport initialization and health reporting
 

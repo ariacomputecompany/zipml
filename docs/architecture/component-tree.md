@@ -28,9 +28,10 @@ This document is the canonical component map for the first production build.
   RL learner plus disaggregated actor/reward integration.
 - `runtimes/sync-train`
   Tighter synchronous training inside bounded homogeneous islands.
-- `agents/worker`
-  Device bootstrap, heartbeat, local resource locking, provider binding, and
-  runtime launch shell.
+- `crates/worker`
+  Device bootstrap, heartbeat supervision, local resource locking, host-local
+  runtime state under `~/.zipml`, placement, sample transport, and runtime
+  launch shell.
 - `tools/fozzy`
   Deterministic system testing, replay, trace verification, and CI checks.
 

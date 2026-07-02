@@ -83,6 +83,7 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 name = "artifact"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "shared",
  "time",
 ]
@@ -178,6 +179,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "clap",
+ "control-plane",
  "predicates",
  "serde",
  "serde_json",
@@ -486,6 +488,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 name = "rl"
 version = "0.1.0"
 dependencies = [
+ "artifact",
  "serde",
  "serde_json",
  "shared",
@@ -576,6 +579,7 @@ dependencies = [
 name = "sft"
 version = "0.1.0"
 dependencies = [
+ "artifact",
  "serde",
  "serde_json",
  "shared",

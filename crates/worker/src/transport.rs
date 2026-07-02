@@ -1,43 +1,8 @@
 use std::collections::VecDeque;
 
-use serde::{Deserialize, Serialize};
+use shared::{SampleEnvelope, SampleTransportConfig, SampleTransportStatus};
 
 use crate::WorkerRuntimeError;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SampleEnvelope {
-    pub sample_id: String,
-    pub session_id: String,
-    pub payload_bytes: u64,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SampleTransportConfig {
-    pub max_queue_items: usize,
-    pub max_queue_bytes: u64,
-    pub max_inflight_items: usize,
-    pub max_payload_bytes: u64,
-}
-
-impl Default for SampleTransportConfig {
-    fn default() -> Self {
-        Self {
-            max_queue_items: 512,
-            max_queue_bytes: 128 * 1024 * 1024,
-            max_inflight_items: 256,
-            max_payload_bytes: 8 * 1024 * 1024,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SampleTransportStatus {
-    pub queued_items: usize,
-    pub queued_bytes: u64,
-    pub inflight_items: usize,
-    pub dropped_items: u64,
-    pub backpressure_ratio: f64,
-}
 
 pub struct SampleTransport {
     config: SampleTransportConfig,

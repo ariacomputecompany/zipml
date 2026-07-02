@@ -1,16 +1,20 @@
+use artifact::{
+    materialize_checkpoint, plan_restore, CheckpointMaterializationRequest, RestorePlanRequest,
+    TrainerStateComponent,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use shared::{
     authorize_runtime_request, checkpoint_layout_is_compatible, evaluate_rl_replay_candidate,
     learner_parallelism_layout, recover_rl_learner_update, summarize_rl_actor_version_skew,
-    AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
-    CheckpointPublicationRecord, CheckpointRestoreCompatibility, FailoverDecision,
-    PersistedCheckpointRecord, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode, RlActorStatus, RlActorVersionState,
-    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
-    RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord,
-    RlPolicyVersion, RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
-    SensitiveActionKind, WorkloadKind,
+    ArtifactFormat, ArtifactKind, ArtifactTier, AuthorizationDeniedReason, AuthorizationRequest,
+    AuthorizationStatus, CheckpointPublicationRecord, CheckpointRestoreCompatibility,
+    FailoverDecision, IntegrityAlgorithm, PersistedCheckpointRecord, ReplayIntegrityStatus,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode,
+    RlActorStatus, RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
+    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState,
+    RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind, SecuredResourceKind,
+    SensitiveActionAuditEvent, SensitiveActionKind, WorkloadKind,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -482,6 +486,42 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                 Some(SecuredResourceKind::Checkpoint),
                 Some(checkpoint.record.checkpoint_id.clone()),
             )?;
+            let target_parallelism_layout = learner_parallelism_layout(&self.identity.assignment)
+                .unwrap_or_else(shared::ParallelismLayout::single_process);
+            plan_restore(&RestorePlanRequest {
+                checkpoint: shared::CheckpointRecord {
+                    checkpoint_id: checkpoint.record.checkpoint_id.clone(),
+                    job_id: checkpoint.record.job_id.clone(),
+                    model_version_id: checkpoint.record.model_version_id.clone(),
+                    adapter_version_id: checkpoint.record.adapter_version_id.clone(),
+                    workload_kind: checkpoint.record.workload_kind,
+                    step: checkpoint.committed_step,
+                    global_sample_count: checkpoint.applied_replay_trace_ids.len() as u64,
+                    size_bytes: checkpoint.record.size_bytes,
+                    storage_uri: checkpoint.record.storage_uri.clone(),
+                    content_hash: checkpoint.record.content_hash.clone(),
+                    artifact_manifest_id: checkpoint.record.artifact_manifest_id.clone(),
+                    storage_tier: checkpoint
+                        .record
+                        .storage_tier
+                        .as_deref()
+                        .map(parse_artifact_tier)
+                        .transpose()
+                        .map_err(model_io_error)?,
+                    parallelism_layout: checkpoint.record.parallelism_layout.clone(),
+                    restore_compatibility: checkpoint.record.restore_compatibility.clone(),
+                    created_at: checkpoint.record.created_at.clone(),
+                },
+                manifest: checkpoint.artifact_manifest.clone(),
+                target_device_id: self.identity.assignment.device_id.clone(),
+                target_role: shared::RestoreTargetKind::Learner,
+                target_parallelism_layout,
+                preferred_source_tier: ArtifactTier::Hot,
+                require_integrity_verification: true,
+                session_id: Some(session.session_id.clone()),
+                started_at: now_rfc3339()?,
+            })
+            .map_err(model_io_error)?;
             self.backend.restore_checkpoint(&session, &checkpoint)?;
         }
         self.session = Some(session);
@@ -530,6 +570,43 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
             created_at: created_at.clone(),
         };
+        let checkpoint_record = shared::CheckpointRecord {
+            checkpoint_id: checkpoint_id.clone(),
+            job_id: self.identity.job.job_id.clone(),
+            model_version_id: self.identity.job.model_version_id.clone(),
+            adapter_version_id: self.contract.learner_policy.adapter_version_id.clone(),
+            workload_kind: self.identity.job.workload_kind,
+            step: committed_step,
+            global_sample_count: state.applied_replay_trace_ids.len() as u64,
+            size_bytes: record.size_bytes,
+            storage_uri: record.storage_uri.clone(),
+            content_hash: record.content_hash.clone(),
+            artifact_manifest_id: record.artifact_manifest_id.clone(),
+            storage_tier: Some(ArtifactTier::Hot),
+            parallelism_layout: record.parallelism_layout.clone(),
+            restore_compatibility: record.restore_compatibility.clone(),
+            created_at: created_at.clone(),
+        };
+        let materialization = materialize_checkpoint(&CheckpointMaterializationRequest {
+            checkpoint: checkpoint_record,
+            created_by_device_id: self.identity.assignment.device_id.clone(),
+            role: RoleKind::Learner,
+            source_tier: ArtifactTier::Hot,
+            target_tier: ArtifactTier::Warm,
+            chunk_size_bytes: 4_096,
+            resumable: true,
+            retention_class: shared::RetentionClass::Job,
+            keep_hot_until: Some(created_at.clone()),
+            keep_warm_until: None,
+            delete_after: self.identity.job.updated_at.clone(),
+            components: rl_checkpoint_components(
+                &self.identity.job.network_id,
+                &checkpoint_id,
+                state.target_policy_sequence,
+                state.applied_replay_trace_ids.len() as u64,
+            ),
+        })
+        .map_err(model_io_error)?;
         let publication = CheckpointPublicationRecord {
             publication_id: format!("{checkpoint_id}-publication"),
             checkpoint_id: checkpoint_id.clone(),
@@ -542,8 +619,15 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
         };
 
         Ok(RlLearnerCheckpoint {
-            record,
+            record: PersistedCheckpointRecord {
+                artifact_manifest_id: Some(materialization.manifest.manifest_id.clone()),
+                storage_tier: Some("warm".to_string()),
+                ..record
+            },
             publication,
+            artifact_manifest: materialization.manifest,
+            tier_locations: materialization.tier_locations,
+            optimizer_state_shards: materialization.optimizer_shards,
             backend_state_reference: backend_state_reference.to_string(),
             committed_step,
             policy_sequence: state.target_policy_sequence,
@@ -1095,4 +1179,69 @@ fn now_rfc3339() -> Result<String, RlRuntimeError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|error| RlRuntimeError::Backend(error.to_string()))
+}
+
+fn model_io_error(error: artifact::ModelIoError) -> RlRuntimeError {
+    RlRuntimeError::Backend(format!("model-io planning failed: {error:?}"))
+}
+
+fn parse_artifact_tier(value: &str) -> Result<ArtifactTier, artifact::ModelIoError> {
+    match value {
+        "hot" => Ok(ArtifactTier::Hot),
+        "warm" => Ok(ArtifactTier::Warm),
+        "cold" => Ok(ArtifactTier::Cold),
+        _ => Err(artifact::ModelIoError::MissingTierLocation {
+            tier: ArtifactTier::Hot,
+        }),
+    }
+}
+
+fn rl_checkpoint_components(
+    network_id: &str,
+    checkpoint_id: &str,
+    policy_sequence: u64,
+    replay_count: u64,
+) -> Vec<TrainerStateComponent> {
+    let checkpoint_root = format!("checkpoint://{network_id}/{checkpoint_id}");
+    vec![
+        TrainerStateComponent {
+            component_id: "policy_state".to_string(),
+            artifact_kind: ArtifactKind::ModelCheckpoint,
+            format: ArtifactFormat::Safetensors,
+            role: Some(RoleKind::Learner),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: 8_192 + policy_sequence.saturating_mul(64),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:policy"),
+            },
+            storage_uri: format!("{checkpoint_root}/policy.safetensors"),
+        },
+        TrainerStateComponent {
+            component_id: "optimizer-rank-0".to_string(),
+            artifact_kind: ArtifactKind::OptimizerStateShard,
+            format: ArtifactFormat::Npz,
+            role: Some(RoleKind::Learner),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: 4_096 + replay_count.saturating_mul(128),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:optimizer"),
+            },
+            storage_uri: format!("{checkpoint_root}/optimizer-rank-0.npz"),
+        },
+        TrainerStateComponent {
+            component_id: "replay-bindings".to_string(),
+            artifact_kind: ArtifactKind::ReplayTraceBundle,
+            format: ArtifactFormat::Jsonl,
+            role: None,
+            shard_key: None,
+            size_bytes: 1_024 + replay_count.saturating_mul(96),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:replay-bindings"),
+            },
+            storage_uri: format!("{checkpoint_root}/replay-bindings.json"),
+        },
+    ]
 }

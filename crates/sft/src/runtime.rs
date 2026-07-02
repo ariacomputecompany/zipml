@@ -1,8 +1,14 @@
+use artifact::{
+    materialize_checkpoint, plan_hugging_face_publication, plan_restore,
+    CheckpointMaterializationRequest, HuggingFacePublicationRequest, HuggingFaceRepoRef,
+    RestorePlanRequest, TrainerStateComponent,
+};
 use shared::{
     authorize_runtime_request, checkpoint_layout_is_compatible, learner_parallelism_layout,
-    ArtifactLineageRecord, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
-    CheckpointPublicationRecord, CheckpointRecord, CheckpointRestoreCompatibility,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
+    ArtifactFormat, ArtifactKind, ArtifactLineageRecord, ArtifactTier, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord, CheckpointRecord,
+    CheckpointRestoreCompatibility, DatasetProgressCursorRecord, DatasetShard,
+    DatasetShardLeaseRecord, ExecutionProviderKind, IntegrityAlgorithm, ModelVersion,
     RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
     TrainingJob, WorkloadKind,
 };
@@ -155,6 +161,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             let BackendUpdateResult {
                 optimizer_step_completed,
                 backend_state_reference,
+                durable_state_size_bytes,
             } = self.backend.finish_optimizer_step(
                 self.session.as_ref().expect("session"),
                 &active.window.window_id,
@@ -166,7 +173,8 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             self.active_window = None;
 
             if self.should_checkpoint() {
-                let checkpoint = self.build_checkpoint(backend_state_reference)?;
+                let checkpoint =
+                    self.build_checkpoint(backend_state_reference, durable_state_size_bytes)?;
                 self.authorize(
                     SensitiveActionKind::WriteArtifact,
                     Some(SecuredResourceKind::Checkpoint),
@@ -255,6 +263,20 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
                 Some(SecuredResourceKind::Checkpoint),
                 Some(checkpoint.record.checkpoint_id.clone()),
             )?;
+            let target_parallelism_layout = learner_parallelism_layout(&self.identity.assignment)
+                .unwrap_or_else(shared::ParallelismLayout::single_process);
+            plan_restore(&RestorePlanRequest {
+                checkpoint: checkpoint.record.clone(),
+                manifest: checkpoint.artifact_manifest.clone(),
+                target_device_id: self.identity.assignment.device_id.clone(),
+                target_role: shared::RestoreTargetKind::Learner,
+                target_parallelism_layout,
+                preferred_source_tier: ArtifactTier::Hot,
+                require_integrity_verification: true,
+                session_id: Some(session.session_id.clone()),
+                started_at: now_rfc3339()?,
+            })
+            .map_err(model_io_error)?;
             self.backend.restore_checkpoint(&session, &checkpoint)?;
         }
         self.session = Some(session);
@@ -304,6 +326,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
     fn build_checkpoint(
         &self,
         backend_state_reference: String,
+        durable_state_size_bytes: u64,
     ) -> Result<LearnerCheckpoint, SftRuntimeError> {
         let now = now_rfc3339()?;
         let checkpoint_id = format!(
@@ -325,7 +348,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             workload_kind: self.identity.job.workload_kind,
             step: self.metrics.optimizer_steps_completed,
             global_sample_count: self.metrics.samples_consumed,
-            size_bytes: self.metrics.samples_consumed * 64,
+            size_bytes: durable_state_size_bytes.max(self.metrics.samples_consumed * 64),
             storage_uri: storage_uri.clone(),
             content_hash: format!("sha256:{checkpoint_id}:{}", self.metrics.samples_consumed),
             artifact_manifest_id: None,
@@ -334,6 +357,27 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
             created_at: now.clone(),
         };
+        let checkpoint_components = sft_checkpoint_components(
+            &self.identity,
+            &checkpoint_id,
+            self.metrics.optimizer_steps_completed,
+            self.metrics.samples_consumed,
+        );
+        let materialization = materialize_checkpoint(&CheckpointMaterializationRequest {
+            checkpoint: record.clone(),
+            created_by_device_id: self.identity.assignment.device_id.clone(),
+            role: RoleKind::Learner,
+            source_tier: ArtifactTier::Hot,
+            target_tier: ArtifactTier::Warm,
+            chunk_size_bytes: 4_096,
+            resumable: true,
+            retention_class: shared::RetentionClass::Job,
+            keep_hot_until: Some(now.clone()),
+            keep_warm_until: None,
+            delete_after: self.identity.job.updated_at.clone(),
+            components: checkpoint_components,
+        })
+        .map_err(model_io_error)?;
         let publication = CheckpointPublicationRecord {
             publication_id: format!("{checkpoint_id}-publication"),
             checkpoint_id: checkpoint_id.clone(),
@@ -341,13 +385,20 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             network_id: self.identity.job.network_id.clone(),
             status: "published".to_string(),
             publication_uri: Some(publication_uri),
-            publication_tier: None,
+            publication_tier: Some("warm".to_string()),
             created_at: now,
         };
 
         Ok(LearnerCheckpoint {
-            record,
+            record: CheckpointRecord {
+                artifact_manifest_id: Some(materialization.manifest.manifest_id.clone()),
+                storage_tier: Some(ArtifactTier::Warm),
+                ..record
+            },
             publication,
+            artifact_manifest: materialization.manifest,
+            tier_locations: materialization.tier_locations,
+            optimizer_state_shards: materialization.optimizer_shards,
             resume_cursor: self.dataset_cursor.snapshot(),
             update_mode: self.identity.update_mode,
             optimizer_steps_completed: self.metrics.optimizer_steps_completed,
@@ -372,7 +423,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             .checkpoints
             .last()
             .cloned()
-            .unwrap_or(self.build_checkpoint("final-export".to_string())?);
+            .unwrap_or(self.build_checkpoint("final-export".to_string(), 0)?);
         let now = now_rfc3339()?;
         let artifact_kind = match self.identity.update_mode {
             LearnerUpdateMode::Adapter => {
@@ -389,36 +440,51 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             "{}-export-{:06}",
             self.identity.job.job_id, self.metrics.optimizer_steps_completed
         );
-        let merged_model_version_id = if artifact_kind == "merged_model" {
-            Some(format!(
-                "{}-merged-{:06}",
-                self.identity.job.model_version_id, self.metrics.optimizer_steps_completed
-            ))
-        } else {
-            None
-        };
+        let publication_plan = plan_hugging_face_publication(&HuggingFacePublicationRequest {
+            repo: HuggingFaceRepoRef {
+                repo_id: format!(
+                    "{}/{}",
+                    self.identity.job.network_id, self.identity.job.model_version_id
+                ),
+                revision: checkpoint.record.checkpoint_id.clone(),
+            },
+            model_version: runtime_model_version(&self.identity, checkpoint.record.size_bytes),
+            checkpoint: checkpoint.record.clone(),
+            checkpoint_manifest: checkpoint.artifact_manifest.clone(),
+            adapter_version: self.identity.job.adapter_version_id.as_ref().map(
+                |adapter_version_id| shared::AdapterVersion {
+                    adapter_version_id: adapter_version_id.clone(),
+                    model_version_id: self.identity.job.model_version_id.clone(),
+                    adapter_kind: "lora".to_string(),
+                    rank: 0,
+                    alpha: 0,
+                    target_modules: Vec::new(),
+                    parameter_count: checkpoint.record.size_bytes,
+                    created_at: self.identity.job.updated_at.clone(),
+                },
+            ),
+            export_precision: "bf16".to_string(),
+            export_quantization: None,
+            include_tokenizer: true,
+            include_adapter: self.identity.update_mode == LearnerUpdateMode::Adapter,
+            created_at: now.clone(),
+        })
+        .map_err(model_io_error)?;
         let export = ExportArtifact {
             publication_id: format!("{artifact_id}-publication"),
             artifact_id: artifact_id.clone(),
             artifact_kind: artifact_kind.clone(),
             model_version_id: self.identity.job.model_version_id.clone(),
             adapter_version_id: self.identity.job.adapter_version_id.clone(),
-            merged_model_version_id,
+            merged_model_version_id: Some(publication_plan.merged_export.merged_export_version_id),
             checkpoint_id: checkpoint.record.checkpoint_id.clone(),
             lineage: ArtifactLineageRecord {
-                lineage_id: format!("{artifact_id}-lineage"),
-                artifact_id: artifact_id.clone(),
-                artifact_kind,
-                parent_artifact_id: Some(checkpoint.record.checkpoint_id.clone()),
-                source_job_id: self.identity.job.job_id.clone(),
-                source_kind: "sft_runtime".to_string(),
-                content_hash: format!("sha256:{artifact_id}"),
-                created_at: now,
+                artifact_id,
+                ..publication_plan.lineage
             },
-            publication_uri: format!(
-                "artifact://{}/{}",
-                self.identity.job.network_id, artifact_id
-            ),
+            publication_uri: publication_plan.merged_export.storage_uri,
+            publication_repo: Some(publication_plan.repo),
+            publication_assets: publication_plan.assets,
         };
         self.backend
             .publish_export(self.session.as_ref().expect("session"), &export)?;
@@ -665,4 +731,98 @@ fn now_rfc3339() -> Result<String, SftRuntimeError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|err| SftRuntimeError::Backend(format!("failed to format timestamp: {err}")))
+}
+
+fn model_io_error(error: artifact::ModelIoError) -> SftRuntimeError {
+    SftRuntimeError::Backend(format!("model-io planning failed: {error:?}"))
+}
+
+fn runtime_model_version(identity: &RuntimeIdentity, parameter_count: u64) -> ModelVersion {
+    let model_family = identity
+        .assignment
+        .execution_plan
+        .role_groups
+        .iter()
+        .find(|group| group.group_id == identity.assignment.active_segment.role_group_id)
+        .map(|group| group.model_family.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    ModelVersion {
+        model_version_id: identity.job.model_version_id.clone(),
+        model_family: model_family.clone(),
+        base_model: model_family,
+        revision: identity.job.updated_at.clone(),
+        tokenizer_revision: identity.job.updated_at.clone(),
+        parameter_count,
+        precision: "bf16".to_string(),
+        sequence_length: 8_192,
+        tags: vec!["runtime-derived".to_string()],
+        created_at: identity.job.updated_at.clone(),
+    }
+}
+
+fn sft_checkpoint_components(
+    identity: &RuntimeIdentity,
+    checkpoint_id: &str,
+    optimizer_step: u64,
+    sample_count: u64,
+) -> Vec<TrainerStateComponent> {
+    let checkpoint_kind = match identity.update_mode {
+        LearnerUpdateMode::Adapter => ArtifactKind::AdapterCheckpoint,
+        LearnerUpdateMode::FullWeight => ArtifactKind::ModelCheckpoint,
+    };
+    let checkpoint_root = format!("checkpoint://{}/{checkpoint_id}", identity.job.network_id);
+    vec![
+        TrainerStateComponent {
+            component_id: "model_state".to_string(),
+            artifact_kind: checkpoint_kind,
+            format: ArtifactFormat::Safetensors,
+            role: Some(RoleKind::Learner),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: sample_count.saturating_mul(48).max(4_096),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:model"),
+            },
+            storage_uri: format!("{checkpoint_root}/model.safetensors"),
+        },
+        TrainerStateComponent {
+            component_id: "tokenizer".to_string(),
+            artifact_kind: checkpoint_kind,
+            format: ArtifactFormat::Jsonl,
+            role: None,
+            shard_key: None,
+            size_bytes: 2_048,
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:tokenizer"),
+            },
+            storage_uri: format!("{checkpoint_root}/tokenizer.json"),
+        },
+        TrainerStateComponent {
+            component_id: "optimizer-rank-0".to_string(),
+            artifact_kind: ArtifactKind::OptimizerStateShard,
+            format: ArtifactFormat::Npz,
+            role: Some(RoleKind::Learner),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: 4_096 + optimizer_step.saturating_mul(32),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:optimizer"),
+            },
+            storage_uri: format!("{checkpoint_root}/optimizer-rank-0.npz"),
+        },
+        TrainerStateComponent {
+            component_id: "curriculum-state".to_string(),
+            artifact_kind: checkpoint_kind,
+            format: ArtifactFormat::Jsonl,
+            role: None,
+            shard_key: None,
+            size_bytes: 1_024,
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:curriculum"),
+            },
+            storage_uri: format!("{checkpoint_root}/curriculum-state.json"),
+        },
+    ]
 }

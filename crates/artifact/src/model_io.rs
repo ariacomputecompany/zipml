@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use shared::{
     AdapterVersion, ArtifactChecksum, ArtifactChunkManifest, ArtifactComponentManifest,
     ArtifactFormat, ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
@@ -9,7 +10,8 @@ use shared::{
 
 use crate::types::ArtifactRuntimeError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum HuggingFaceAssetKind {
     Config,
     GenerationConfig,
@@ -29,7 +31,7 @@ pub enum HuggingFaceAssetKind {
     ProvenanceCard,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HuggingFaceAsset {
     pub relative_path: String,
     pub asset_kind: HuggingFaceAssetKind,
@@ -38,13 +40,13 @@ pub struct HuggingFaceAsset {
     pub checksum: ArtifactChecksum,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HuggingFaceRepoRef {
     pub repo_id: String,
     pub revision: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HuggingFaceImportBundle {
     pub model_version: ModelVersion,
     pub source: HuggingFaceRepoRef,
@@ -52,7 +54,7 @@ pub struct HuggingFaceImportBundle {
     pub assets: Vec<HuggingFaceAsset>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrainerStateComponent {
     pub component_id: String,
     pub artifact_kind: ArtifactKind,
@@ -64,7 +66,7 @@ pub struct TrainerStateComponent {
     pub storage_uri: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointMaterializationRequest {
     pub checkpoint: CheckpointRecord,
     pub created_by_device_id: String,
@@ -80,7 +82,7 @@ pub struct CheckpointMaterializationRequest {
     pub components: Vec<TrainerStateComponent>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointMaterializationPlan {
     pub manifest: ArtifactManifestRecord,
     pub tier_locations: Vec<ArtifactTierLocationRecord>,
@@ -90,7 +92,7 @@ pub struct CheckpointMaterializationPlan {
     pub optimizer_shards: Vec<OptimizerStateShardRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestorePlanRequest {
     pub checkpoint: CheckpointRecord,
     pub manifest: ArtifactManifestRecord,
@@ -103,14 +105,14 @@ pub struct RestorePlanRequest {
     pub started_at: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRestorePlan {
     pub restore_operation: RestoreOperationRecord,
     pub selected_components: Vec<ArtifactComponentManifest>,
     pub requires_layout_conversion: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HuggingFacePublicationRequest {
     pub repo: HuggingFaceRepoRef,
     pub model_version: ModelVersion,
@@ -124,7 +126,7 @@ pub struct HuggingFacePublicationRequest {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HuggingFacePublicationPlan {
     pub merged_export: MergedExportVersion,
     pub repo: HuggingFaceRepoRef,

@@ -24,6 +24,7 @@ pub mod security;
 pub mod status;
 pub mod transport;
 pub mod verification;
+pub mod worker;
 
 pub use agent::*;
 pub use agentic::*;
@@ -54,3 +55,4 @@ pub use security::*;
 pub use status::*;
 pub use transport::*;
 pub use verification::*;
+pub use worker::*;

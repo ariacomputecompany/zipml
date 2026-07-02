@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use shared::{ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace, RolloutTraceEnvelope};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSession {
@@ -70,7 +71,20 @@ pub enum NativeRlAlgorithm {
     Grpo,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeRlTrainerAssets {
+    pub model_version_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_version_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_model_version_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward_model_version_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier_model_version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NativeRlConfig {
     pub algorithm: NativeRlAlgorithm,
     pub learning_rate_micros: u64,
@@ -84,6 +98,7 @@ pub struct NativeRlConfig {
     pub reward_normalization_epsilon_micros: u64,
     pub off_policy_clip_micros: u64,
     pub initial_loss_scale: f64,
+    pub artifact_root: PathBuf,
 }
 
 impl Default for NativeRlConfig {
@@ -101,6 +116,7 @@ impl Default for NativeRlConfig {
             reward_normalization_epsilon_micros: 1_000,
             off_policy_clip_micros: 250_000,
             initial_loss_scale: 128.0,
+            artifact_root: std::env::temp_dir().join("zipml-native-rl"),
         }
     }
 }
@@ -122,6 +138,8 @@ impl NativeRlConfig {
                 "native rl backend requires initial_loss_scale > 0".to_string(),
             ));
         }
+        fs::create_dir_all(self.artifact_root.join("checkpoints")).map_err(io_error)?;
+        fs::create_dir_all(self.artifact_root.join("publications")).map_err(io_error)?;
         Ok(self)
     }
 }
@@ -170,9 +188,22 @@ pub struct NativeRlSessionSnapshot {
     pub published_policy_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NativeRlCheckpointState {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PersistedNativeRlCheckpointState {
+    checkpoint_id: String,
+    session_id: String,
+    backend_state_reference: String,
+    job_id: String,
+    policy_sequence: u64,
+    optimizer_step: u64,
     snapshot: NativeRlSessionSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedNativeRlPublicationBundle {
+    publication: RlPolicyPublicationRecord,
+    backend_name: String,
+    session_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -187,20 +218,35 @@ struct SurrogateSample {
 
 #[derive(Debug, Clone)]
 pub struct NativeRlTrainerBackend {
+    assets: NativeRlTrainerAssets,
     config: NativeRlConfig,
     sessions: BTreeMap<String, NativeRlSessionSnapshot>,
-    checkpoints: BTreeMap<String, NativeRlCheckpointState>,
+    checkpoints: BTreeMap<String, PersistedNativeRlCheckpointState>,
 }
 
 impl Default for NativeRlTrainerBackend {
     fn default() -> Self {
-        Self::new(NativeRlConfig::default()).expect("default config should be valid")
+        Self::new(
+            NativeRlTrainerAssets {
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                reference_model_version_id: Some("reference-v1".to_string()),
+                reward_model_version_id: Some("reward-v1".to_string()),
+                verifier_model_version_id: Some("verifier-v1".to_string()),
+            },
+            NativeRlConfig::default(),
+        )
+        .expect("default config should be valid")
     }
 }
 
 impl NativeRlTrainerBackend {
-    pub fn new(config: NativeRlConfig) -> Result<Self, RlRuntimeError> {
+    pub fn new(
+        assets: NativeRlTrainerAssets,
+        config: NativeRlConfig,
+    ) -> Result<Self, RlRuntimeError> {
         Ok(Self {
+            assets,
             config: config.validate()?,
             sessions: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
@@ -211,6 +257,21 @@ impl NativeRlTrainerBackend {
         self.sessions.get(session_id)
     }
 
+    pub fn checkpoint_bundle_path(&self, checkpoint_id: &str) -> PathBuf {
+        self.config
+            .artifact_root
+            .join("checkpoints")
+            .join(checkpoint_id)
+            .join("state.json")
+    }
+
+    pub fn publication_bundle_path(&self, publication_id: &str) -> PathBuf {
+        self.config
+            .artifact_root
+            .join("publications")
+            .join(format!("{publication_id}.json"))
+    }
+
     fn session_mut(
         &mut self,
         session: &BackendSession,
@@ -218,6 +279,123 @@ impl NativeRlTrainerBackend {
         self.sessions.get_mut(&session.session_id).ok_or_else(|| {
             RlRuntimeError::Backend(format!("unknown native rl session {}", session.session_id))
         })
+    }
+
+    fn validate_start_request(&self, request: &BackendStartRequest) -> Result<(), RlRuntimeError> {
+        if request.identity.job.model_version_id != self.assets.model_version_id {
+            return Err(RlRuntimeError::Backend(format!(
+                "native rl assets model {} does not match job model {}",
+                self.assets.model_version_id, request.identity.job.model_version_id
+            )));
+        }
+        if request.identity.job.adapter_version_id != self.assets.adapter_version_id {
+            return Err(RlRuntimeError::Backend(format!(
+                "native rl assets adapter {:?} does not match job adapter {:?}",
+                self.assets.adapter_version_id, request.identity.job.adapter_version_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_replay_versions(&self, replay: &ReplayTrace) -> Result<(), RlRuntimeError> {
+        if let Some(expected) = self.assets.reference_model_version_id.as_ref() {
+            if replay.reference_model_version_id.as_ref() != Some(expected) {
+                return Err(RlRuntimeError::Backend(format!(
+                    "replay {} reference model {:?} does not match backend reference {}",
+                    replay.replay_trace_id, replay.reference_model_version_id, expected
+                )));
+            }
+        }
+        if let Some(expected) = self.assets.reward_model_version_id.as_ref() {
+            if replay.reward_model_version_id.as_ref() != Some(expected) {
+                return Err(RlRuntimeError::Backend(format!(
+                    "replay {} reward model {:?} does not match backend reward {}",
+                    replay.replay_trace_id, replay.reward_model_version_id, expected
+                )));
+            }
+        }
+        if let Some(expected) = self.assets.verifier_model_version_id.as_ref() {
+            if replay.verifier_model_version_id.as_ref() != Some(expected) {
+                return Err(RlRuntimeError::Backend(format!(
+                    "replay {} verifier model {:?} does not match backend verifier {}",
+                    replay.replay_trace_id, replay.verifier_model_version_id, expected
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn checkpoint_directory(&self, checkpoint_id: &str) -> PathBuf {
+        self.config
+            .artifact_root
+            .join("checkpoints")
+            .join(checkpoint_id)
+    }
+
+    fn write_checkpoint_bundle(
+        &mut self,
+        checkpoint: &RlLearnerCheckpoint,
+        snapshot: &NativeRlSessionSnapshot,
+    ) -> Result<PersistedNativeRlCheckpointState, RlRuntimeError> {
+        let bundle = PersistedNativeRlCheckpointState {
+            checkpoint_id: checkpoint.record.checkpoint_id.clone(),
+            session_id: snapshot.session_id.clone(),
+            backend_state_reference: checkpoint.backend_state_reference.clone(),
+            job_id: snapshot.job_id.clone(),
+            policy_sequence: checkpoint.policy_sequence,
+            optimizer_step: checkpoint.committed_step,
+            snapshot: snapshot.clone(),
+        };
+        let directory = self.checkpoint_directory(&checkpoint.record.checkpoint_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        fs::write(
+            directory.join("state.json"),
+            serde_json::to_vec_pretty(&bundle).map_err(json_error)?,
+        )
+        .map_err(io_error)?;
+        Ok(bundle)
+    }
+
+    fn load_checkpoint_bundle(
+        &self,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<PersistedNativeRlCheckpointState, RlRuntimeError> {
+        let path = self.checkpoint_bundle_path(&checkpoint.record.checkpoint_id);
+        let raw = fs::read_to_string(&path).map_err(io_error)?;
+        let bundle: PersistedNativeRlCheckpointState =
+            serde_json::from_str(&raw).map_err(json_error)?;
+        if bundle.backend_state_reference != checkpoint.backend_state_reference {
+            return Err(RlRuntimeError::Backend(format!(
+                "checkpoint {} backend reference drifted from {} to {}",
+                checkpoint.record.checkpoint_id,
+                checkpoint.backend_state_reference,
+                bundle.backend_state_reference
+            )));
+        }
+        if bundle.job_id != checkpoint.record.job_id {
+            return Err(RlRuntimeError::Backend(format!(
+                "checkpoint {} job {} does not match persisted job {}",
+                checkpoint.record.checkpoint_id, checkpoint.record.job_id, bundle.job_id
+            )));
+        }
+        Ok(bundle)
+    }
+
+    fn persist_publication_bundle(
+        &self,
+        session: &BackendSession,
+        publication: &RlPolicyPublicationRecord,
+    ) -> Result<(), RlRuntimeError> {
+        let bundle = PersistedNativeRlPublicationBundle {
+            publication: publication.clone(),
+            backend_name: self.backend_name().to_string(),
+            session_id: session.session_id.clone(),
+        };
+        fs::write(
+            self.publication_bundle_path(&publication.publication_id),
+            serde_json::to_vec_pretty(&bundle).map_err(json_error)?,
+        )
+        .map_err(io_error)
     }
 
     fn replays_to_samples(
@@ -351,6 +529,7 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         &mut self,
         request: &BackendStartRequest,
     ) -> Result<BackendSession, RlRuntimeError> {
+        self.validate_start_request(request)?;
         let session = BackendSession {
             session_id: format!(
                 "native-rl:{}:{}",
@@ -388,18 +567,16 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         session: &BackendSession,
         checkpoint: &RlLearnerCheckpoint,
     ) -> Result<(), RlRuntimeError> {
-        let persisted = self
-            .checkpoints
-            .get(&checkpoint.backend_state_reference)
-            .cloned()
-            .ok_or_else(|| {
-                RlRuntimeError::Backend(format!(
-                    "missing native rl checkpoint state {}",
-                    checkpoint.backend_state_reference
-                ))
-            })?;
+        let persisted =
+            if let Some(cached) = self.checkpoints.get(&checkpoint.backend_state_reference) {
+                cached.clone()
+            } else {
+                self.load_checkpoint_bundle(checkpoint)?
+            };
         self.sessions
             .insert(session.session_id.clone(), persisted.snapshot.clone());
+        self.checkpoints
+            .insert(checkpoint.backend_state_reference.clone(), persisted);
         Ok(())
     }
 
@@ -408,6 +585,9 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         session: &BackendSession,
         request: &BackendUpdateRequest,
     ) -> Result<BackendUpdateResult, RlRuntimeError> {
+        for replay in &request.admitted_replays {
+            self.validate_replay_versions(replay)?;
+        }
         let samples =
             self.replays_to_samples(request.target_policy_sequence, &request.admitted_replays);
         if samples.is_empty() {
@@ -476,14 +656,15 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         session: &BackendSession,
         checkpoint: &RlLearnerCheckpoint,
     ) -> Result<(), RlRuntimeError> {
-        let session_state = self.session_mut(session)?;
-        session_state.last_checkpoint_id = Some(checkpoint.record.checkpoint_id.clone());
-        session_state.last_backend_state_reference = checkpoint.backend_state_reference.clone();
-        let snapshot = session_state.clone();
-        self.checkpoints.insert(
-            checkpoint.backend_state_reference.clone(),
-            NativeRlCheckpointState { snapshot },
-        );
+        let snapshot = {
+            let session_state = self.session_mut(session)?;
+            session_state.last_checkpoint_id = Some(checkpoint.record.checkpoint_id.clone());
+            session_state.last_backend_state_reference = checkpoint.backend_state_reference.clone();
+            session_state.clone()
+        };
+        let bundle = self.write_checkpoint_bundle(checkpoint, &snapshot)?;
+        self.checkpoints
+            .insert(checkpoint.backend_state_reference.clone(), bundle);
         Ok(())
     }
 
@@ -498,6 +679,7 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         session_state
             .published_policy_ids
             .push(publication.publication_id.clone());
+        self.persist_publication_bundle(session, publication)?;
         Ok(())
     }
 }
@@ -605,12 +787,21 @@ fn kl_proxy_from_rollout_sample(
     replay: &ReplayTrace,
     target_policy_sequence: u64,
 ) -> f64 {
+    let explicit_kl = match (
+        sample.policy_logprob_micros,
+        sample.reference_logprob_micros,
+    ) {
+        (Some(policy), Some(reference)) => {
+            ((policy - reference).unsigned_abs() as f64 / 1_000_000.0).max(0.0)
+        }
+        _ => 0.0,
+    };
     let drift = sample
         .observed_logprob_drift_micros
         .unwrap_or(replay.max_logprob_drift_micros) as f64
         / 1_000_000.0;
     let sequence_gap = target_policy_sequence.saturating_sub(sample.policy_sequence) as f64 * 0.05;
-    drift + sequence_gap
+    explicit_kl + drift + sequence_gap
 }
 
 fn entropy_proxy_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
@@ -619,6 +810,13 @@ fn entropy_proxy_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
 }
 
 fn importance_weight_from_rollout_sample(sample: &RolloutSampleTrace, replay: &ReplayTrace) -> f64 {
+    if let (Some(policy), Some(reference)) = (
+        sample.policy_logprob_micros,
+        sample.reference_logprob_micros,
+    ) {
+        let ratio = ((policy - reference) as f64 / 1_000_000.0).exp();
+        return ratio.clamp(0.75, 1.25);
+    }
     let drift = sample
         .observed_logprob_drift_micros
         .unwrap_or(replay.max_logprob_drift_micros) as f64
@@ -682,6 +880,14 @@ fn group_mean_rewards(samples: &[SurrogateSample]) -> BTreeMap<String, f64> {
         .collect()
 }
 
+fn io_error(error: std::io::Error) -> RlRuntimeError {
+    RlRuntimeError::Backend(error.to_string())
+}
+
+fn json_error(error: serde_json::Error) -> RlRuntimeError {
+    RlRuntimeError::Backend(error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,12 +899,13 @@ mod tests {
         TrainingJob, WorkSegment, WorkloadKind,
     };
     use std::env;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use time::OffsetDateTime;
 
     #[test]
     fn native_backend_runs_update_writes_checkpoint_and_restores() {
-        let mut backend = NativeRlTrainerBackend::default();
+        let root = artifact_root("restore");
+        let mut backend = build_backend(&root).expect("backend");
         let session = backend
             .start_session(&BackendStartRequest {
                 identity: identity(),
@@ -725,6 +932,7 @@ mod tests {
         backend
             .write_checkpoint(&session, &checkpoint)
             .expect("checkpoint should persist");
+        assert!(backend.checkpoint_bundle_path("ckpt-1").exists());
 
         let before_restore = backend
             .session_snapshot(&session.session_id)
@@ -735,16 +943,17 @@ mod tests {
         assert_eq!(before_restore.processed_replay_count, 1);
         assert_eq!(before_restore.last_checkpoint_id.as_deref(), Some("ckpt-1"));
 
-        let next_session = backend
+        let mut resumed_backend = build_backend(&root).expect("resumed backend");
+        let next_session = resumed_backend
             .start_session(&BackendStartRequest {
                 identity: identity(),
                 config: RlRuntimeConfig::default(),
             })
             .expect("session should restart");
-        backend
+        resumed_backend
             .restore_checkpoint(&next_session, &checkpoint)
             .expect("restore should succeed");
-        let restored = backend
+        let restored = resumed_backend
             .session_snapshot(&next_session.session_id)
             .expect("restored snapshot");
         assert_eq!(restored.optimizer_step, before_restore.optimizer_step);
@@ -757,10 +966,15 @@ mod tests {
 
     #[test]
     fn native_backend_tracks_publications() {
-        let mut backend = NativeRlTrainerBackend::new(NativeRlConfig {
-            algorithm: NativeRlAlgorithm::Grpo,
-            ..NativeRlConfig::default()
-        })
+        let root = artifact_root("publication");
+        let mut backend = NativeRlTrainerBackend::new(
+            trainer_assets(),
+            NativeRlConfig {
+                algorithm: NativeRlAlgorithm::Grpo,
+                artifact_root: root.clone(),
+                ..NativeRlConfig::default()
+            },
+        )
         .expect("config valid");
         let session = backend
             .start_session(&BackendStartRequest {
@@ -818,6 +1032,62 @@ mod tests {
             snapshot.last_update.as_ref().map(|update| update.algorithm),
             Some(NativeRlAlgorithm::Grpo)
         );
+        let publication_path = backend.publication_bundle_path("pub-9");
+        assert!(publication_path.exists());
+        let persisted = fs::read_to_string(publication_path).expect("publication bundle");
+        assert!(persisted.contains("\"publication_id\": \"pub-9\""));
+        assert!(persisted.contains("\"checkpoint_id\": \"ckpt-grpo\""));
+    }
+
+    #[test]
+    fn native_backend_rejects_model_identity_drift() {
+        let root = artifact_root("identity");
+        let backend = NativeRlTrainerBackend::new(
+            NativeRlTrainerAssets {
+                model_version_id: "other-model".to_string(),
+                ..trainer_assets()
+            },
+            NativeRlConfig {
+                artifact_root: root,
+                ..NativeRlConfig::default()
+            },
+        )
+        .expect("config valid");
+        let mut backend = backend;
+        let error = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect_err("mismatched model should fail");
+        assert!(error.to_string().contains("does not match job model"));
+    }
+
+    fn build_backend(root: &Path) -> Result<NativeRlTrainerBackend, RlRuntimeError> {
+        NativeRlTrainerBackend::new(
+            trainer_assets(),
+            NativeRlConfig {
+                artifact_root: root.to_path_buf(),
+                ..NativeRlConfig::default()
+            },
+        )
+    }
+
+    fn trainer_assets() -> NativeRlTrainerAssets {
+        NativeRlTrainerAssets {
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            reference_model_version_id: Some("reference-v1".to_string()),
+            reward_model_version_id: Some("reward-v1".to_string()),
+            verifier_model_version_id: Some("verifier-v1".to_string()),
+        }
+    }
+
+    fn artifact_root(scope: &str) -> PathBuf {
+        env::temp_dir().join(format!(
+            "zipml-native-rl-tests-{scope}-{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ))
     }
 
     fn identity() -> RlRuntimeIdentity {
@@ -939,6 +1209,32 @@ mod tests {
                 publication_tier: Some("hot".to_string()),
                 created_at: "2026-07-01T00:01:00Z".to_string(),
             },
+            artifact_manifest: shared::ArtifactManifestRecord {
+                manifest_id: format!("{checkpoint_id}-manifest"),
+                artifact_id: checkpoint_id.to_string(),
+                artifact_kind: shared::ArtifactKind::ModelCheckpoint,
+                format: shared::ArtifactFormat::Safetensors,
+                job_id: "job-rl-1".to_string(),
+                workload_kind: WorkloadKind::RlLearn,
+                role: RoleKind::Learner,
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                created_by_device_id: "device-1".to_string(),
+                size_bytes: 1024,
+                chunk_size_bytes: 1024,
+                checksum: shared::ArtifactChecksum {
+                    algorithm: shared::IntegrityAlgorithm::Sha256,
+                    value: "sha256:checkpoint".to_string(),
+                },
+                components: Vec::new(),
+                chunks: Vec::new(),
+                tiers: Vec::new(),
+                parallelism_layout: None,
+                checkpoint_restore_compatibility: None,
+                created_at: "2026-07-01T00:01:00Z".to_string(),
+            },
+            tier_locations: Vec::new(),
+            optimizer_state_shards: Vec::new(),
             backend_state_reference: backend_state_reference.to_string(),
             committed_step,
             policy_sequence: 7,

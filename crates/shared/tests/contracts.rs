@@ -58,7 +58,8 @@ use shared::{
     TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationMetricSnapshot,
     VerificationProviderShape, VerificationRunRecord, VerificationRunnerKind, VerifierAttachment,
     WorkAssignmentRecord, WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord,
-    WorkSchedulingPolicy, WorkSegment, WorkerAttestationMode, WorkerTrustProfile,
+    WorkSchedulingPolicy, WorkSegment, WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk,
+    WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus, WorkerTrustProfile,
     WorkerTrustRecord, WorkloadKind,
 };
 
@@ -132,6 +133,78 @@ fn trainer_interop_is_explicit_and_scoped() {
 }
 
 #[test]
+fn worker_runtime_contracts_round_trip_with_stable_json() {
+    let spec = WorkerProcessSpec {
+        worker_id: "worker-1".to_string(),
+        network_id: "net-1".to_string(),
+        device_id: "device-1".to_string(),
+        role: RoleKind::Learner,
+        workload_kind: WorkloadKind::RlLearn,
+        command: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo ok".to_string(),
+        ],
+        env: vec![("ZIPML_ENV".to_string(), "prod".to_string())],
+        cwd: Some("/tmp".into()),
+        heartbeat_ttl_ms: 5_000,
+        restart_policy: shared::RestartPolicy {
+            max_restarts: 3,
+            restart_backoff_ms: 500,
+            restart_on_clean_exit: false,
+        },
+        capacity_units: 4,
+    };
+    let record = WorkerProcessRecord {
+        worker_id: spec.worker_id.clone(),
+        node_id: "node-1".to_string(),
+        network_id: spec.network_id.clone(),
+        device_id: spec.device_id.clone(),
+        role: spec.role,
+        workload_kind: spec.workload_kind,
+        status: WorkerProcessStatus::Running,
+        pid: Some(77),
+        restart_epoch: 1,
+        restart_count: 0,
+        capacity_units: 4,
+        last_started_at: Some("2026-07-02T00:00:00Z".to_string()),
+        last_exit_at: None,
+        last_heartbeat_at: Some("2026-07-02T00:00:04Z".to_string()),
+        last_error: None,
+        log_path: "/tmp/worker.log".into(),
+        state_path: "/tmp/worker.json".into(),
+    };
+    let heartbeat = WorkerHeartbeat {
+        observed_at: "2026-07-02T00:00:04Z".to_string(),
+        queue_depth: 2,
+        inflight_samples: 1,
+        drained: false,
+    };
+    let chunk = WorkerLogChunk {
+        worker_id: "worker-1".to_string(),
+        next_offset: 10,
+        chunk: "ok\n".to_string(),
+    };
+
+    let json = serde_json::to_value(&spec).expect("serialize worker spec");
+    assert_eq!(json["heartbeat_ttl_ms"], 5_000);
+    assert_eq!(json["restart_policy"]["max_restarts"], 3);
+    assert_eq!(json["env"][0][0], "ZIPML_ENV");
+    assert_eq!(
+        serde_json::to_value(&record).expect("serialize worker record")["status"],
+        "running"
+    );
+    assert_eq!(
+        serde_json::to_value(&heartbeat).expect("serialize worker heartbeat")["queue_depth"],
+        2
+    );
+    assert_eq!(
+        serde_json::to_value(&chunk).expect("serialize worker log")["next_offset"],
+        10
+    );
+}
+
+#[test]
 fn native_trainer_surface_matrix_covers_core_families() {
     let matrix = canonical_native_trainer_surface_matrix();
 
@@ -146,6 +219,9 @@ fn native_trainer_surface_matrix_covers_core_families() {
     assert!(matrix.iter().any(|entry| {
         entry.runtime_family == RuntimeFamily::Preference
             && !entry.checkpoint_publication_required
+            && entry
+                .resume_payloads
+                .contains(&NativeTrainerPayload::BackendStateReference)
             && entry
                 .resume_payloads
                 .contains(&NativeTrainerPayload::PreferenceVersionBinding)
@@ -170,6 +246,15 @@ fn native_trainer_surface_matrix_covers_core_families() {
 #[test]
 fn native_trainer_rollout_handoffs_are_explicit() {
     let handoffs = canonical_native_trainer_handoffs();
+
+    assert!(handoffs.iter().any(|contract| {
+        contract.producer_family == RuntimeFamily::Preference
+            && contract.consumer_family == RuntimeFamily::Preference
+            && contract.handoff_kind == NativeTrainerHandoffKind::ResumeCheckpoint
+            && contract
+                .required_payloads
+                .contains(&NativeTrainerPayload::BackendStateReference)
+    }));
 
     assert!(handoffs.iter().any(|contract| {
         contract.producer_family == RuntimeFamily::Rl

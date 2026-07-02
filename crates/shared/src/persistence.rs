@@ -510,9 +510,16 @@ pub struct PersistedRolloutEngineStatusRecord {
     pub backend_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_tokenizer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_routing_artifact_id: Option<String>,
     pub determinism_mode: RolloutDeterminismMode,
     pub paused_request_count: u32,
     pub resumed_request_count: u32,
+    pub active_batch_count: u32,
+    pub pending_prompt_count: u32,
+    pub draining: bool,
     pub refit_in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refit_method: Option<RolloutWeightRefitMethod>,

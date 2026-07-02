@@ -33,6 +33,7 @@ pub struct BackendMicroBatchResult {
 pub struct BackendUpdateResult {
     pub optimizer_step_completed: u64,
     pub backend_state_reference: String,
+    pub durable_state_size_bytes: u64,
 }
 
 pub trait LocalTrainerBackend {
@@ -216,6 +217,23 @@ struct PersistedExportBundle {
 struct ActiveSessionState {
     state: TrainerState,
     gradients: GradientAccumulator,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct NativeCheckpointEnvelope {
+    checkpoint_id: String,
+    manifest_id: String,
+    transfer_session_id: String,
+    retention_policy_id: String,
+    lineage_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct NativeExportEnvelope {
+    artifact_id: String,
+    merged_export_version_id: String,
+    repo_id: String,
+    revision: String,
 }
 
 pub struct NativeSftTrainerBackend {
@@ -597,6 +615,70 @@ impl NativeSftTrainerBackend {
         state.optimizer.step = step;
         Ok(())
     }
+
+    fn write_checkpoint_artifacts(
+        &self,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        let directory = self
+            .config
+            .artifact_root
+            .join("checkpoints")
+            .join(&checkpoint.record.checkpoint_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        write_json(
+            directory.join("manifest.json"),
+            &checkpoint.artifact_manifest,
+        )?;
+        write_json(
+            directory.join("tier_locations.json"),
+            &checkpoint.tier_locations,
+        )?;
+        write_json(
+            directory.join("optimizer_shards.json"),
+            &checkpoint.optimizer_state_shards,
+        )?;
+        write_json(
+            directory.join("checkpoint_envelope.json"),
+            &NativeCheckpointEnvelope {
+                checkpoint_id: checkpoint.record.checkpoint_id.clone(),
+                manifest_id: checkpoint.artifact_manifest.manifest_id.clone(),
+                transfer_session_id: format!("{}-transfer", checkpoint.record.checkpoint_id),
+                retention_policy_id: format!("{}-retention", checkpoint.record.checkpoint_id),
+                lineage_id: format!("{}-lineage", checkpoint.record.checkpoint_id),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn write_export_artifacts(&self, export: &ExportArtifact) -> Result<(), SftRuntimeError> {
+        let directory = self
+            .config
+            .artifact_root
+            .join("exports")
+            .join(&export.artifact_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        if let Some(repo) = &export.publication_repo {
+            write_json(directory.join("publication_repo.json"), repo)?;
+            write_json(
+                directory.join("export_envelope.json"),
+                &NativeExportEnvelope {
+                    artifact_id: export.artifact_id.clone(),
+                    merged_export_version_id: export
+                        .merged_model_version_id
+                        .clone()
+                        .unwrap_or_else(|| export.artifact_id.clone()),
+                    repo_id: repo.repo_id.clone(),
+                    revision: repo.revision.clone(),
+                },
+            )?;
+        }
+        write_json(
+            directory.join("publication_assets.json"),
+            &export.publication_assets,
+        )?;
+        Ok(())
+    }
 }
 
 fn empty_gradients_for_state(vocab_size: usize, state: &TrainerState) -> GradientAccumulator {
@@ -733,10 +815,13 @@ impl LocalTrainerBackend for NativeSftTrainerBackend {
         let vocab_size = self.assets.tokenizer.vocab_size();
         let active = self.session_state_mut(&session.session_id)?;
         Self::apply_optimizer_step(&config, &mut active.state, &active.gradients)?;
+        let durable_state_size_bytes =
+            serde_json::to_vec(&active.state).map_err(json_error)?.len() as u64;
         active.gradients = empty_gradients_for_state(vocab_size, &active.state);
         Ok(BackendUpdateResult {
             optimizer_step_completed: optimizer_step,
             backend_state_reference: format!("{window_id}:optimizer_step:{optimizer_step}"),
+            durable_state_size_bytes,
         })
     }
 
@@ -760,6 +845,16 @@ impl LocalTrainerBackend for NativeSftTrainerBackend {
             serde_json::to_vec_pretty(&persisted).map_err(json_error)?,
         )
         .map_err(io_error)?;
+        write_json(directory.join("checkpoint.json"), &checkpoint.record)?;
+        write_json(
+            directory.join("checkpoint_publication.json"),
+            &checkpoint.publication,
+        )?;
+        write_json(
+            directory.join("resume_cursor.json"),
+            &checkpoint.resume_cursor,
+        )?;
+        self.write_checkpoint_artifacts(checkpoint)?;
         Ok(())
     }
 
@@ -790,6 +885,7 @@ impl LocalTrainerBackend for NativeSftTrainerBackend {
             serde_json::to_vec_pretty(&bundle).map_err(json_error)?,
         )
         .map_err(io_error)?;
+        self.write_export_artifacts(export)?;
         Ok(())
     }
 }
@@ -894,4 +990,8 @@ fn io_error(error: std::io::Error) -> SftRuntimeError {
 
 fn json_error(error: serde_json::Error) -> SftRuntimeError {
     SftRuntimeError::Backend(error.to_string())
+}
+
+fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), SftRuntimeError> {
+    fs::write(path, serde_json::to_vec_pretty(value).map_err(json_error)?).map_err(io_error)
 }

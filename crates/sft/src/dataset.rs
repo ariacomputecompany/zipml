@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 use shared::{
@@ -30,12 +31,12 @@ impl DatasetShardAssignment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetCursorSnapshot {
     pub positions: Vec<DatasetCursorPosition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetCursorPosition {
     pub dataset_shard_id: String,
     pub next_sample: u64,

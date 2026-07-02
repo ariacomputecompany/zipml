@@ -1,11 +1,13 @@
+use artifact::{HuggingFaceAsset, HuggingFaceRepoRef};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use shared::{
-    ArtifactLineageRecord, AuthorizationDeniedReason, CheckpointPublicationRecord,
-    CheckpointRecord, DataLeaseState, RoleAssignment, RuntimeSecuritySnapshot,
-    SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkloadKind,
+    ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
+    AuthorizationDeniedReason, CheckpointPublicationRecord, CheckpointRecord, DataLeaseState,
+    OptimizerStateShardRecord, RoleAssignment, RuntimeSecuritySnapshot, SensitiveActionAuditEvent,
+    SensitiveActionKind, TrainingJob, WorkloadKind,
 };
 
 use crate::dataset::DatasetCursorSnapshot;
@@ -86,6 +88,9 @@ pub struct MicroBatchSlice {
 pub struct LearnerCheckpoint {
     pub record: CheckpointRecord,
     pub publication: CheckpointPublicationRecord,
+    pub artifact_manifest: ArtifactManifestRecord,
+    pub tier_locations: Vec<ArtifactTierLocationRecord>,
+    pub optimizer_state_shards: Vec<OptimizerStateShardRecord>,
     pub resume_cursor: DatasetCursorSnapshot,
     pub update_mode: LearnerUpdateMode,
     pub optimizer_steps_completed: u64,
@@ -104,6 +109,8 @@ pub struct ExportArtifact {
     pub checkpoint_id: String,
     pub lineage: ArtifactLineageRecord,
     pub publication_uri: String,
+    pub publication_repo: Option<HuggingFaceRepoRef>,
+    pub publication_assets: Vec<HuggingFaceAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

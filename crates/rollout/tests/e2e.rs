@@ -487,6 +487,10 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
     let final_status = actor.rollout_engine_status();
     assert_eq!(final_status.paused_request_count, 1);
     assert_eq!(final_status.resumed_request_count, 1);
+    assert_eq!(
+        final_status.bound_tokenizer_id.as_deref(),
+        Some("zipml-native:7:0")
+    );
     assert!(final_status
         .memory_regions
         .iter()
@@ -504,6 +508,58 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
         ),
         Err(RolloutError::MissingPausedContinuation { .. })
     ));
+}
+
+#[test]
+fn rollout_backend_supplies_native_reward_and_verifier_roles_when_versions_are_present() {
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
+    actor.activate_policy(publication(29));
+    let mut shard = rollout_shard("actor-a", 3, 29);
+    shard.routing_provenance = RolloutRoutingProvenance {
+        routing_family: Some("moe_top2".to_string()),
+        routing_artifact_id: None,
+        router_contract_hash: Some("router-contract-v1".to_string()),
+        expert_count: Some(2),
+    };
+
+    let interrupted = actor
+        .pause_generation(
+            &shard,
+            None,
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 10,
+            },
+        )
+        .expect("pause generation with native auxiliary roles");
+
+    assert_eq!(
+        interrupted.disposition,
+        ExecutionDisposition::InterruptedForRecovery
+    );
+    assert_eq!(interrupted.telemetry.sample_count, 2);
+    assert!(interrupted
+        .recovery_point
+        .completed_samples
+        .iter()
+        .all(|sample| sample.reward.is_some() && sample.verifier.is_some()));
+
+    let paused_status = actor.rollout_engine_status();
+    assert_eq!(paused_status.active_routing_artifact_id, None);
+    assert_eq!(paused_status.pending_prompt_count, 1);
+    assert!(paused_status.draining);
 }
 
 #[test]

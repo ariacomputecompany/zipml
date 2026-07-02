@@ -21,6 +21,9 @@ use crate::runtime::{
 use crate::transport::{
     TransportClassPolicy, TransportDataplaneStatus, TransportPathKind, TransportTrafficClass,
 };
+use crate::worker::{
+    DrainDirective, NodeIdentity, SampleTransportStatus, WorkerLogChunk, WorkerProcessRecord,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -140,7 +143,7 @@ pub enum ArtifactTransferDirection {
     Download,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactTransferSessionStatus {
     pub transfer_session_id: String,
     pub artifact_id: String,
@@ -167,7 +170,7 @@ pub struct ArtifactTransferSessionStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointRestoreStatus {
     pub restore_operation_id: String,
     pub checkpoint_id: String,
@@ -189,7 +192,7 @@ pub struct CheckpointRestoreStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetentionPolicyStatus {
     pub policy_id: String,
     pub artifact_id: String,
@@ -249,9 +252,16 @@ pub struct RolloutEngineStatus {
     pub backend_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_tokenizer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_routing_artifact_id: Option<String>,
     pub determinism_mode: RolloutDeterminismMode,
     pub paused_request_count: u32,
     pub resumed_request_count: u32,
+    pub active_batch_count: u32,
+    pub pending_prompt_count: u32,
+    pub draining: bool,
     pub refit_in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refit_method: Option<RolloutWeightRefitMethod>,
@@ -1088,6 +1098,27 @@ pub struct JobEnvironmentStatusResponse {
     pub recovery: EnvironmentRecoveryStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerRuntimeStatusResponse {
+    pub success: bool,
+    pub network_id: String,
+    pub node: NodeIdentity,
+    #[serde(default)]
+    pub workers: Vec<WorkerProcessRecord>,
+    pub transport: SampleTransportStatus,
+    pub learner_drain: DrainDirective,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLogStatusResponse {
+    pub success: bool,
+    pub node_id: String,
+    pub worker: WorkerProcessRecord,
+    pub log: WorkerLogChunk,
+    pub observed_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,5 +1186,57 @@ mod tests {
         assert_eq!(response.path_health.len(), 1);
         assert_eq!(response.path_health[0].healthy_peer_paths, 1);
         assert_eq!(response.path_health[0].degraded_peer_paths, 1);
+    }
+
+    #[test]
+    fn worker_runtime_status_round_trips_with_transport_and_drain() {
+        let status = WorkerRuntimeStatusResponse {
+            success: true,
+            network_id: "net-1".to_string(),
+            node: NodeIdentity {
+                node_id: "node-1".to_string(),
+                machine_name: "host-a".to_string(),
+                created_at: "2026-07-02T00:00:00Z".to_string(),
+            },
+            workers: vec![WorkerProcessRecord {
+                worker_id: "worker-1".to_string(),
+                node_id: "node-1".to_string(),
+                network_id: "net-1".to_string(),
+                device_id: "device-1".to_string(),
+                role: RoleKind::Learner,
+                workload_kind: WorkloadKind::RlLearn,
+                status: crate::worker::WorkerProcessStatus::Running,
+                pid: Some(42),
+                restart_epoch: 2,
+                restart_count: 1,
+                capacity_units: 4,
+                last_started_at: Some("2026-07-02T00:00:01Z".to_string()),
+                last_exit_at: None,
+                last_heartbeat_at: Some("2026-07-02T00:00:05Z".to_string()),
+                last_error: None,
+                log_path: "/tmp/worker.log".into(),
+                state_path: "/tmp/worker.json".into(),
+            }],
+            transport: SampleTransportStatus {
+                queued_items: 3,
+                queued_bytes: 4096,
+                inflight_items: 1,
+                dropped_items: 0,
+                backpressure_ratio: 0.25,
+            },
+            learner_drain: DrainDirective {
+                kind: crate::worker::DrainDirectiveKind::Continue,
+                paused_worker_ids: Vec::new(),
+                reason: None,
+            },
+            observed_at: "2026-07-02T00:00:06Z".to_string(),
+        };
+
+        let json = serde_json::to_string(&status).expect("serialize worker runtime status");
+        let decoded: WorkerRuntimeStatusResponse =
+            serde_json::from_str(&json).expect("deserialize worker runtime status");
+        assert_eq!(decoded.node.node_id, "node-1");
+        assert_eq!(decoded.workers.len(), 1);
+        assert_eq!(decoded.transport.queued_items, 3);
     }
 }

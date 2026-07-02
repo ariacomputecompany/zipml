@@ -1,122 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-use serde::{Deserialize, Serialize};
-use shared::{RoleKind, WorkloadKind};
+use shared::{
+    NodeIdentity, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
+    WorkerProcessStatus,
+};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::home::now_rfc3339;
-use crate::{NodeIdentity, RuntimeHome, WorkerRuntimeError};
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RestartPolicy {
-    pub max_restarts: u32,
-    pub restart_backoff_ms: u64,
-    pub restart_on_clean_exit: bool,
-}
-
-impl Default for RestartPolicy {
-    fn default() -> Self {
-        Self {
-            max_restarts: 3,
-            restart_backoff_ms: 500,
-            restart_on_clean_exit: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkerProcessSpec {
-    pub worker_id: String,
-    pub network_id: String,
-    pub device_id: String,
-    pub role: RoleKind,
-    pub workload_kind: WorkloadKind,
-    pub command: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
-    pub heartbeat_ttl_ms: u64,
-    #[serde(default)]
-    pub restart_policy: RestartPolicy,
-    pub capacity_units: u32,
-}
-
-impl WorkerProcessSpec {
-    fn validate(&self) -> Result<(), WorkerRuntimeError> {
-        if self.worker_id.is_empty()
-            || self.network_id.is_empty()
-            || self.device_id.is_empty()
-            || self.command.is_empty()
-        {
-            return Err(WorkerRuntimeError::InvalidSpec(
-                "worker_id, network_id, device_id, and command are required".to_string(),
-            ));
-        }
-        if self.heartbeat_ttl_ms == 0 || self.capacity_units == 0 {
-            return Err(WorkerRuntimeError::InvalidSpec(
-                "heartbeat_ttl_ms and capacity_units must be positive".to_string(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerProcessStatus {
-    Starting,
-    Running,
-    Restarting,
-    Exited,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkerHeartbeat {
-    pub observed_at: String,
-    pub queue_depth: u32,
-    pub inflight_samples: u32,
-    pub drained: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkerProcessRecord {
-    pub worker_id: String,
-    pub node_id: String,
-    pub network_id: String,
-    pub device_id: String,
-    pub role: RoleKind,
-    pub workload_kind: WorkloadKind,
-    pub status: WorkerProcessStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    pub restart_epoch: u64,
-    pub restart_count: u32,
-    pub capacity_units: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_exit_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_heartbeat_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    pub log_path: PathBuf,
-    pub state_path: PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkerLogChunk {
-    pub worker_id: String,
-    pub next_offset: u64,
-    pub chunk: String,
-}
+use crate::{RuntimeHome, WorkerRuntimeError};
 
 pub struct WorkerSupervisor {
     home: RuntimeHome,
@@ -148,7 +43,7 @@ impl WorkerSupervisor {
         &mut self,
         spec: WorkerProcessSpec,
     ) -> Result<WorkerProcessRecord, WorkerRuntimeError> {
-        spec.validate()?;
+        validate_worker_process_spec(&spec)?;
         self.home
             .ensure_worker_dirs(&self.node.node_id, &spec.worker_id)?;
         self.home.write_json(
@@ -315,7 +210,7 @@ impl WorkerSupervisor {
         if let Some(cwd) = &spec.cwd {
             command.current_dir(cwd);
         }
-        command.envs(&spec.env);
+        command.envs(spec.env.iter().cloned());
         command.stdin(Stdio::null());
         command.stdout(Stdio::from(log_file));
         command.stderr(Stdio::from(stderr_file));
@@ -347,6 +242,24 @@ impl WorkerSupervisor {
     }
 }
 
+fn validate_worker_process_spec(spec: &WorkerProcessSpec) -> Result<(), WorkerRuntimeError> {
+    if spec.worker_id.is_empty()
+        || spec.network_id.is_empty()
+        || spec.device_id.is_empty()
+        || spec.command.is_empty()
+    {
+        return Err(WorkerRuntimeError::InvalidSpec(
+            "worker_id, network_id, device_id, and command are required".to_string(),
+        ));
+    }
+    if spec.heartbeat_ttl_ms == 0 || spec.capacity_units == 0 {
+        return Err(WorkerRuntimeError::InvalidSpec(
+            "heartbeat_ttl_ms and capacity_units must be positive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Drop for WorkerSupervisor {
     fn drop(&mut self) {
         for managed in self.workers.values_mut() {
@@ -376,13 +289,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use shared::{
+        DrainCoordinatorConfig, DrainDirectiveKind, PlacementRequest, PlacementWorkerState,
+        RestartPolicy, RoleKind, SampleEnvelope, SampleTransportConfig, WorkloadKind,
+    };
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{
-        place_assignment, DrainCoordinatorConfig, LearnerDrainCoordinator, PlacementRequest,
-        PlacementWorkerState, SampleEnvelope, SampleTransport, SampleTransportConfig,
-    };
+    use crate::{place_assignment, LearnerDrainCoordinator, SampleTransport};
 
     #[test]
     fn runtime_home_persists_node_identity_and_layout() {
@@ -486,13 +400,13 @@ mod tests {
             &transport.status(),
             &["worker-a".to_string(), "worker-b".to_string()],
         );
-        assert_eq!(directive.kind, crate::DrainDirectiveKind::PauseIngress);
+        assert_eq!(directive.kind, DrainDirectiveKind::PauseIngress);
 
         transport.acknowledge(1);
         let _ = transport.dequeue_batch(1);
         transport.acknowledge(1);
         let directive = coordinator.evaluate(&transport.status(), &["worker-a".to_string()]);
-        assert_eq!(directive.kind, crate::DrainDirectiveKind::Continue);
+        assert_eq!(directive.kind, DrainDirectiveKind::Continue);
     }
 
     #[test]
@@ -512,7 +426,7 @@ mod tests {
                     "-c".to_string(),
                     "echo worker-started".to_string(),
                 ],
-                env: BTreeMap::new(),
+                env: Vec::new(),
                 cwd: None,
                 heartbeat_ttl_ms: 50,
                 restart_policy: RestartPolicy {
@@ -525,12 +439,19 @@ mod tests {
             .expect("worker should launch");
         assert_eq!(record.status, WorkerProcessStatus::Starting);
 
-        thread::sleep(Duration::from_millis(25));
-        let now = now_rfc3339().expect("timestamp");
-        let updated = supervisor
-            .reconcile(&now)
-            .expect("reconcile should succeed");
-        assert!(updated.iter().any(|item| item.restart_count >= 1));
+        let mut restarted = false;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(10));
+            let now = now_rfc3339().expect("timestamp");
+            let updated = supervisor
+                .reconcile(&now)
+                .expect("reconcile should succeed");
+            if updated.iter().any(|item| item.restart_count >= 1) {
+                restarted = true;
+                break;
+            }
+        }
+        assert!(restarted, "worker should restart after clean exit");
 
         let logs = supervisor
             .read_logs("worker-a", 0, 256)
@@ -555,7 +476,7 @@ mod tests {
                     "-c".to_string(),
                     "sleep 1".to_string(),
                 ],
-                env: BTreeMap::new(),
+                env: Vec::new(),
                 cwd: None,
                 heartbeat_ttl_ms: 10,
                 restart_policy: RestartPolicy {

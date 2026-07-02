@@ -1,9 +1,20 @@
+#![recursion_limit = "256"]
+
 use std::fs;
 use std::path::PathBuf;
 
 use assert_cmd::Command;
+use control_plane::ControlPlane;
 use predicates::prelude::*;
 use serde_json::json;
+use shared::{
+    AdapterVersion, BackendContractDescriptor, ConnectivityPath, CreateNetworkRequest,
+    DatasetShard, DeviceCapabilities, ExecutionProviderInfo, ExecutionProviderKind,
+    ExternalTrainerBackend, MemoryModel, ModelVersion, NetworkConnectivity,
+    PersistedWorkSessionRecord, RegisterDeviceRequest, RoleKind, RolePermissionPolicyRecord,
+    RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, SchedulerEventRecord, Tier, TransportPolicy,
+    WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
+};
 use tempfile::TempDir;
 
 fn bin() -> Command {
@@ -14,6 +25,219 @@ fn write_json(temp: &TempDir, name: &str, value: serde_json::Value) -> PathBuf {
     let path = temp.path().join(name);
     fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     path
+}
+
+fn sample_capabilities() -> DeviceCapabilities {
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    DeviceCapabilities {
+        tier: Tier::Tier3,
+        cpu_cores: 10,
+        ram_mb: 32_768,
+        gpu_present: true,
+        gpu_vram_mb: Some(24_576),
+        os: "macos".to_string(),
+        arch: "arm64".to_string(),
+        execution_providers: vec![ExecutionProviderInfo {
+            kind: ExecutionProviderKind::Metal,
+            available: true,
+            reason: None,
+            contract: contract.clone(),
+        }],
+        default_execution_provider: ExecutionProviderKind::Metal,
+        provider_contracts: vec![contract.clone()],
+        default_provider_contract_hash: contract.contract_hash,
+        memory_model: MemoryModel::UnifiedMemory,
+    }
+}
+
+fn authorize_submitter(
+    control_plane: &ControlPlane,
+    network_id: &str,
+    device_id: &str,
+    roles: &[RoleKind],
+    workloads: &[WorkloadKind],
+) {
+    let role_labels = roles
+        .iter()
+        .map(|role| {
+            serde_json::to_value(role)
+                .expect("serialize role")
+                .as_str()
+                .expect("role label")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let workload_labels = workloads
+        .iter()
+        .map(|workload| {
+            serde_json::to_value(workload)
+                .expect("serialize workload")
+                .as_str()
+                .expect("workload label")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+
+    control_plane
+        .upsert_worker_trust(WorkerTrustRecord {
+            device_id: device_id.to_string(),
+            network_id: network_id.to_string(),
+            pool_id: Some("pool-a".to_string()),
+            trust_tier: "privileged".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: false,
+            allowed_roles: role_labels.clone(),
+            allowed_workloads: workload_labels.clone(),
+            verified_at: "2026-07-01T00:07:30Z".to_string(),
+            expires_at: None,
+        })
+        .expect("upsert worker trust");
+
+    for (index, role) in role_labels.iter().enumerate() {
+        control_plane
+            .upsert_role_permission_policy(RolePermissionPolicyRecord {
+                rule_id: format!("rule-{device_id}-{index}"),
+                network_id: network_id.to_string(),
+                role: role.clone(),
+                allowed_capabilities: vec!["claim_role".to_string()],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: workload_labels.clone(),
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:07:35Z".to_string(),
+            })
+            .expect("upsert role permission");
+    }
+}
+
+fn seed_live_control_plane(temp: &TempDir, session_error: Option<&str>) -> PathBuf {
+    let db = temp.path().join("control-plane.sqlite");
+    let control_plane = ControlPlane::open(&db).expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-1".to_string(),
+            peer_id: "peer-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+    );
+
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4_096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    control_plane
+        .submit_job(shared::SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "ready".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(3),
+            last_error: session_error.map(ToString::to_string),
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    control_plane
+        .record_scheduler_event(SchedulerEventRecord {
+            event_id: 0,
+            network_id: "net-1".to_string(),
+            job_id: Some("job-1".to_string()),
+            session_id: Some("session-1".to_string()),
+            event_kind: "scheduler.work_blocked".to_string(),
+            detail: Some("waiting on checkpoint handoff".to_string()),
+            created_at: "2026-07-01T00:09:00Z".to_string(),
+        })
+        .expect("record scheduler event");
+
+    db
 }
 
 fn fixture_topology() -> serde_json::Value {
@@ -127,6 +351,9 @@ fn fixture_scheduler() -> serde_json::Value {
           "determinism_mode": "deterministic",
           "paused_request_count": 2,
           "resumed_request_count": 5,
+          "active_batch_count": 1,
+          "pending_prompt_count": 3,
+          "draining": false,
           "refit_in_progress": true,
           "refit_method": "from_distributed",
           "refit_propagation_lag_ms": 42,
@@ -178,6 +405,9 @@ fn fixture_job_status() -> serde_json::Value {
           "determinism_mode": "deterministic",
           "paused_request_count": 2,
           "resumed_request_count": 5,
+          "active_batch_count": 1,
+          "pending_prompt_count": 3,
+          "draining": false,
           "refit_in_progress": true,
           "refit_method": "from_distributed",
           "refit_propagation_lag_ms": 42,
@@ -188,6 +418,77 @@ fn fixture_job_status() -> serde_json::Value {
           }]
         }
       }
+    })
+}
+
+fn fixture_worker_runtime() -> serde_json::Value {
+    json!({
+      "success": true,
+      "network_id": "net-1",
+      "node": {
+        "node_id": "node-1",
+        "machine_name": "worker-host",
+        "created_at": "2026-07-02T00:00:00Z"
+      },
+      "workers": [{
+        "worker_id": "worker-1",
+        "node_id": "node-1",
+        "network_id": "net-1",
+        "device_id": "device-1",
+        "role": "learner",
+        "workload_kind": "rl_learn",
+        "status": "running",
+        "pid": 4242,
+        "restart_epoch": 2,
+        "restart_count": 1,
+        "capacity_units": 4,
+        "last_started_at": "2026-07-02T00:00:01Z",
+        "last_heartbeat_at": "2026-07-02T00:00:05Z",
+        "log_path": "/tmp/worker-1.log",
+        "state_path": "/tmp/worker-1.json"
+      }],
+      "transport": {
+        "queued_items": 3,
+        "queued_bytes": 2048,
+        "inflight_items": 1,
+        "dropped_items": 0,
+        "backpressure_ratio": 0.25
+      },
+      "learner_drain": {
+        "kind": "continue",
+        "paused_worker_ids": []
+      },
+      "observed_at": "2026-07-02T00:00:06Z"
+    })
+}
+
+fn fixture_worker_logs() -> serde_json::Value {
+    json!({
+      "success": true,
+      "node_id": "node-1",
+      "worker": {
+        "worker_id": "worker-1",
+        "node_id": "node-1",
+        "network_id": "net-1",
+        "device_id": "device-1",
+        "role": "actor",
+        "workload_kind": "rl_rollout",
+        "status": "restarting",
+        "pid": 99,
+        "restart_epoch": 3,
+        "restart_count": 2,
+        "capacity_units": 2,
+        "last_started_at": "2026-07-02T00:00:03Z",
+        "last_error": "heartbeat_timeout",
+        "log_path": "/tmp/worker-1.log",
+        "state_path": "/tmp/worker-1.json"
+      },
+      "log": {
+        "worker_id": "worker-1",
+        "next_offset": 17,
+        "chunk": "worker restarted"
+      },
+      "observed_at": "2026-07-02T00:00:07Z"
     })
 }
 
@@ -358,170 +659,6 @@ fn fixture_verification_runs() -> serde_json::Value {
     })
 }
 
-fn fixture_event_history() -> serde_json::Value {
-    json!({
-      "items": [
-        {
-          "event_id": 1,
-          "network_id": "net-1",
-          "event_kind": "network_created",
-          "detail": "network admitted to durable control plane",
-          "created_at": "2026-07-01T00:00:00Z"
-        },
-        {
-          "event_id": 2,
-          "network_id": "net-1",
-          "job_id": "req-1",
-          "device_id": "device-1",
-          "event_kind": "job_submitted",
-          "detail": "job admitted and queued for planning",
-          "created_at": "2026-07-01T00:01:00Z"
-        }
-      ]
-    })
-}
-
-fn fixture_job_debug() -> serde_json::Value {
-    json!({
-      "success": true,
-      "observability_manifest_version": 1,
-      "job_id": "req-1",
-      "network_id": "net-1",
-      "model_version_id": "model-v1",
-      "workload_kind": "adapter_sft",
-      "status": "queued",
-      "active_segment_id": "segment-1",
-      "processed_items": 12,
-      "updated_at": "2026-07-01T00:02:00Z",
-      "metrics": {
-        "work_queue_depth": 4,
-        "runnable_work_items": 2,
-        "blocked_work_items": 1,
-        "leased_work_items": 1,
-        "active_work_items": 1,
-        "blocked_on_dataset_items": 0,
-        "blocked_on_transfer_items": 1,
-        "items_with_batch_telemetry": 1,
-        "peak_batch_size": 8,
-        "peak_active_work_items": 1,
-        "deferred_work_items": 0,
-        "state_residency_slice_count": 0,
-        "remote_state_residency_slice_count": 0,
-        "pinned_state_residency_slice_count": 0,
-        "evictable_state_residency_slice_count": 0,
-        "state_cached_items": 0,
-        "state_payload_bytes": 0,
-        "state_transfer_count": 0,
-        "active_state_transfer_count": 0,
-        "state_transfer_bytes_total": 0,
-        "state_transfer_bytes_transferred": 0,
-        "checkpoint_fallback_transfer_count": 0,
-        "checkpoint_fallback_rate": 0.0,
-        "checkpoint_handoff_transfer_count": 0,
-        "live_state_handoff_transfer_count": 0,
-        "recent_recovery_event_count": 0,
-        "recent_recovery_failure_count": 0,
-        "recent_recovery_sample_count": 0,
-        "recent_degraded_session_count": 0
-      },
-      "readiness": {
-        "ready": false,
-        "blockers": ["waiting_for_transfer"],
-        "thresholds": {
-          "max_checkpoint_fallback_rate": 0.05,
-          "max_recent_recovery_failures": 1,
-          "max_peak_recovery_latency_ms": 30000,
-          "min_peak_batch_size": 1
-        }
-      },
-      "work_queue": [{
-        "session_id": "session-1",
-        "job_id": "req-1",
-        "network_id": "net-1",
-        "segment_id": "segment-1",
-        "role_group_id": "group-1",
-        "status": "blocked",
-        "blocked_reason": "waiting_for_transfer",
-        "updated_at": "2026-07-01T00:02:00Z"
-      }],
-      "role_groups": [{
-        "group_id": "group-1",
-        "session_id": "session-1",
-        "job_id": "req-1",
-        "network_id": "net-1",
-        "model_version_id": "model-v1",
-        "workload_kind": "adapter_sft",
-        "role": "learner",
-        "execution_island_id": "island-1",
-        "compatibility_class": "metal_fast_path",
-        "backend_contract_hash": "hash-1",
-        "fast_path_eligible": true,
-        "island_class": "provider_homogeneous_fast_pod",
-        "transport_tier": "direct_preferred",
-        "member_count": 1,
-        "members": [],
-        "workload": {
-          "queued_work_items": 1,
-          "runnable_work_items": 0,
-          "blocked_work_items": 1,
-          "leased_work_items": 0,
-          "active_work_items": 0,
-          "peak_batch_size": 8,
-          "peak_active_work_items": 1,
-          "deferred_work_items": 0
-        },
-        "provider_telemetry": {
-          "network_id": "net-1",
-          "provider": "metal",
-          "compatibility_class": "metal_fast_path",
-          "rejection_count": 0,
-          "low_vram_rejection_count": 0,
-          "runtime_bind_failure_count": 0,
-          "updated_at": "2026-07-01T00:02:00Z"
-        }
-      }],
-      "state_residency": [],
-      "recovery_events": [],
-      "scheduler_events": [{
-        "event_id": 9,
-        "network_id": "net-1",
-        "job_id": "req-1",
-        "session_id": "session-1",
-        "device_id": "device-1",
-        "segment_id": "segment-1",
-        "group_id": "group-1",
-        "event_kind": "scheduler.work_blocked",
-        "queue_status": "blocked",
-        "detail": "waiting on checkpoint handoff",
-        "created_at": "2026-07-01T00:02:00Z"
-      }],
-      "job_telemetry": {
-        "job_id": "req-1",
-        "network_id": "net-1",
-        "workload_kind": "adapter_sft",
-        "version_skew_count": 0,
-        "replay_lag_items": 0,
-        "checkpoint_backlog_count": 2,
-        "recovery_inflight_count": 0,
-        "scheduler_blocked_count": 1,
-        "planner_replan_count": 0,
-        "tokens_per_second": null,
-        "updated_at": "2026-07-01T00:02:00Z"
-      },
-      "provider_telemetry": [],
-      "observability_events": [{
-        "event_name": "scheduler.work_blocked",
-        "severity": "warn",
-        "category": "scheduler",
-        "observed_at": "2026-07-01T00:02:00Z",
-        "network_id": "net-1",
-        "job_id": "req-1",
-        "session_id": "session-1",
-        "fields": [{"key": "blocked_reason", "value": "waiting_for_transfer"}]
-      }]
-    })
-}
-
 #[test]
 fn device_topology_renders_text() {
     let temp = TempDir::new().unwrap();
@@ -639,14 +776,23 @@ fn inspect_manifest_renders_runbooks() {
 }
 
 #[test]
-fn inspect_events_reads_control_plane_history() {
+fn inspect_events_reads_live_control_plane_history() {
     let temp = TempDir::new().unwrap();
-    let path = write_json(&temp, "events.json", fixture_event_history());
+    let db = seed_live_control_plane(&temp, None);
 
     bin()
-        .args(["inspect", "events"])
-        .arg(path)
-        .args(["--limit", "1", "--job-id", "req-1"])
+        .args(["inspect", "events", "--db"])
+        .arg(db)
+        .args([
+            "--network-id",
+            "net-1",
+            "--limit",
+            "1",
+            "--job-id",
+            "job-1",
+            "--event-kind",
+            "job_submitted",
+        ])
         .assert()
         .success()
         .stdout(predicate::str::contains("events: 1"))
@@ -654,18 +800,82 @@ fn inspect_events_reads_control_plane_history() {
 }
 
 #[test]
-fn inspect_job_renders_live_job_debug_surface() {
+fn inspect_scheduler_reads_live_control_plane_status() {
     let temp = TempDir::new().unwrap();
-    let path = write_json(&temp, "job-debug.json", fixture_job_debug());
+    let db = seed_live_control_plane(&temp, None);
 
     bin()
-        .args(["inspect", "job"])
+        .args(["inspect", "scheduler", "--db"])
+        .arg(db)
+        .args(["--network-id", "net-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("scheduler: network=net-1"))
+        .stdout(predicate::str::contains("jobs=1"));
+}
+
+#[test]
+fn inspect_job_renders_live_job_debug_surface() {
+    let temp = TempDir::new().unwrap();
+    let db = seed_live_control_plane(&temp, None);
+
+    bin()
+        .args(["inspect", "job", "--db"])
+        .arg(db)
+        .args(["--job-id", "job-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("job_debug: job-1"))
+        .stdout(predicate::str::contains("scheduler_metrics:"))
+        .stdout(predicate::str::contains("job_telemetry:"));
+}
+
+#[test]
+fn status_worker_runtime_renders_operator_surface() {
+    let temp = TempDir::new().unwrap();
+    let path = write_json(&temp, "worker-runtime.json", fixture_worker_runtime());
+
+    bin()
+        .args(["status", "worker-runtime"])
         .arg(path)
         .assert()
         .success()
-        .stdout(predicate::str::contains("job_debug: req-1"))
-        .stdout(predicate::str::contains("scheduler_metrics:"))
-        .stdout(predicate::str::contains("job_telemetry:"));
+        .stdout(predicate::str::contains("worker_runtime: network=net-1"))
+        .stdout(predicate::str::contains("learner_drain: kind=Continue"))
+        .stdout(predicate::str::contains("worker=worker-1 role=Learner"));
+}
+
+#[test]
+fn inspect_worker_logs_renders_streamed_chunk() {
+    let temp = TempDir::new().unwrap();
+    let path = write_json(&temp, "worker-logs.json", fixture_worker_logs());
+
+    bin()
+        .args(["inspect", "worker-logs"])
+        .arg(path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "worker_log: node=node-1 worker=worker-1",
+        ))
+        .stdout(predicate::str::contains("worker restarted"));
+}
+
+#[test]
+fn doctor_live_exits_non_zero_when_session_reports_error() {
+    let temp = TempDir::new().unwrap();
+    let db = seed_live_control_plane(&temp, Some("checkpoint handoff stuck"));
+
+    bin()
+        .args(["doctor", "--db"])
+        .arg(db)
+        .args(["--network-id", "net-1"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("doctor: ready=false"))
+        .stdout(predicate::str::contains(
+            "session session-1 reports last_error=checkpoint handoff stuck",
+        ));
 }
 
 #[test]

@@ -306,9 +306,14 @@ fn engineer_two_flow_is_durable_and_queryable() {
             backend: "zipml-native-rollout".to_string(),
             backend_version: "0.1.0".to_string(),
             active_weight_version_label: Some("policy-v3".to_string()),
+            bound_tokenizer_id: Some("tok-r1".to_string()),
+            active_routing_artifact_id: Some("route-artifact-1".to_string()),
             determinism_mode: RolloutDeterminismMode::Deterministic,
             paused_request_count: 2,
             resumed_request_count: 5,
+            active_batch_count: 3,
+            pending_prompt_count: 7,
+            draining: false,
             refit_in_progress: true,
             refit_method: Some(RolloutWeightRefitMethod::FromDistributed),
             refit_propagation_lag_ms: Some(42),
@@ -476,14 +481,13 @@ fn engineer_two_flow_is_durable_and_queryable() {
     assert_eq!(job_status.status, "queued");
     assert_eq!(job_status.active_segment_id.as_deref(), Some("segment-1"));
     let session = job_status.session.expect("session status");
+    let rollout_engine = session.rollout_engine.as_ref().expect("rollout engine");
     assert_eq!(session.state_owner_device_id, "device-1");
     assert_eq!(
-        session
-            .rollout_engine
-            .expect("rollout engine")
-            .active_weight_version_label,
+        rollout_engine.active_weight_version_label,
         Some("policy-v3".to_string())
     );
+    assert_eq!(rollout_engine.bound_tokenizer_id.as_deref(), Some("tok-r1"));
 
     let scheduler_status = control_plane
         .scheduler_status("net-1")
@@ -496,8 +500,20 @@ fn engineer_two_flow_is_durable_and_queryable() {
         scheduler_status.role_groups[0]
             .rollout_engine
             .as_ref()
-            .and_then(|engine| engine.refit_method),
-        Some(RolloutWeightRefitMethod::FromDistributed)
+            .map(|engine| {
+                (
+                    engine.refit_method,
+                    engine.active_batch_count,
+                    engine.pending_prompt_count,
+                    engine.active_routing_artifact_id.as_deref(),
+                )
+            }),
+        Some((
+            Some(RolloutWeightRefitMethod::FromDistributed),
+            3,
+            7,
+            Some("route-artifact-1"),
+        ))
     );
     assert_eq!(
         control_plane

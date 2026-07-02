@@ -80,6 +80,7 @@ impl LocalTrainerBackend for RecordingBackend {
         Ok(BackendUpdateResult {
             optimizer_step_completed: optimizer_step,
             backend_state_reference: format!("backend-state-{optimizer_step}"),
+            durable_state_size_bytes: 4_096,
         })
     }
 

@@ -4,17 +4,11 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use shared::NodeIdentity;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::WorkerRuntimeError;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeIdentity {
-    pub node_id: String,
-    pub machine_name: String,
-    pub created_at: String,
-}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeHome {

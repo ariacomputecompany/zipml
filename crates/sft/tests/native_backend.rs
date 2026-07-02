@@ -90,6 +90,33 @@ fn native_backend_packs_response_only_targets_and_publishes_merged_export() {
     let export = fs::read_to_string(&export_path).expect("export file");
     assert!(export.contains("\"artifact_kind\": \"merged_model\""));
     assert!(export.contains("\"precision\": \"bf16\""));
+    let checkpoint_root = workspace
+        .path()
+        .join("artifacts")
+        .join("checkpoints")
+        .join(&report.checkpoints[0].record.checkpoint_id);
+    let manifest = fs::read_to_string(checkpoint_root.join("manifest.json")).expect("manifest");
+    let publication_repo = fs::read_to_string(
+        workspace
+            .path()
+            .join("artifacts")
+            .join("exports")
+            .join(&report.exports[0].artifact_id)
+            .join("publication_repo.json"),
+    )
+    .expect("publication repo");
+    let publication_assets = fs::read_to_string(
+        workspace
+            .path()
+            .join("artifacts")
+            .join("exports")
+            .join(&report.exports[0].artifact_id)
+            .join("publication_assets.json"),
+    )
+    .expect("publication assets");
+    assert!(manifest.contains("\"artifact_kind\": \"adapter_checkpoint\""));
+    assert!(publication_repo.contains("\"repo_id\": \"net-1/model-v1\""));
+    assert!(publication_assets.contains("\"asset_kind\": \"tokenizer\""));
 }
 
 #[test]
@@ -171,6 +198,81 @@ fn native_backend_restore_from_seeded_checkpoint_resumes_deterministically() {
         .join(&resumed_report.exports[0].artifact_id)
         .join("export.json");
     assert!(resumed_export_path.exists());
+}
+
+#[test]
+fn native_backend_supports_full_weight_checkpoint_and_export_planning() {
+    let workspace = tempdir().expect("tempdir");
+    let dataset_path = write_dataset(
+        workspace.path(),
+        &[
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+        ],
+    );
+    let backend = NativeSftTrainerBackend::new(
+        NativeTrainerAssets {
+            tokenizer: SimpleTokenizer {
+                vocab: vec![
+                    "<pad>".to_string(),
+                    "<bos>".to_string(),
+                    "<eos>".to_string(),
+                    "<unk>".to_string(),
+                    "user".to_string(),
+                    "hi".to_string(),
+                    "assistant".to_string(),
+                    "hello".to_string(),
+                ],
+                pad_token_id: 0,
+                bos_token_id: 1,
+                eos_token_id: 2,
+                unk_token_id: 3,
+            },
+            model: NativeModelAsset {
+                model_version_id: "model-v1".to_string(),
+                tokenizer_revision: "tok-r1".to_string(),
+                sequence_length: 32,
+                base_weights: vec![vec![0.0; 8]; 8],
+            },
+            adapter: None,
+        },
+        NativeTrainerConfig {
+            learning_rate: 0.05,
+            weight_decay: 0.0,
+            max_grad_norm: 1.0,
+            warmup_steps: 1,
+            precision: NativePrecisionRecipe::Bf16,
+            artifact_root: workspace.path().join("artifacts"),
+        },
+    )
+    .expect("backend");
+    let (job, assignment, config) = runtime_identity(WorkloadKind::Sft, Some(1), Some(2));
+    let mut runtime = SftLearnerRuntime::new(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![dataset_assignment(&dataset_path, 2)],
+        runtime_security(WorkloadKind::Sft),
+    )
+    .expect("runtime");
+
+    let report = runtime.run_to_completion().expect("training completes");
+
+    assert_eq!(report.exports[0].artifact_kind, "model");
+    let checkpoint_root = workspace
+        .path()
+        .join("artifacts")
+        .join("checkpoints")
+        .join(&report.checkpoints[0].record.checkpoint_id);
+    let manifest = fs::read_to_string(checkpoint_root.join("manifest.json")).expect("manifest");
+    assert!(manifest.contains("\"artifact_kind\": \"model_checkpoint\""));
 }
 
 fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {
@@ -259,7 +361,7 @@ fn runtime_identity(
         trainer_backend: ExternalTrainerBackend::ZipmlNative,
         status: "queued".to_string(),
         model_version_id: "model-v1".to_string(),
-        adapter_version_id: Some(
+        adapter_version_id: (workload_kind == WorkloadKind::AdapterSft).then(|| {
             AdapterVersion {
                 adapter_version_id: "adapter-v1".to_string(),
                 model_version_id: "model-v1".to_string(),
@@ -270,8 +372,8 @@ fn runtime_identity(
                 parameter_count: 32,
                 created_at: "2026-07-01T00:00:00Z".to_string(),
             }
-            .adapter_version_id,
-        ),
+            .adapter_version_id
+        }),
         dataset_shard_ids: vec!["dataset-a".to_string()],
         replay_trace_ids: Vec::new(),
         required_roles: vec![RoleKind::Learner],
@@ -365,7 +467,7 @@ fn runtime_identity(
             },
             export_policy: ExportPolicy {
                 publish_final_artifact: true,
-                publish_merged_model: true,
+                publish_merged_model: workload_kind == WorkloadKind::AdapterSft,
             },
         },
     )

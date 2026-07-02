@@ -10,7 +10,7 @@ use shared::{
     ObservabilityCoverageManifest, PendingStateTransferStatus, PlannerWorkloadResponse,
     ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus, SubmitWorkRequest,
     TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
-    WorkSessionMetadata,
+    WorkSessionMetadata, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +368,83 @@ pub fn render_recovery(snapshot: &RecoverySnapshot, format: OutputFormat) -> Res
             transfer.payload_available
         )?;
     }
+    Ok(out)
+}
+
+pub fn render_worker_runtime_status(
+    response: &WorkerRuntimeStatusResponse,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "worker_runtime: network={} node={} machine={} workers={} observed_at={}",
+        response.network_id,
+        response.node.node_id,
+        response.node.machine_name,
+        response.workers.len(),
+        response.observed_at
+    )?;
+    writeln!(
+        &mut out,
+        "transport: queued_items={} queued_bytes={} inflight={} dropped={} backpressure={:.2}",
+        response.transport.queued_items,
+        response.transport.queued_bytes,
+        response.transport.inflight_items,
+        response.transport.dropped_items,
+        response.transport.backpressure_ratio
+    )?;
+    writeln!(
+        &mut out,
+        "learner_drain: kind={:?} paused_workers={} reason={}",
+        response.learner_drain.kind,
+        response.learner_drain.paused_worker_ids.len(),
+        response.learner_drain.reason.as_deref().unwrap_or("none")
+    )?;
+    for worker in &response.workers {
+        writeln!(
+            &mut out,
+            "- worker={} role={:?} workload={:?} status={:?} pid={} restarts={} heartbeat={} error={}",
+            worker.worker_id,
+            worker.role,
+            worker.workload_kind,
+            worker.status,
+            worker
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            worker.restart_count,
+            worker.last_heartbeat_at.as_deref().unwrap_or("none"),
+            worker.last_error.as_deref().unwrap_or("none")
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_worker_log_status(
+    response: &WorkerLogStatusResponse,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "worker_log: node={} worker={} role={:?} status={:?} next_offset={} observed_at={}",
+        response.node_id,
+        response.worker.worker_id,
+        response.worker.role,
+        response.worker.status,
+        response.log.next_offset,
+        response.observed_at
+    )?;
+    writeln!(&mut out, "{}", response.log.chunk)?;
     Ok(out)
 }
 

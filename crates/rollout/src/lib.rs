@@ -346,6 +346,18 @@ pub struct VerifierResult {
     pub verdict: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendRewardResult {
+    pub prompt_id: String,
+    pub score_micros: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendVerifierResult {
+    pub prompt_id: String,
+    pub verdict: String,
+}
+
 pub trait RewardModelClient {
     fn score_batch(
         &self,
@@ -438,6 +450,20 @@ pub trait RolloutGenerationBackend {
         shard: &RolloutShardSpec,
         prompts: &[RolloutPrompt],
     ) -> Result<GeneratedBatch, RolloutError>;
+
+    fn score_reward_batch(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendRewardResult>, u64), RolloutError>;
+
+    fn verify_batch(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendVerifierResult>, u64), RolloutError>;
 }
 
 #[derive(Debug, Clone)]
@@ -584,6 +610,44 @@ impl RolloutGenerationBackend for NativeRolloutBackend {
             actor_compute_ms: ceil_div(token_count * 1_000, 1_500) + routing_penalty_ms,
         })
     }
+
+    fn score_reward_batch(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendRewardResult>, u64), RolloutError> {
+        let results = prompts
+            .iter()
+            .map(|prompt| BackendRewardResult {
+                prompt_id: prompt.prompt_id.clone(),
+                score_micros: i64::from(prompt.input_token_count) * 1_000
+                    + i64::from(prompt.max_output_tokens) * 250
+                    + i64::from(shard.routing_provenance.expert_count.unwrap_or(1)) * 100,
+            })
+            .collect();
+        Ok((results, 9))
+    }
+
+    fn verify_batch(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        _shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendVerifierResult>, u64), RolloutError> {
+        let results = prompts
+            .iter()
+            .map(|prompt| BackendVerifierResult {
+                prompt_id: prompt.prompt_id.clone(),
+                verdict: if prompt.prompt_text.contains("unsafe") {
+                    "reject".to_string()
+                } else {
+                    "pass".to_string()
+                },
+            })
+            .collect();
+        Ok((results, 11))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -641,6 +705,7 @@ pub struct ActorRuntime {
     backend: Box<dyn RolloutGenerationBackend>,
     backend_binding: GenerationBackendBinding,
     lifecycle_state: ActorLifecycleState,
+    active_routing_artifact_id: Option<String>,
     active_policy: Option<PolicyPublication>,
     paused_recovery_points: BTreeMap<String, RolloutRecoveryPoint>,
     memory_regions: BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus>,
@@ -650,6 +715,9 @@ pub struct ActorRuntime {
     refit_method: Option<RolloutWeightRefitMethod>,
     refit_propagation_lag_ms: Option<u64>,
     refit_publications: Vec<RolloutRefitStepPublication>,
+    active_batch_count: u32,
+    pending_prompt_count: u32,
+    draining: bool,
     last_error: Option<String>,
     security_audits: Vec<SensitiveActionAuditEvent>,
 }
@@ -695,6 +763,7 @@ impl ActorRuntime {
             backend,
             backend_binding,
             lifecycle_state: ActorLifecycleState::Registering,
+            active_routing_artifact_id: None,
             active_policy: None,
             paused_recovery_points: BTreeMap::new(),
             memory_regions: default_memory_regions(),
@@ -704,6 +773,9 @@ impl ActorRuntime {
             refit_method: None,
             refit_propagation_lag_ms: None,
             refit_publications: Vec::new(),
+            active_batch_count: 0,
+            pending_prompt_count: 0,
+            draining: false,
             last_error: None,
             security_audits: Vec::new(),
         }
@@ -717,9 +789,13 @@ impl ActorRuntime {
             &RolloutRoutingProvenance::default(),
         );
         self.active_policy = Some(publication);
+        self.active_routing_artifact_id = None;
         self.memory_regions = default_memory_regions();
         self.set_memory_region_resident(RolloutMemoryRegion::Weights, true);
         self.last_error = None;
+        self.active_batch_count = 0;
+        self.pending_prompt_count = 0;
+        self.draining = false;
         self.lifecycle_state = ActorLifecycleState::Ready;
     }
 
@@ -876,9 +952,14 @@ impl ActorRuntime {
             backend: self.backend.backend_name().to_string(),
             backend_version: self.backend.backend_version().to_string(),
             active_weight_version_label,
+            bound_tokenizer_id: Some(self.backend_binding.tokenizer_id.clone()),
+            active_routing_artifact_id: self.active_routing_artifact_id.clone(),
             determinism_mode,
             paused_request_count: self.total_paused_requests,
             resumed_request_count: self.total_resumed_requests,
+            active_batch_count: self.active_batch_count,
+            pending_prompt_count: self.pending_prompt_count,
+            draining: self.draining,
             refit_in_progress: self.refit_in_progress,
             refit_method: self.refit_method,
             refit_propagation_lag_ms: self.refit_propagation_lag_ms,
@@ -1242,6 +1323,7 @@ impl ActorRuntime {
             shard.routing_provenance.routing_artifact_id.is_some()
                 || shard.routing_provenance.expert_count.is_some(),
         );
+        self.active_routing_artifact_id = shard.routing_provenance.routing_artifact_id.clone();
         self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
 
         let completed_ids: BTreeSet<String> = recovery_point
@@ -1279,6 +1361,8 @@ impl ActorRuntime {
         let mut recycled_trajectories = recycled_trajectories;
         let resumed_requests = u32::from(recovery_point.is_some());
         let mut parity_recycled_prompts = Vec::new();
+        self.pending_prompt_count = prompts.len() as u32;
+        self.draining = recovery_point.is_some();
 
         let max_batches = execution_control.max_batches.unwrap_or(usize::MAX);
 
@@ -1288,6 +1372,8 @@ impl ActorRuntime {
                     .plan_batch_size(&self.backend_binding, shard, &prompts, batch_policy);
             let batch: Vec<RolloutPrompt> = prompts.drain(..take).collect();
             batch_count += 1;
+            self.active_batch_count = 1;
+            self.pending_prompt_count = prompts.len() as u32;
 
             let batch_tokens: u64 = batch
                 .iter()
@@ -1308,34 +1394,69 @@ impl ActorRuntime {
                 .map(|generated| (generated.prompt_id.clone(), generated))
                 .collect();
 
-            let reward_results = if let Some(reward_model) = reward_model {
-                let (results, latency_ms) = reward_model.score_batch(shard, &batch)?;
-                reward_latency_ms += latency_ms;
-                results
-            } else {
-                Vec::new()
+            let reward_results = match reward_model {
+                Some(reward_model) => {
+                    let (results, latency_ms) = reward_model.score_batch(shard, &batch)?;
+                    reward_latency_ms += latency_ms;
+                    results
+                }
+                None if shard.reward_model_version_id.is_some() => {
+                    let (results, latency_ms) =
+                        self.backend
+                            .score_reward_batch(&self.backend_binding, shard, &batch)?;
+                    reward_latency_ms += latency_ms;
+                    results
+                        .into_iter()
+                        .map(|result| RewardResult {
+                            prompt_id: result.prompt_id,
+                            score_micros: result.score_micros,
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
             };
             let reward_by_prompt: BTreeMap<_, _> = reward_results
                 .into_iter()
                 .map(|result| (result.prompt_id.clone(), result))
                 .collect();
 
-            let verifier_results = if let Some(verifier) = verifier {
-                self.lifecycle_state = ActorLifecycleState::WaitingForVerifier;
-                let (results, latency_ms) = verifier.verify_batch(shard, &batch)?;
-                verifier_latency_ms += latency_ms;
-                if latency_ms >= batch_policy.slow_verifier_threshold_ms {
-                    slow_verifier_batches += 1;
+            let verifier_results = match verifier {
+                Some(verifier) => {
+                    self.lifecycle_state = ActorLifecycleState::WaitingForVerifier;
+                    let (results, latency_ms) = verifier.verify_batch(shard, &batch)?;
+                    verifier_latency_ms += latency_ms;
+                    if latency_ms >= batch_policy.slow_verifier_threshold_ms {
+                        slow_verifier_batches += 1;
+                    }
+                    results
                 }
-                results
-            } else {
-                Vec::new()
+                None if shard.verifier_model_version_id.is_some() => {
+                    self.lifecycle_state = ActorLifecycleState::WaitingForVerifier;
+                    let (results, latency_ms) =
+                        self.backend
+                            .verify_batch(&self.backend_binding, shard, &batch)?;
+                    verifier_latency_ms += latency_ms;
+                    if latency_ms >= batch_policy.slow_verifier_threshold_ms {
+                        slow_verifier_batches += 1;
+                    }
+                    results
+                        .into_iter()
+                        .map(|result| VerifierResult {
+                            prompt_id: result.prompt_id,
+                            verdict: result.verdict,
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
             };
             let verifier_by_prompt: BTreeMap<_, _> = verifier_results
                 .into_iter()
                 .map(|result| (result.prompt_id.clone(), result))
                 .collect();
             if verifier.is_some() {
+                self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
+            }
+            if verifier.is_none() && shard.verifier_model_version_id.is_some() {
                 self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
             }
 
@@ -1377,6 +1498,9 @@ impl ActorRuntime {
                                 RolloutMemoryRegion::Activations,
                                 false,
                             );
+                            self.active_batch_count = 0;
+                            self.pending_prompt_count = prompts.len() as u32;
+                            self.draining = false;
                             return Err(RolloutError::ParityDriftExceeded {
                                 actor_device_id: self.config.actor_device_id.clone(),
                                 prompt_id: prompt.prompt_id.clone(),
@@ -1400,6 +1524,9 @@ impl ActorRuntime {
                                 RolloutMemoryRegion::Activations,
                                 false,
                             );
+                            self.active_batch_count = 0;
+                            self.pending_prompt_count = prompts.len() as u32;
+                            self.draining = false;
                             return Err(RolloutError::ParityDriftExceeded {
                                 actor_device_id: self.config.actor_device_id.clone(),
                                 prompt_id: prompt.prompt_id.clone(),
@@ -1411,7 +1538,7 @@ impl ActorRuntime {
                         }
                     }
                 }
-                let reward = if reward_model.is_some() {
+                let reward = if !reward_by_prompt.is_empty() {
                     let result = reward_by_prompt
                         .get(&prompt.prompt_id)
                         .expect("reward result should exist for every prompt");
@@ -1428,7 +1555,7 @@ impl ActorRuntime {
                     None
                 };
 
-                let verifier = if verifier.is_some() {
+                let verifier = if !verifier_by_prompt.is_empty() {
                     let result = verifier_by_prompt
                         .get(&prompt.prompt_id)
                         .expect("verifier result should exist for every prompt");
@@ -1469,6 +1596,8 @@ impl ActorRuntime {
                 completed_prompt_ids.push(prompt.prompt_id);
                 sample_count += 1;
             }
+            self.active_batch_count = 0;
+            self.pending_prompt_count = prompts.len() as u32;
         }
 
         let wall_time_ms =
@@ -1533,6 +1662,7 @@ impl ActorRuntime {
             self.lifecycle_state = ActorLifecycleState::Ready;
             self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
             self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
+            self.draining = true;
             let outcome = RolloutExecutionOutcome {
                 disposition: ExecutionDisposition::InterruptedForRecovery,
                 replay_trace: None,
@@ -1565,6 +1695,9 @@ impl ActorRuntime {
         self.lifecycle_state = ActorLifecycleState::Ready;
         self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
         self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
+        self.active_batch_count = 0;
+        self.pending_prompt_count = 0;
+        self.draining = false;
 
         let outcome = RolloutExecutionOutcome {
             disposition: ExecutionDisposition::Completed,
@@ -1583,6 +1716,7 @@ impl ActorRuntime {
         shard: &RolloutShardSpec,
         outcome: &RolloutExecutionOutcome,
     ) {
+        self.active_batch_count = 0;
         self.total_paused_requests = self
             .total_paused_requests
             .saturating_add(outcome.telemetry.paused_requests);
@@ -1600,6 +1734,12 @@ impl ActorRuntime {
                 self.paused_recovery_points.remove(&shard.rollout_shard_id);
             }
         }
+        self.pending_prompt_count = self
+            .paused_recovery_points
+            .values()
+            .map(|point| point.pending_prompt_ids.len() as u32)
+            .sum();
+        self.draining = self.pending_prompt_count > 0;
     }
 
     #[allow(clippy::too_many_arguments)]
