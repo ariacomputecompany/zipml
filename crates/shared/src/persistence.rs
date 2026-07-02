@@ -9,6 +9,7 @@ use crate::domain::{
     OptimizerStateShard, ParallelismLayout,
 };
 use crate::failover::{RecoveryFailureKind, RecoveryRoleState, StaleWorkAction};
+use crate::rollout::RolloutRoutingProvenance;
 use crate::runtime::{RoleKind, WorkClaimMode, WorkloadKind};
 use crate::status::{
     ArtifactTransferSessionStatus, CheckpointRestoreStatus, RetentionPolicyStatus,
@@ -284,6 +285,8 @@ pub struct ReplayTraceRecord {
     pub determinism_mode: String,
     pub max_logprob_drift_micros: u64,
     pub parity_mitigation: String,
+    #[serde(default)]
+    pub routing_provenance: RolloutRoutingProvenance,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_artifact_id: Option<String>,
     pub sample_count: u64,
@@ -748,7 +751,7 @@ pub struct ReleaseGateReportRecord {
 
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 5,
+        schema_version: 6,
         tables: vec![
             table(
                 "networks",
@@ -873,6 +876,7 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("content_hash"),
                     text("rollout_engine_id"),
                     text("precision_recipe"),
+                    json_col("routing_provenance"),
                     ts("created_at"),
                 ],
             ),

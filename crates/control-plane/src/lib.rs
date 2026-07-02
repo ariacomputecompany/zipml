@@ -953,9 +953,10 @@ impl ControlPlane {
                 replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
                 reference_model_version_id, reward_model_version_id, verifier_model_version_id,
                 rollout_engine_id, rollout_backend, rollout_backend_version, precision_recipe,
-                determinism_mode, max_logprob_drift_micros, parity_mitigation, routing_artifact_id,
-                sample_count, token_count, storage_uri, content_hash, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                determinism_mode, max_logprob_drift_micros, parity_mitigation,
+                routing_provenance_json, routing_artifact_id, sample_count, token_count,
+                storage_uri, content_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 trace.replay_trace_id,
                 trace.job_id,
@@ -971,6 +972,7 @@ impl ControlPlane {
                 serde_json::to_string(&trace.determinism_mode)?,
                 trace.max_logprob_drift_micros as i64,
                 serde_json::to_string(&trace.parity_mitigation)?,
+                serde_json::to_string(&trace.routing_provenance)?,
                 trace.routing_provenance.routing_artifact_id,
                 trace.sample_count as i64,
                 trace.token_count as i64,
@@ -1192,8 +1194,9 @@ impl ControlPlane {
             "SELECT replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
                     reference_model_version_id, reward_model_version_id, verifier_model_version_id,
                     rollout_engine_id, rollout_backend, rollout_backend_version, precision_recipe,
-                    determinism_mode, max_logprob_drift_micros, parity_mitigation, routing_artifact_id,
-                    sample_count, token_count, storage_uri, content_hash, created_at
+                    determinism_mode, max_logprob_drift_micros, parity_mitigation,
+                    routing_provenance_json, routing_artifact_id, sample_count, token_count,
+                    storage_uri, content_hash, created_at
              FROM replay_traces WHERE replay_trace_id = ?1",
             [replay_trace_id],
             |row| {
@@ -1212,17 +1215,12 @@ impl ControlPlane {
                     determinism_mode: parse_json_column(row.get(11)?)?,
                     max_logprob_drift_micros: row.get::<_, i64>(12)? as u64,
                     parity_mitigation: parse_json_column(row.get(13)?)?,
-                    routing_provenance: shared::RolloutRoutingProvenance {
-                        routing_family: None,
-                        routing_artifact_id: row.get(14)?,
-                        router_contract_hash: None,
-                        expert_count: None,
-                    },
-                    sample_count: row.get::<_, i64>(15)? as u64,
-                    token_count: row.get::<_, i64>(16)? as u64,
-                    storage_uri: row.get(17)?,
-                    content_hash: row.get(18)?,
-                    created_at: row.get(19)?,
+                    routing_provenance: parse_json_column(row.get(14)?)?,
+                    sample_count: row.get::<_, i64>(16)? as u64,
+                    token_count: row.get::<_, i64>(17)? as u64,
+                    storage_uri: row.get(18)?,
+                    content_hash: row.get(19)?,
+                    created_at: row.get(20)?,
                 })
             },
         )

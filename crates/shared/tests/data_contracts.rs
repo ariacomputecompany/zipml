@@ -24,7 +24,12 @@ fn sample_replay_trace() -> ReplayTrace {
         determinism_mode: shared::RolloutDeterminismMode::Deterministic,
         max_logprob_drift_micros: 0,
         parity_mitigation: shared::RolloutParityMitigation::Reject,
-        routing_provenance: shared::RolloutRoutingProvenance::default(),
+        routing_provenance: shared::RolloutRoutingProvenance {
+            routing_family: Some("moe_top2".to_string()),
+            routing_artifact_id: Some("route-artifact-1".to_string()),
+            router_contract_hash: Some("router-contract-hash".to_string()),
+            expert_count: Some(16),
+        },
         sample_count: 512,
         token_count: 98_304,
         storage_uri: "s3://zipml/replay/replay-1.jsonl".to_string(),
@@ -221,7 +226,7 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
         .map(|table| table.table_name.as_str())
         .collect();
 
-    assert_eq!(schema.schema_version, 5);
+    assert_eq!(schema.schema_version, 6);
     assert!(table_names.contains(&"dataset_shard_manifests"));
     assert!(table_names.contains(&"dataset_shard_leases"));
     assert!(table_names.contains(&"dataset_progress_cursors"));

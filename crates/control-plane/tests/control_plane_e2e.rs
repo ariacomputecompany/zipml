@@ -293,7 +293,12 @@ fn engineer_two_flow_is_durable_and_queryable() {
             determinism_mode: shared::RolloutDeterminismMode::Deterministic,
             max_logprob_drift_micros: 0,
             parity_mitigation: shared::RolloutParityMitigation::Reject,
-            routing_provenance: shared::RolloutRoutingProvenance::default(),
+            routing_provenance: shared::RolloutRoutingProvenance {
+                routing_family: Some("moe_top2".to_string()),
+                routing_artifact_id: Some("route-artifact-1".to_string()),
+                router_contract_hash: Some("router-contract-hash".to_string()),
+                expert_count: Some(16),
+            },
             sample_count: 512,
             token_count: 65_536,
             storage_uri: "s3://zipml/replay/trace-1".to_string(),
@@ -446,6 +451,19 @@ fn engineer_two_flow_is_durable_and_queryable() {
             .expect("trace present")
             .token_count,
         65_536
+    );
+    assert_eq!(
+        control_plane
+            .replay_trace("trace-1")
+            .expect("trace lookup")
+            .expect("trace present")
+            .routing_provenance,
+        shared::RolloutRoutingProvenance {
+            routing_family: Some("moe_top2".to_string()),
+            routing_artifact_id: Some("route-artifact-1".to_string()),
+            router_contract_hash: Some("router-contract-hash".to_string()),
+            expert_count: Some(16),
+        }
     );
 }
 

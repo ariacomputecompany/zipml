@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS replay_traces (
     determinism_mode TEXT NOT NULL,
     max_logprob_drift_micros INTEGER NOT NULL,
     parity_mitigation TEXT NOT NULL,
+    routing_provenance_json TEXT NOT NULL,
     routing_artifact_id TEXT,
     sample_count INTEGER NOT NULL,
     token_count INTEGER NOT NULL,

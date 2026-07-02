@@ -1161,7 +1161,7 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
     let manifest = canonical_schema_manifest();
     let json = serde_json::to_value(&manifest).expect("serialize manifest");
 
-    assert_eq!(manifest.schema_version, 5);
+    assert_eq!(manifest.schema_version, 6);
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::DatasetCacheEntry
             && table.table_name == "dataset_cache_entries"
@@ -2589,7 +2589,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
     let manifest = canonical_schema_manifest();
     let manifest_json = serde_json::to_value(&manifest).expect("serialize schema manifest");
 
-    assert_eq!(manifest.schema_version, 5);
+    assert_eq!(manifest.schema_version, 6);
     assert!(serde_json::to_string(&contract).is_ok());
     assert!(serde_json::to_string(&worker).is_ok());
     assert!(serde_json::to_string(&binding).is_ok());
