@@ -428,6 +428,10 @@ impl ActorRuntime {
         let mut completed_prompt_ids = recovery_point
             .map(|point| point.completed_prompt_ids.clone())
             .unwrap_or_default();
+        let recycled_trajectories = recovery_point
+            .map(|point| point.recycled_sample_count as u32)
+            .unwrap_or(0);
+        let resumed_requests = u32::from(recovery_point.is_some());
 
         let max_batches = execution_control.max_batches.unwrap_or(usize::MAX);
 
@@ -550,14 +554,30 @@ impl ActorRuntime {
             stale_policy_events: 0,
             version_skew_events: 0,
             slow_verifier_batches,
+            paused_requests: u32::from((batch_count as usize) >= max_batches && !prompts.is_empty()),
+            resumed_requests,
+            recycled_trajectories,
+            route_instability_events: 0,
+            refit_propagation_lag_ms: 0,
         };
 
         let recovery_point = RolloutRecoveryPoint {
             rollout_shard_id: shard.rollout_shard_id.clone(),
             policy_sequence: shard.policy.policy_sequence,
             completed_prompt_ids,
+            pending_prompt_ids: prompts.iter().map(|prompt| prompt.prompt_id.clone()).collect(),
             completed_samples: samples.clone(),
             emitted_sample_count: u64::from(sample_count),
+            paused_sample_count: prompts.len() as u64,
+            recycled_sample_count: recycled_trajectories as u64,
+            resume_token: if prompts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "resume:{}:{}:{}",
+                    shard.rollout_session_id, shard.rollout_shard_id, shard.policy.policy_sequence
+                ))
+            },
             updated_at: shard
                 .policy
                 .activated_at
@@ -867,6 +887,14 @@ fn build_trace_envelope(
         reference_model_version_id: shard.reference_model_version_id.clone(),
         reward_model_version_id: shard.reward_model_version_id.clone(),
         verifier_model_version_id: shard.verifier_model_version_id.clone(),
+        rollout_engine_id: actor_device_id.to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: env!("CARGO_PKG_VERSION").to_string(),
+        precision_recipe: shard.parity_policy.precision_recipe.clone(),
+        determinism_mode: shard.parity_policy.determinism_mode,
+        max_logprob_drift_micros: shard.parity_policy.max_logprob_drift_micros,
+        parity_mitigation: shard.parity_policy.mitigation,
+        routing_provenance: shard.routing_provenance.clone(),
         sample_count: u64::from(sample_count),
         token_count,
         started_at: shard.policy.created_at.clone(),
@@ -889,6 +917,14 @@ fn build_replay_trace(trace: &RolloutTraceEnvelope) -> ReplayTrace {
         reference_model_version_id: trace.reference_model_version_id.clone(),
         reward_model_version_id: trace.reward_model_version_id.clone(),
         verifier_model_version_id: trace.verifier_model_version_id.clone(),
+        rollout_engine_id: trace.rollout_engine_id.clone(),
+        rollout_backend: trace.rollout_backend.clone(),
+        rollout_backend_version: trace.rollout_backend_version.clone(),
+        precision_recipe: trace.precision_recipe.clone(),
+        determinism_mode: trace.determinism_mode,
+        max_logprob_drift_micros: trace.max_logprob_drift_micros,
+        parity_mitigation: trace.parity_mitigation,
+        routing_provenance: trace.routing_provenance.clone(),
         sample_count: trace.sample_count,
         token_count: trace.token_count,
         storage_uri: format!(
@@ -945,6 +981,11 @@ fn skew_rollout_telemetry(
         stale_policy_events,
         version_skew_events,
         slow_verifier_batches: 0,
+        paused_requests: 0,
+        resumed_requests: 0,
+        recycled_trajectories: 0,
+        route_instability_events: 0,
+        refit_propagation_lag_ms: 0,
     }
 }
 

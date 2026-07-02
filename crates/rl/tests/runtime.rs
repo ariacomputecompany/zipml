@@ -615,6 +615,7 @@ fn rl_runtime_rejects_replay_without_security_grant() {
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
+        stale_replay_correction: shared::RlStaleReplayCorrectionPolicy::default(),
         publication: shared::RlPublicationPolicy::default(),
         recovery: shared::RlRecoveryPolicy::default(),
     };
@@ -819,6 +820,7 @@ fn build_runtime_with_actor_states_and_candidates(
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
+        stale_replay_correction: shared::RlStaleReplayCorrectionPolicy::default(),
         publication: shared::RlPublicationPolicy::default(),
         recovery: shared::RlRecoveryPolicy::default(),
     };
@@ -934,6 +936,7 @@ fn persisted_identity(
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
+        stale_replay_correction: shared::RlStaleReplayCorrectionPolicy::default(),
         publication: shared::RlPublicationPolicy::default(),
         recovery: shared::RlRecoveryPolicy::default(),
     };
@@ -956,6 +959,14 @@ fn sample_replay_trace(replay_trace_id: &str, actor_model_version_id: &str) -> R
         reference_model_version_id: Some("reference-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
+        rollout_engine_id: "actor-engine".to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: "0.1.0".to_string(),
+        precision_recipe: "bf16".to_string(),
+        determinism_mode: shared::RolloutDeterminismMode::Deterministic,
+        max_logprob_drift_micros: 0,
+        parity_mitigation: shared::RolloutParityMitigation::Reject,
+        routing_provenance: shared::RolloutRoutingProvenance::default(),
         sample_count: 128,
         token_count: 4096,
         storage_uri: format!("s3://zipml/replay/{replay_trace_id}.jsonl"),

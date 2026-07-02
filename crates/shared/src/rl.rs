@@ -60,6 +60,33 @@ impl Default for RlReplayFilterPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RlStaleReplayCorrectionMode {
+    Reject,
+    TruncatedImportanceSampling,
+    MaskedImportanceSampling,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RlStaleReplayCorrectionPolicy {
+    pub mode: RlStaleReplayCorrectionMode,
+    pub soft_policy_lag: u64,
+    pub hard_policy_lag: u64,
+    pub max_importance_weight_micros: u64,
+}
+
+impl Default for RlStaleReplayCorrectionPolicy {
+    fn default() -> Self {
+        Self {
+            mode: RlStaleReplayCorrectionMode::Reject,
+            soft_policy_lag: 0,
+            hard_policy_lag: 0,
+            max_importance_weight_micros: 1_000_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RlProvenanceBinding {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +142,8 @@ pub struct RlLearnWorkloadContract {
     pub replay_filter: RlReplayFilterPolicy,
     pub provenance: RlProvenanceBinding,
     #[serde(default)]
+    pub stale_replay_correction: RlStaleReplayCorrectionPolicy,
+    #[serde(default)]
     pub publication: RlPublicationPolicy,
     #[serde(default)]
     pub recovery: RlRecoveryPolicy,
@@ -151,6 +180,10 @@ pub struct RlReplayAdmissionDecision {
     pub reject_reason: Option<RlReplayRejectReason>,
     pub observed_policy_lag: u64,
     pub actor_status: RlActorStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction_mode: Option<RlStaleReplayCorrectionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub importance_weight_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,6 +301,7 @@ pub struct RlLearnerStatusSnapshot {
     pub healthy_actor_count: u32,
     pub draining_actor_count: u32,
     pub lost_actor_count: u32,
+    pub corrected_replay_count: u32,
     #[serde(default)]
     pub actors_exceeding_lag_budget: Vec<String>,
     #[serde(default)]
@@ -306,12 +340,13 @@ pub fn evaluate_rl_replay_candidate(
         );
     }
 
-    let allowed_policy_lag = match contract.policy_mode {
+    let base_allowed_policy_lag = match contract.policy_mode {
         RlLearnerPolicyMode::Sync => 0,
         RlLearnerPolicyMode::Async | RlLearnerPolicyMode::Hybrid => {
             contract.replay_filter.max_policy_lag
         }
     };
+    let allowed_policy_lag = base_allowed_policy_lag.max(contract.stale_replay_correction.hard_policy_lag);
 
     if observed_policy_lag > allowed_policy_lag {
         return rejected(
@@ -412,11 +447,27 @@ pub fn evaluate_rl_replay_candidate(
         }
     }
 
+    let correction_mode = if observed_policy_lag > contract.stale_replay_correction.soft_policy_lag {
+        match contract.stale_replay_correction.mode {
+            RlStaleReplayCorrectionMode::Reject => None,
+            mode => Some(mode),
+        }
+    } else {
+        None
+    };
+    let importance_weight_micros = correction_mode.map(|_| {
+        let lag = observed_policy_lag.max(1);
+        (contract.stale_replay_correction.max_importance_weight_micros / lag)
+            .max(1)
+    });
+
     RlReplayAdmissionDecision {
         accepted: true,
         reject_reason: None,
         observed_policy_lag,
         actor_status: candidate.actor_status,
+        correction_mode,
+        importance_weight_micros,
     }
 }
 
@@ -535,6 +586,8 @@ fn rejected(
         reject_reason: Some(reject_reason),
         observed_policy_lag,
         actor_status,
+        correction_mode: None,
+        importance_weight_micros: None,
     }
 }
 

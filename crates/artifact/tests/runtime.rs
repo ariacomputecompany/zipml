@@ -320,6 +320,8 @@ fn seed_with_security(security: BTreeMap<String, RuntimeSecuritySnapshot>) -> Ar
                         available: false,
                     },
                 ],
+                parallelism_layout: None,
+                checkpoint_restore_compatibility: None,
                 created_at: "2026-07-01T00:00:00Z".to_string(),
             },
             tier_locations: vec![

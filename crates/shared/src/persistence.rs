@@ -4,7 +4,10 @@ use crate::data::{
     DataArtifactKind, DataCursorKind, DataLeaseState, DataRequeueReason, DataRetentionPolicyKind,
     DatasetShardState, ReplayDedupScope, ReplayIntegrityStatus, ReplayTraceState,
 };
-use crate::domain::{ArtifactChunkManifest, ArtifactManifest, ArtifactTier, OptimizerStateShard};
+use crate::domain::{
+    ArtifactChunkManifest, ArtifactManifest, ArtifactTier, CheckpointRestoreCompatibility,
+    OptimizerStateShard, ParallelismLayout,
+};
 use crate::failover::{RecoveryFailureKind, RecoveryRoleState, StaleWorkAction};
 use crate::runtime::{RoleKind, WorkClaimMode, WorkloadKind};
 use crate::status::{
@@ -272,6 +275,17 @@ pub struct ReplayTraceRecord {
     pub reference_model_version_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reward_model_version_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier_model_version_id: Option<String>,
+    pub rollout_engine_id: String,
+    pub rollout_backend: String,
+    pub rollout_backend_version: String,
+    pub precision_recipe: String,
+    pub determinism_mode: String,
+    pub max_logprob_drift_micros: u64,
+    pub parity_mitigation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_artifact_id: Option<String>,
     pub sample_count: u64,
     pub token_count: u64,
     pub storage_uri: String,
@@ -585,6 +599,10 @@ pub struct PersistedCheckpointRecord {
     pub storage_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallelism_layout: Option<ParallelismLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_compatibility: Option<CheckpointRestoreCompatibility>,
     pub created_at: String,
 }
 
@@ -730,7 +748,7 @@ pub struct ReleaseGateReportRecord {
 
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 4,
+        schema_version: 5,
         tables: vec![
             table(
                 "networks",
@@ -853,6 +871,8 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     pk("replay_trace_id"),
                     text("job_id"),
                     text("content_hash"),
+                    text("rollout_engine_id"),
+                    text("precision_recipe"),
                     ts("created_at"),
                 ],
             ),
@@ -1027,6 +1047,7 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("job_id"),
                     text("session_id"),
                     text("model_version_id"),
+                    json_col("parallelism_layout"),
                     ts("created_at"),
                 ],
             ),
@@ -1063,6 +1084,7 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("artifact_format"),
                     text("job_id"),
                     text("model_version_id"),
+                    json_col("parallelism_layout"),
                     bigint("size_bytes"),
                     bigint("chunk_size_bytes"),
                     text("checksum_value"),

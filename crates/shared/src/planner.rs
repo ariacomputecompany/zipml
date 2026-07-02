@@ -45,6 +45,14 @@ pub enum PlannerIntent {
     RecoveryPlacement,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutPlacementPreference {
+    ColocatedPreferred,
+    DisaggregatedPreferred,
+    Either,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetPlacementRequirement {
     pub dataset_shard_id: String,
@@ -95,6 +103,10 @@ pub struct PlannerWorkloadRequest {
     pub replay_requirements: Vec<ReplayPlacementRequirement>,
     #[serde(default)]
     pub checkpoint_requirements: Vec<CheckpointPublicationRequirement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_placement_preference: Option<RolloutPlacementPreference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_memory_pressure_budget_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology_snapshot: Option<PlannerTopologySnapshot>,
 }
@@ -217,6 +229,7 @@ pub struct PlannerWorkloadResponse {
     pub execution_islands: Vec<ExecutionIslandPlan>,
     #[serde(default)]
     pub optimizer_state_placement: Vec<OptimizerStatePlacementPlan>,
+    pub rollout_placement_preference: RolloutPlacementPreference,
     pub synchronization_strategy: SynchronizationStrategy,
     pub recovery_strategy: RecoveryStrategy,
     pub planner_telemetry: PlannerTelemetrySnapshot,
@@ -254,6 +267,9 @@ impl PlannerService {
             .model_family
             .clone()
             .unwrap_or_else(|| request.job.model_version_id.clone());
+        let rollout_placement_preference = request
+            .rollout_placement_preference
+            .unwrap_or(RolloutPlacementPreference::Either);
         let synchronization_strategy = synchronization_strategy(request)?;
         let device_inventory = DeviceInventory::from_request(request)?;
         validate_workload_inputs(request)?;
@@ -347,6 +363,7 @@ impl PlannerService {
             checkpoint_publication,
             execution_islands,
             optimizer_state_placement,
+            rollout_placement_preference,
             synchronization_strategy,
             recovery_strategy,
             planner_telemetry: PlannerTelemetrySnapshot {

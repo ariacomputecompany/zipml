@@ -543,6 +543,8 @@ impl PreferenceSession {
                 ),
                 artifact_manifest_id: None,
                 storage_tier: Some(ArtifactTier::Hot),
+                parallelism_layout: None,
+                restore_compatibility: None,
                 created_at: created_at.to_string(),
             },
             runtime_state: self.state.clone(),
@@ -1263,7 +1265,10 @@ fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::{DataCursorKind, DatasetShardState, ReplayTrace, SensitiveActionKind};
+    use shared::{
+        DataCursorKind, DatasetShardState, ReplayTrace, RolloutDeterminismMode,
+        RolloutParityMitigation, RolloutRoutingProvenance, SensitiveActionKind,
+    };
 
     #[test]
     fn rejects_stale_reference_binding() {
@@ -1582,6 +1587,14 @@ mod tests {
             reference_model_version_id: Some("policy-v1".to_string()),
             reward_model_version_id: None,
             verifier_model_version_id: None,
+            rollout_engine_id: "actor-engine-a".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 0,
+            parity_mitigation: RolloutParityMitigation::Reject,
+            routing_provenance: RolloutRoutingProvenance::default(),
             sample_count: 256,
             token_count: 16_384,
             storage_uri: "s3://zipml/replay/replay-a".to_string(),
@@ -1596,6 +1609,14 @@ mod tests {
             reference_model_version_id: Some("policy-v1".to_string()),
             reward_model_version_id: None,
             verifier_model_version_id: None,
+            rollout_engine_id: "actor-engine-b".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 0,
+            parity_mitigation: RolloutParityMitigation::Reject,
+            routing_provenance: RolloutRoutingProvenance::default(),
             sample_count: 256,
             token_count: 16_384,
             storage_uri: "s3://zipml/replay/replay-b".to_string(),

@@ -297,6 +297,8 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             content_hash: format!("sha256:{checkpoint_id}:{}", self.metrics.samples_consumed),
             artifact_manifest_id: None,
             storage_tier: None,
+            parallelism_layout: None,
+            restore_compatibility: None,
             created_at: now.clone(),
         };
         let publication = CheckpointPublicationRecord {

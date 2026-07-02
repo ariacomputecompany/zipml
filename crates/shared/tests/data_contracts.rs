@@ -17,6 +17,14 @@ fn sample_replay_trace() -> ReplayTrace {
         reference_model_version_id: Some("policy-ref-v2".to_string()),
         reward_model_version_id: Some("reward-v5".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
+        rollout_engine_id: "actor-engine".to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: "0.1.0".to_string(),
+        precision_recipe: "bf16".to_string(),
+        determinism_mode: shared::RolloutDeterminismMode::Deterministic,
+        max_logprob_drift_micros: 0,
+        parity_mitigation: shared::RolloutParityMitigation::Reject,
+        routing_provenance: shared::RolloutRoutingProvenance::default(),
         sample_count: 512,
         token_count: 98_304,
         storage_uri: "s3://zipml/replay/replay-1.jsonl".to_string(),
@@ -213,7 +221,7 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
         .map(|table| table.table_name.as_str())
         .collect();
 
-    assert_eq!(schema.schema_version, 4);
+    assert_eq!(schema.schema_version, 5);
     assert!(table_names.contains(&"dataset_shard_manifests"));
     assert!(table_names.contains(&"dataset_shard_leases"));
     assert!(table_names.contains(&"dataset_progress_cursors"));

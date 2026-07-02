@@ -21,6 +21,138 @@ pub enum ActorLifecycleState {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutDeterminismMode {
+    BestEffort,
+    Deterministic,
+    BitwiseDeterministic,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutMemoryRegion {
+    KvCache,
+    Weights,
+    Activations,
+    RoutingCache,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutWeightRefitMethod {
+    FromDisk,
+    FromTensor,
+    FromDistributed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutParityMitigation {
+    Reject,
+    RequireDeterministicReplay,
+    TruncatedImportanceSampling,
+    MaskedImportanceSampling,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutEngineControlContract {
+    pub pause_generation_supported: bool,
+    pub continue_generation_supported: bool,
+    pub release_memory_supported: bool,
+    pub resume_memory_supported: bool,
+    pub requires_idle_for_release: bool,
+    pub requires_idle_for_refit: bool,
+}
+
+impl Default for RolloutEngineControlContract {
+    fn default() -> Self {
+        Self {
+            pause_generation_supported: true,
+            continue_generation_supported: true,
+            release_memory_supported: true,
+            resume_memory_supported: true,
+            requires_idle_for_release: true,
+            requires_idle_for_refit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutWeightRefitPolicy {
+    pub method: RolloutWeightRefitMethod,
+    pub flush_cache: bool,
+    pub abort_all_requests: bool,
+    pub keep_paused: bool,
+    pub recapture_execution_graph: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_group_backend: Option<String>,
+}
+
+impl Default for RolloutWeightRefitPolicy {
+    fn default() -> Self {
+        Self {
+            method: RolloutWeightRefitMethod::FromDisk,
+            flush_cache: true,
+            abort_all_requests: false,
+            keep_paused: false,
+            recapture_execution_graph: false,
+            update_group_backend: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutParityPolicy {
+    pub determinism_mode: RolloutDeterminismMode,
+    pub precision_recipe: String,
+    pub max_logprob_drift_micros: u64,
+    pub mitigation: RolloutParityMitigation,
+}
+
+impl Default for RolloutParityPolicy {
+    fn default() -> Self {
+        Self {
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            precision_recipe: "bf16".to_string(),
+            max_logprob_drift_micros: 0,
+            mitigation: RolloutParityMitigation::Reject,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RolloutRoutingProvenance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_contract_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expert_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutLongTailPolicy {
+    pub oversubscription_factor_bps: u32,
+    pub recycle_partial_rollouts: bool,
+    pub allow_postponed_generation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_ms: Option<u64>,
+}
+
+impl Default for RolloutLongTailPolicy {
+    fn default() -> Self {
+        Self {
+            oversubscription_factor_bps: 10_000,
+            recycle_partial_rollouts: true,
+            allow_postponed_generation: true,
+            stall_timeout_ms: Some(5_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPublication {
     pub publication_id: String,
@@ -33,6 +165,10 @@ pub struct PolicyPublication {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activated_at: Option<String>,
     pub evaluation_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_version_label: Option<String>,
+    #[serde(default)]
+    pub parity_policy: RolloutParityPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +194,16 @@ pub struct RolloutShardSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier_model_version_id: Option<String>,
     pub actor_mode: ActorMode,
+    #[serde(default)]
+    pub engine_control: RolloutEngineControlContract,
+    #[serde(default)]
+    pub weight_refit: RolloutWeightRefitPolicy,
+    #[serde(default)]
+    pub parity_policy: RolloutParityPolicy,
+    #[serde(default)]
+    pub routing_provenance: RolloutRoutingProvenance,
+    #[serde(default)]
+    pub long_tail: RolloutLongTailPolicy,
     #[serde(default)]
     pub prompts: Vec<RolloutPrompt>,
 }
@@ -109,6 +255,15 @@ pub struct RolloutTraceEnvelope {
     pub reward_model_version_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier_model_version_id: Option<String>,
+    pub rollout_engine_id: String,
+    pub rollout_backend: String,
+    pub rollout_backend_version: String,
+    pub precision_recipe: String,
+    pub determinism_mode: RolloutDeterminismMode,
+    pub max_logprob_drift_micros: u64,
+    pub parity_mitigation: RolloutParityMitigation,
+    #[serde(default)]
+    pub routing_provenance: RolloutRoutingProvenance,
     pub sample_count: u64,
     pub token_count: u64,
     pub started_at: String,
@@ -124,8 +279,14 @@ pub struct RolloutRecoveryPoint {
     #[serde(default)]
     pub completed_prompt_ids: Vec<String>,
     #[serde(default)]
+    pub pending_prompt_ids: Vec<String>,
+    #[serde(default)]
     pub completed_samples: Vec<RolloutSampleTrace>,
     pub emitted_sample_count: u64,
+    pub paused_sample_count: u64,
+    pub recycled_sample_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_token: Option<String>,
     pub updated_at: String,
 }
 
@@ -145,4 +306,9 @@ pub struct RolloutTelemetry {
     pub stale_policy_events: u32,
     pub version_skew_events: u32,
     pub slow_verifier_batches: u32,
+    pub paused_requests: u32,
+    pub resumed_requests: u32,
+    pub recycled_trajectories: u32,
+    pub route_instability_events: u32,
+    pub refit_propagation_lag_ms: u64,
 }

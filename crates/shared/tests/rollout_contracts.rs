@@ -1,7 +1,9 @@
 use shared::{
-    ActorLifecycleState, ActorMode, PolicyPublication, RewardAttachment, RolloutPrompt,
-    RolloutRecoveryPoint, RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry,
-    RolloutTraceEnvelope, VerifierAttachment,
+    ActorLifecycleState, ActorMode, PolicyPublication, RewardAttachment,
+    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
+    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
+    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
+    RolloutWeightRefitPolicy, VerifierAttachment,
 };
 
 #[test]
@@ -21,11 +23,18 @@ fn rollout_contracts_round_trip() {
             created_at: "2026-07-01T00:00:00Z".to_string(),
             activated_at: Some("2026-07-01T00:00:05Z".to_string()),
             evaluation_only: false,
+            weight_version_label: Some("weights-7".to_string()),
+            parity_policy: RolloutParityPolicy::default(),
         },
         reference_model_version_id: Some("model-ref-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
         actor_mode: ActorMode::Training,
+        engine_control: Default::default(),
+        weight_refit: RolloutWeightRefitPolicy::default(),
+        parity_policy: RolloutParityPolicy::default(),
+        routing_provenance: RolloutRoutingProvenance::default(),
+        long_tail: RolloutLongTailPolicy::default(),
         prompts: vec![RolloutPrompt {
             prompt_id: "prompt-1".to_string(),
             prompt_text: "solve".to_string(),
@@ -65,6 +74,14 @@ fn rollout_contracts_round_trip() {
         reference_model_version_id: Some("model-ref-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
+        rollout_engine_id: "actor-1".to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: "0.1.0".to_string(),
+        precision_recipe: "bf16".to_string(),
+        determinism_mode: RolloutDeterminismMode::Deterministic,
+        max_logprob_drift_micros: 0,
+        parity_mitigation: RolloutParityMitigation::Reject,
+        routing_provenance: RolloutRoutingProvenance::default(),
         sample_count: 1,
         token_count: 48,
         started_at: "2026-07-01T00:00:00Z".to_string(),
@@ -75,8 +92,12 @@ fn rollout_contracts_round_trip() {
         rollout_shard_id: "rollout-1".to_string(),
         policy_sequence: 7,
         completed_prompt_ids: vec!["prompt-1".to_string()],
+        pending_prompt_ids: Vec::new(),
         completed_samples: vec![sample],
         emitted_sample_count: 1,
+        paused_sample_count: 0,
+        recycled_sample_count: 0,
+        resume_token: None,
         updated_at: "2026-07-01T00:00:05Z".to_string(),
     };
     let telemetry = RolloutTelemetry {
@@ -94,6 +115,11 @@ fn rollout_contracts_round_trip() {
         stale_policy_events: 0,
         version_skew_events: 0,
         slow_verifier_batches: 0,
+        paused_requests: 0,
+        resumed_requests: 0,
+        recycled_trajectories: 0,
+        route_instability_events: 0,
+        refit_propagation_lag_ms: 0,
     };
 
     let encoded = serde_json::to_value((

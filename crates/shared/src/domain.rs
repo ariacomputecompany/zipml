@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{RoleKind, WorkloadKind};
+use crate::rollout::{RolloutDeterminismMode, RolloutParityMitigation, RolloutRoutingProvenance};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelVersion {
@@ -81,11 +82,38 @@ pub struct ReplayTrace {
     pub reward_model_version_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier_model_version_id: Option<String>,
+    pub rollout_engine_id: String,
+    pub rollout_backend: String,
+    pub rollout_backend_version: String,
+    pub precision_recipe: String,
+    pub determinism_mode: RolloutDeterminismMode,
+    pub max_logprob_drift_micros: u64,
+    pub parity_mitigation: RolloutParityMitigation,
+    #[serde(default)]
+    pub routing_provenance: RolloutRoutingProvenance,
     pub sample_count: u64,
     pub token_count: u64,
     pub storage_uri: String,
     pub content_hash: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParallelismLayout {
+    pub data_parallel_degree: u32,
+    pub tensor_parallel_degree: u32,
+    pub pipeline_parallel_degree: u32,
+    pub context_parallel_degree: u32,
+    pub expert_parallel_degree: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointRestoreCompatibility {
+    pub reshape_allowed: bool,
+    pub supports_tensor_parallel_resize: bool,
+    pub supports_pipeline_parallel_resize: bool,
+    pub supports_context_parallel_resize: bool,
+    pub supports_expert_parallel_resize: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +240,10 @@ pub struct ArtifactManifest {
     pub chunks: Vec<ArtifactChunkManifest>,
     #[serde(default)]
     pub tiers: Vec<ArtifactTierLocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallelism_layout: Option<ParallelismLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_restore_compatibility: Option<CheckpointRestoreCompatibility>,
     pub created_at: String,
 }
 
@@ -246,6 +278,10 @@ pub struct CheckpointRecord {
     pub artifact_manifest_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_tier: Option<ArtifactTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallelism_layout: Option<ParallelismLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_compatibility: Option<CheckpointRestoreCompatibility>,
     pub created_at: String,
 }
 

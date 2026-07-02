@@ -33,10 +33,13 @@ use shared::{
     RlLearnerCommitRecord, RlLearnerPolicyMode, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
     RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding,
     RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy, RlReplayCandidate,
-    RlReplayFilterPolicy, RlReplayRejectReason, RoleGroup, RoleGroupMemberRecord, RoleKind,
-    RolePermissionPolicyRecord, RolePermissionRule, RolloutPrompt, RolloutRecoveryPoint,
-    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope, RuntimeFamily,
-    RuntimeMode, RuntimeOwnershipMode, RuntimeStateMachineKind, SchedulerBlockedReason,
+    RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy, RoleGroup,
+    RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord, RolePermissionRule,
+    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
+    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
+    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
+    RolloutWeightRefitPolicy, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
+    RuntimeStateMachineKind, SchedulerBlockedReason,
     SchedulerClaimContext, SchedulerDecision, SchedulerEventRecord, SchedulerPolicyMode,
     SecuredResourceKind, SecurityCapability, SensitiveActionAuditEvent,
     SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
@@ -269,6 +272,14 @@ fn sample_replay_trace() -> ReplayTrace {
         reference_model_version_id: Some("reference-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
+        rollout_engine_id: "actor-engine".to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: "0.1.0".to_string(),
+        precision_recipe: "bf16".to_string(),
+        determinism_mode: RolloutDeterminismMode::Deterministic,
+        max_logprob_drift_micros: 0,
+        parity_mitigation: RolloutParityMitigation::Reject,
+        routing_provenance: RolloutRoutingProvenance::default(),
         sample_count: 32,
         token_count: 8_192,
         storage_uri: "s3://zipml/replay/replay-1".to_string(),
@@ -664,6 +675,8 @@ fn planner_request_preserves_training_locality_and_checkpoint_intent() {
             publication_reason: "resume".to_string(),
             preferred_device_id: Some("device-2".to_string()),
         }],
+        rollout_placement_preference: None,
+        handoff_memory_pressure_budget_bytes: None,
         topology_snapshot: None,
     };
 
@@ -731,6 +744,14 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             reference_model_version_id: Some("model-v2".to_string()),
             reward_model_version_id: Some("reward-v1".to_string()),
             verifier_model_version_id: None,
+            rollout_engine_id: "actor-engine".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 0,
+            parity_mitigation: RolloutParityMitigation::Reject,
+            routing_provenance: RolloutRoutingProvenance::default(),
             sample_count: 128,
             token_count: 8192,
             storage_uri: "s3://zipml/replay/replay-a".to_string(),
@@ -750,6 +771,8 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             content_hash: "ckpt-hash".to_string(),
             artifact_manifest_id: None,
             storage_tier: None,
+            parallelism_layout: None,
+            restore_compatibility: None,
             created_at: "2026-07-01T00:00:00Z".to_string(),
         }],
         device_metadata: vec![
@@ -776,6 +799,8 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             publication_reason: "resume".to_string(),
             preferred_device_id: Some("cuda-1".to_string()),
         }],
+        rollout_placement_preference: None,
+        handoff_memory_pressure_budget_bytes: None,
         topology_snapshot: Some(shared::PlannerTopologySnapshot {
             topology_stable: true,
             direct_connectivity_fraction: 1.0,
@@ -1040,7 +1065,7 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
     let manifest = canonical_schema_manifest();
     let json = serde_json::to_value(&manifest).expect("serialize manifest");
 
-    assert_eq!(manifest.schema_version, 4);
+    assert_eq!(manifest.schema_version, 5);
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::DatasetCacheEntry
             && table.table_name == "dataset_cache_entries"
@@ -1163,6 +1188,8 @@ fn persisted_records_round_trip_without_field_drift() {
         artifact_manifest_id: Some("manifest-1".to_string()),
         storage_tier: Some("warm".to_string()),
         checksum_algorithm: Some("sha256".to_string()),
+        parallelism_layout: None,
+        restore_compatibility: None,
         created_at: "2026-07-01T02:10:00Z".to_string(),
     };
     let transfer = PersistedStateTransferRecord {
@@ -1322,6 +1349,8 @@ fn artifact_checkpoint_restore_records_round_trip() {
         components: Vec::new(),
         chunks: Vec::new(),
         tiers: Vec::new(),
+        parallelism_layout: None,
+        checkpoint_restore_compatibility: None,
         created_at: "2026-07-01T03:04:00Z".to_string(),
     };
     let chunk = shared::ArtifactChunkRecord {
@@ -2464,7 +2493,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
     let manifest = canonical_schema_manifest();
     let manifest_json = serde_json::to_value(&manifest).expect("serialize schema manifest");
 
-    assert_eq!(manifest.schema_version, 4);
+    assert_eq!(manifest.schema_version, 5);
     assert!(serde_json::to_string(&contract).is_ok());
     assert!(serde_json::to_string(&worker).is_ok());
     assert!(serde_json::to_string(&binding).is_ok());
@@ -2638,6 +2667,7 @@ fn rl_replay_contract_rejects_sync_policy_lag() {
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
+        stale_replay_correction: RlStaleReplayCorrectionPolicy::default(),
         publication: RlPublicationPolicy::default(),
         recovery: RlRecoveryPolicy::default(),
     };
@@ -2680,6 +2710,7 @@ fn rl_replay_contract_allows_bounded_async_lag_and_checks_verifier_provenance() 
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
+        stale_replay_correction: RlStaleReplayCorrectionPolicy::default(),
         publication: RlPublicationPolicy::default(),
         recovery: RlRecoveryPolicy::default(),
     };
@@ -2731,6 +2762,7 @@ fn rl_actor_version_skew_summary_accounts_for_lost_actors() {
             expected_reward_model_version_id: None,
             expected_verifier_model_version_id: None,
         },
+        stale_replay_correction: RlStaleReplayCorrectionPolicy::default(),
         publication: RlPublicationPolicy::default(),
         recovery: RlRecoveryPolicy::default(),
     };
@@ -2758,6 +2790,7 @@ fn rl_actor_version_skew_summary_accounts_for_lost_actors() {
         healthy_actor_count: summary.healthy_actor_count,
         draining_actor_count: summary.draining_actor_count,
         lost_actor_count: summary.lost_actor_count,
+        corrected_replay_count: 0,
         actors_exceeding_lag_budget: summary.actors_exceeding_budget.clone(),
         future_policy_actor_device_ids: summary.future_policy_actors.clone(),
         active_update_id: Some("update-1".to_string()),
@@ -2883,11 +2916,18 @@ fn rollout_contracts_round_trip() {
             created_at: "2026-07-01T00:00:00Z".to_string(),
             activated_at: Some("2026-07-01T00:00:05Z".to_string()),
             evaluation_only: false,
+            weight_version_label: Some("weights-7".to_string()),
+            parity_policy: RolloutParityPolicy::default(),
         },
         reference_model_version_id: Some("model-ref-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
         actor_mode: ActorMode::Training,
+        engine_control: Default::default(),
+        weight_refit: RolloutWeightRefitPolicy::default(),
+        parity_policy: RolloutParityPolicy::default(),
+        routing_provenance: RolloutRoutingProvenance::default(),
+        long_tail: RolloutLongTailPolicy::default(),
         prompts: vec![RolloutPrompt {
             prompt_id: "prompt-1".to_string(),
             prompt_text: "solve".to_string(),
@@ -2927,6 +2967,14 @@ fn rollout_contracts_round_trip() {
         reference_model_version_id: Some("model-ref-v1".to_string()),
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
+        rollout_engine_id: "actor-1".to_string(),
+        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend_version: "0.1.0".to_string(),
+        precision_recipe: "bf16".to_string(),
+        determinism_mode: RolloutDeterminismMode::Deterministic,
+        max_logprob_drift_micros: 0,
+        parity_mitigation: RolloutParityMitigation::Reject,
+        routing_provenance: RolloutRoutingProvenance::default(),
         sample_count: 1,
         token_count: 48,
         started_at: "2026-07-01T00:00:00Z".to_string(),
@@ -2937,8 +2985,12 @@ fn rollout_contracts_round_trip() {
         rollout_shard_id: "rollout-1".to_string(),
         policy_sequence: 7,
         completed_prompt_ids: vec!["prompt-1".to_string()],
+        pending_prompt_ids: Vec::new(),
         completed_samples: vec![sample],
         emitted_sample_count: 1,
+        paused_sample_count: 0,
+        recycled_sample_count: 0,
+        resume_token: None,
         updated_at: "2026-07-01T00:00:05Z".to_string(),
     };
     let telemetry = RolloutTelemetry {
@@ -2956,6 +3008,11 @@ fn rollout_contracts_round_trip() {
         stale_policy_events: 0,
         version_skew_events: 0,
         slow_verifier_batches: 0,
+        paused_requests: 0,
+        resumed_requests: 0,
+        recycled_trajectories: 0,
+        route_instability_events: 0,
+        refit_propagation_lag_ms: 0,
     };
 
     let encoded = serde_json::to_value((

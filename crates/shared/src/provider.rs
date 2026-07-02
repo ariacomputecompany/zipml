@@ -70,6 +70,10 @@ pub struct VerifiedRuntimeCapabilities {
     pub full_finetune: bool,
     pub preference_optimization: bool,
     pub rl_training: bool,
+    pub deterministic_inference: bool,
+    pub distributed_weight_refit: bool,
+    pub distributed_checkpoint_reshape: bool,
+    pub routing_replay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,6 +91,10 @@ pub struct BackendContractDescriptor {
     pub supports_full_finetune: bool,
     pub supports_preference_optimization: bool,
     pub supports_rl_training: bool,
+    pub supports_deterministic_inference: bool,
+    pub supports_distributed_weight_refit: bool,
+    pub supports_distributed_checkpoint_reshape: bool,
+    pub supports_routing_replay: bool,
     pub fast_path_eligible: bool,
     pub memory_model: MemoryModel,
     #[serde(default)]
@@ -129,6 +137,10 @@ impl BackendContractDescriptor {
             supports_full_finetune: !matches!(provider, ExecutionProviderKind::Cpu),
             supports_preference_optimization: true,
             supports_rl_training: !matches!(provider, ExecutionProviderKind::Cpu),
+            supports_deterministic_inference: !matches!(provider, ExecutionProviderKind::Cpu),
+            supports_distributed_weight_refit: matches!(provider, ExecutionProviderKind::Cuda),
+            supports_distributed_checkpoint_reshape: !matches!(provider, ExecutionProviderKind::Cpu),
+            supports_routing_replay: !matches!(provider, ExecutionProviderKind::Cpu),
             fast_path_eligible: true,
             memory_model,
             implementation_maturity: ProviderImplementationMaturity::VerifiedFastPath,
@@ -144,6 +156,10 @@ impl BackendContractDescriptor {
                 full_finetune: !matches!(provider, ExecutionProviderKind::Cpu),
                 preference_optimization: true,
                 rl_training: !matches!(provider, ExecutionProviderKind::Cpu),
+                deterministic_inference: !matches!(provider, ExecutionProviderKind::Cpu),
+                distributed_weight_refit: matches!(provider, ExecutionProviderKind::Cuda),
+                distributed_checkpoint_reshape: !matches!(provider, ExecutionProviderKind::Cpu),
+                routing_replay: !matches!(provider, ExecutionProviderKind::Cpu),
             },
             contract_hash: String::new(),
         };
@@ -201,6 +217,34 @@ impl BackendContractDescriptor {
                 self.provider.as_str()
             ));
         }
+        if self.supports_deterministic_inference && !self.verified_runtime.deterministic_inference {
+            return Err(format!(
+                "provider {} advertises deterministic inference without runtime verification",
+                self.provider.as_str()
+            ));
+        }
+        if self.supports_distributed_weight_refit
+            && !self.verified_runtime.distributed_weight_refit
+        {
+            return Err(format!(
+                "provider {} advertises distributed weight refit without runtime verification",
+                self.provider.as_str()
+            ));
+        }
+        if self.supports_distributed_checkpoint_reshape
+            && !self.verified_runtime.distributed_checkpoint_reshape
+        {
+            return Err(format!(
+                "provider {} advertises distributed checkpoint reshape without runtime verification",
+                self.provider.as_str()
+            ));
+        }
+        if self.supports_routing_replay && !self.verified_runtime.routing_replay {
+            return Err(format!(
+                "provider {} advertises routing replay without runtime verification",
+                self.provider.as_str()
+            ));
+        }
         Ok(())
     }
 
@@ -219,6 +263,10 @@ impl BackendContractDescriptor {
         self.supports_full_finetune.hash(&mut hasher);
         self.supports_preference_optimization.hash(&mut hasher);
         self.supports_rl_training.hash(&mut hasher);
+        self.supports_deterministic_inference.hash(&mut hasher);
+        self.supports_distributed_weight_refit.hash(&mut hasher);
+        self.supports_distributed_checkpoint_reshape.hash(&mut hasher);
+        self.supports_routing_replay.hash(&mut hasher);
         self.fast_path_eligible.hash(&mut hasher);
         self.memory_model.hash(&mut hasher);
         self.implementation_maturity.hash(&mut hasher);

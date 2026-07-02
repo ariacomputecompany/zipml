@@ -14,6 +14,7 @@ use crate::observability::{
     RoleTelemetrySnapshot, SchedulerTelemetrySnapshot, StructuredEvent, TransportTelemetrySnapshot,
 };
 use crate::provider::{BackendContractDescriptor, ProviderCompatibilityClass};
+use crate::rollout::{RolloutDeterminismMode, RolloutMemoryRegion, RolloutWeightRefitMethod};
 use crate::runtime::{
     ExecutionIslandClass, ExecutionPlan, RoleKind, TransportCapabilityTier, WorkloadKind,
 };
@@ -234,6 +235,33 @@ pub struct WorkReplicaStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutEngineMemoryRegionStatus {
+    pub region: RolloutMemoryRegion,
+    pub resident: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_reserved: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutEngineStatus {
+    pub engine_id: String,
+    pub backend: String,
+    pub backend_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    pub determinism_mode: RolloutDeterminismMode,
+    pub paused_request_count: u32,
+    pub resumed_request_count: u32,
+    pub refit_in_progress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refit_method: Option<RolloutWeightRefitMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refit_propagation_lag_ms: Option<u64>,
+    #[serde(default)]
+    pub memory_regions: Vec<RolloutEngineMemoryRegionStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkBatchEventStatus {
     pub event_id: i64,
     pub session_id: String,
@@ -442,6 +470,8 @@ pub struct WorkSessionMetadata {
     pub transfers: Vec<StateTransferStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_telemetry: Option<RoleTelemetrySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_engine: Option<RolloutEngineStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observability_events: Vec<StructuredEvent>,
 }
@@ -495,6 +525,8 @@ pub struct WorkSessionStatus {
     pub recent_batches: Vec<WorkBatchEventStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_telemetry: Option<RoleTelemetrySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_engine: Option<RolloutEngineStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observability_events: Vec<StructuredEvent>,
 }
@@ -647,6 +679,8 @@ pub struct RoleGroupStatus {
     pub role_telemetry: Option<RoleTelemetrySnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_telemetry: Option<ProviderTelemetrySnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_engine: Option<RolloutEngineStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

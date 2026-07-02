@@ -515,6 +515,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             artifact_manifest_id: None,
             storage_tier: Some("hot".to_string()),
             checksum_algorithm: Some("sha256".to_string()),
+            parallelism_layout: None,
+            restore_compatibility: None,
             created_at: created_at.clone(),
         };
         let publication = CheckpointPublicationRecord {
@@ -615,6 +617,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             healthy_actor_count: summary.healthy_actor_count,
             draining_actor_count: summary.draining_actor_count,
             lost_actor_count: summary.lost_actor_count,
+            corrected_replay_count: self.active_admitted_lagged_replay_trace_ids.len() as u32,
             actors_exceeding_lag_budget: summary.actors_exceeding_budget,
             future_policy_actor_device_ids: summary.future_policy_actors,
             active_update_id: self

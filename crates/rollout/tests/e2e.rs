@@ -7,11 +7,12 @@ use rollout::{
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
     DeviceStatusUpdate, FailoverDecision, PausePlan, PeerConnectivityPolicyRecord,
-    PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
-    ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord, RolloutPrompt, RolloutShardSpec,
-    RuntimeSecuritySnapshot, StaleWorkAction, StaleWorkReclamationPlan, WorkerTrustRecord,
-    WorkloadKind,
+    PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
+    RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
+    RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord,
+    RolloutLongTailPolicy, RolloutParityPolicy, RolloutPrompt, RolloutRoutingProvenance,
+    RolloutShardSpec, RolloutWeightRefitPolicy, RuntimeSecuritySnapshot, StaleWorkAction,
+    StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
 };
 
 struct FixedRewardModel {
@@ -72,6 +73,8 @@ fn publication(sequence: u64) -> PolicyPublication {
         created_at: "2026-07-01T00:00:00Z".to_string(),
         activated_at: Some("2026-07-01T00:00:05Z".to_string()),
         evaluation_only: false,
+        weight_version_label: Some(format!("weights-{sequence}")),
+        parity_policy: RolloutParityPolicy::default(),
     }
 }
 
@@ -87,6 +90,11 @@ fn rollout_shard(actor_device_id: &str, prompt_count: usize, sequence: u64) -> R
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
         actor_mode: ActorMode::Training,
+        engine_control: Default::default(),
+        weight_refit: RolloutWeightRefitPolicy::default(),
+        parity_policy: RolloutParityPolicy::default(),
+        routing_provenance: RolloutRoutingProvenance::default(),
+        long_tail: RolloutLongTailPolicy::default(),
         prompts: (0..prompt_count)
             .map(|idx| RolloutPrompt {
                 prompt_id: format!("prompt-{}", idx),

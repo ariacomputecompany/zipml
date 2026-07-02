@@ -952,8 +952,10 @@ impl ControlPlane {
             "INSERT INTO replay_traces (
                 replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
                 reference_model_version_id, reward_model_version_id, verifier_model_version_id,
+                rollout_engine_id, rollout_backend, rollout_backend_version, precision_recipe,
+                determinism_mode, max_logprob_drift_micros, parity_mitigation, routing_artifact_id,
                 sample_count, token_count, storage_uri, content_hash, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 trace.replay_trace_id,
                 trace.job_id,
@@ -962,6 +964,14 @@ impl ControlPlane {
                 trace.reference_model_version_id,
                 trace.reward_model_version_id,
                 trace.verifier_model_version_id,
+                trace.rollout_engine_id,
+                trace.rollout_backend,
+                trace.rollout_backend_version,
+                trace.precision_recipe,
+                serde_json::to_string(&trace.determinism_mode)?,
+                trace.max_logprob_drift_micros as i64,
+                serde_json::to_string(&trace.parity_mitigation)?,
+                trace.routing_provenance.routing_artifact_id,
                 trace.sample_count as i64,
                 trace.token_count as i64,
                 trace.storage_uri,
@@ -1181,6 +1191,8 @@ impl ControlPlane {
         conn.query_row(
             "SELECT replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
                     reference_model_version_id, reward_model_version_id, verifier_model_version_id,
+                    rollout_engine_id, rollout_backend, rollout_backend_version, precision_recipe,
+                    determinism_mode, max_logprob_drift_micros, parity_mitigation, routing_artifact_id,
                     sample_count, token_count, storage_uri, content_hash, created_at
              FROM replay_traces WHERE replay_trace_id = ?1",
             [replay_trace_id],
@@ -1193,11 +1205,24 @@ impl ControlPlane {
                     reference_model_version_id: row.get(4)?,
                     reward_model_version_id: row.get(5)?,
                     verifier_model_version_id: row.get(6)?,
-                    sample_count: row.get::<_, i64>(7)? as u64,
-                    token_count: row.get::<_, i64>(8)? as u64,
-                    storage_uri: row.get(9)?,
-                    content_hash: row.get(10)?,
-                    created_at: row.get(11)?,
+                    rollout_engine_id: row.get(7)?,
+                    rollout_backend: row.get(8)?,
+                    rollout_backend_version: row.get(9)?,
+                    precision_recipe: row.get(10)?,
+                    determinism_mode: parse_json_column(row.get(11)?)?,
+                    max_logprob_drift_micros: row.get::<_, i64>(12)? as u64,
+                    parity_mitigation: parse_json_column(row.get(13)?)?,
+                    routing_provenance: shared::RolloutRoutingProvenance {
+                        routing_family: None,
+                        routing_artifact_id: row.get(14)?,
+                        router_contract_hash: None,
+                        expert_count: None,
+                    },
+                    sample_count: row.get::<_, i64>(15)? as u64,
+                    token_count: row.get::<_, i64>(16)? as u64,
+                    storage_uri: row.get(17)?,
+                    content_hash: row.get(18)?,
+                    created_at: row.get(19)?,
                 })
             },
         )
@@ -1215,8 +1240,9 @@ impl ControlPlane {
                 checkpoint_id, job_id, session_id, model_version_id, adapter_version_id,
                 workload_kind, role, state_sequence_position, size_bytes, content_hash,
                 storage_uri, artifact_manifest_id, storage_tier, checksum_algorithm,
-                custody_device_id, retention_class, retain_until, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                parallelism_layout_json, restore_compatibility_json, custody_device_id, retention_class,
+                retain_until, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 registration.checkpoint.checkpoint_id,
                 registration.checkpoint.job_id,
@@ -1235,6 +1261,18 @@ impl ControlPlane {
                 registration.checkpoint.artifact_manifest_id,
                 registration.checkpoint.storage_tier,
                 registration.checkpoint.checksum_algorithm,
+                registration
+                    .checkpoint
+                    .parallelism_layout
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                registration
+                    .checkpoint
+                    .restore_compatibility
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
                 registration.custody.custody_device_id,
                 registration.custody.retention_class,
                 registration.custody.retain_until,
@@ -1257,7 +1295,8 @@ impl ControlPlane {
             "SELECT checkpoint_id, job_id, session_id, model_version_id, adapter_version_id,
                     workload_kind, role, state_sequence_position, size_bytes, content_hash,
                     storage_uri, artifact_manifest_id, storage_tier, checksum_algorithm,
-                    custody_device_id, retention_class, retain_until, created_at
+                    parallelism_layout_json, restore_compatibility_json, custody_device_id,
+                    retention_class, retain_until, created_at
              FROM checkpoints WHERE job_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([job_id], |row| {
@@ -1279,14 +1318,16 @@ impl ControlPlane {
                     artifact_manifest_id: row.get(11)?,
                     storage_tier: row.get(12)?,
                     checksum_algorithm: row.get(13)?,
-                    created_at: row.get(17)?,
+                    parallelism_layout: parse_json_column_opt(row.get(14)?)?,
+                    restore_compatibility: parse_json_column_opt(row.get(15)?)?,
+                    created_at: row.get(19)?,
                 },
                 CheckpointCustodyRecord {
                     checkpoint_id: row.get(0)?,
-                    custody_device_id: row.get(14)?,
-                    retention_class: row.get(15)?,
-                    retain_until: row.get(16)?,
-                    updated_at: row.get(17)?,
+                    custody_device_id: row.get(16)?,
+                    retention_class: row.get(17)?,
+                    retain_until: row.get(18)?,
+                    updated_at: row.get(19)?,
                 },
             ))
         })?;
@@ -1318,8 +1359,9 @@ impl ControlPlane {
             "INSERT INTO artifact_manifests (
                 manifest_id, artifact_id, artifact_kind, artifact_format, job_id, workload_kind,
                 role, model_version_id, adapter_version_id, created_by_device_id, size_bytes,
-                chunk_size_bytes, checksum_algorithm, checksum_value, components_json, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                chunk_size_bytes, checksum_algorithm, checksum_value, components_json,
+                parallelism_layout_json, checkpoint_restore_compatibility_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 registration.manifest.manifest_id,
                 registration.manifest.artifact_id,
@@ -1336,6 +1378,18 @@ impl ControlPlane {
                 serde_json::to_string(&registration.manifest.checksum.algorithm)?,
                 registration.manifest.checksum.value,
                 serde_json::to_string(&registration.manifest.components)?,
+                registration
+                    .manifest
+                    .parallelism_layout
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                registration
+                    .manifest
+                    .checkpoint_restore_compatibility
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
                 registration.manifest.created_at,
             ],
         )?;
@@ -2749,7 +2803,8 @@ impl ControlPlane {
                 "SELECT manifest_id, artifact_id, artifact_kind, artifact_format, job_id,
                     workload_kind, role, model_version_id, adapter_version_id,
                     created_by_device_id, size_bytes, chunk_size_bytes, checksum_algorithm,
-                    checksum_value, components_json, created_at
+                    checksum_value, components_json, parallelism_layout_json,
+                    checkpoint_restore_compatibility_json, created_at
              FROM artifact_manifests WHERE manifest_id = ?1",
                 [manifest_id],
                 |row| {
@@ -2769,7 +2824,9 @@ impl ControlPlane {
                         row.get::<_, String>(12)?,
                         row.get::<_, String>(13)?,
                         row.get::<_, String>(14)?,
-                        row.get::<_, String>(15)?,
+                        row.get::<_, Option<String>>(15)?,
+                        row.get::<_, Option<String>>(16)?,
+                        row.get::<_, String>(17)?,
                     ))
                 },
             )
@@ -2796,9 +2853,11 @@ impl ControlPlane {
                 value: row.13,
             },
             components: parse_json_column(row.14)?,
+            parallelism_layout: parse_json_column_opt(row.15)?,
+            checkpoint_restore_compatibility: parse_json_column_opt(row.16)?,
             chunks,
             tiers: Vec::new(),
-            created_at: row.15,
+            created_at: row.17,
         }))
     }
 
