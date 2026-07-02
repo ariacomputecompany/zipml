@@ -54,6 +54,8 @@ pub enum RolloutRefitStepKind {
     CacheInvalidated,
     WeightsLoaded,
     ExecutionGraphRecaptured,
+    RollbackStarted,
+    RolledBack,
     Completed,
 }
 

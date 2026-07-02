@@ -718,6 +718,105 @@ fn distributed_rollout_coordinator_refits_all_actors() {
 }
 
 #[test]
+fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work() {
+    let mut actor_a = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
+    let mut actor_b = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-b".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-b"),
+        runtime_security("actor-b"),
+    );
+    actor_a.activate_policy(publication(51));
+    actor_b.activate_policy(publication(50));
+
+    let shard_a = rollout_shard("actor-a", 4, 51);
+    let shard_b = rollout_shard("actor-b", 4, 51);
+    let reward = FixedRewardModel {
+        latency_ms: 10,
+        score_micros: 250_000,
+    };
+    let interrupted = actor_a
+        .pause_generation(
+            &shard_a,
+            Some(&reward),
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("pause actor a before refit");
+    assert_eq!(interrupted.recovery_point.completed_prompt_ids.len(), 2);
+
+    let mut coordinator = DistributedRolloutCoordinator::new(vec![actor_a, actor_b]);
+    let error = coordinator
+        .apply_weight_refit_all(
+            &[
+                ActorAssignment {
+                    actor_device_id: "actor-a",
+                    shard: &shard_a,
+                    recovery_point: None,
+                },
+                ActorAssignment {
+                    actor_device_id: "actor-b",
+                    shard: &shard_b,
+                    recovery_point: None,
+                },
+            ],
+            &refit_request(
+                RolloutWeightRefitMethod::FromDistributed,
+                51,
+                "weights-51b",
+            ),
+        )
+        .expect_err("partial fanout refit should rollback");
+
+    match error {
+        RolloutError::DistributedRefitFailed {
+            failed_actor_device_id,
+            rolled_back_actor_device_ids,
+            ..
+        } => {
+            assert_eq!(failed_actor_device_id, "actor-b");
+            assert_eq!(rolled_back_actor_device_ids, vec!["actor-a".to_string()]);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let actor_a_status = coordinator
+        .actor_rollout_engine_status("actor-a")
+        .expect("actor a status");
+    assert_eq!(
+        actor_a_status.active_weight_version_label.as_deref(),
+        Some("weights-51")
+    );
+    assert_eq!(
+        coordinator.actor_paused_recovery_point_count("actor-a"),
+        Some(1)
+    );
+    assert!(coordinator
+        .actor_refit_publications("actor-a")
+        .expect("actor a publications")
+        .iter()
+        .any(|step| step.step_kind == RolloutRefitStepKind::RolledBack));
+}
+
+#[test]
 fn actor_failover_decision_reassigns_shard_through_coordinator() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
         ActorRuntime::new(

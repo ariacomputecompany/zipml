@@ -1,6 +1,5 @@
 # zipml Checklist
 
-- Add full rollback and recovery behavior for failed refits, including partial fanout failure handling, safe resumption, and checkpoint or replay continuity guarantees.
 - Add production verification coverage for refit failure and rollback, paused-generation recovery, routing-provenance integrity, stale-replay correction under load, partial-rollout recycling, and checkpoint resume across changed parallelism layouts.
 - Add security and audit enforcement for refit endpoints, distributed update groups, routing-provenance artifacts, and forced rollout interruption operations.
 
