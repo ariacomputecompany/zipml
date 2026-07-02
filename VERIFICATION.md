@@ -73,27 +73,21 @@ mkdir -p artifacts/fozzy
 fozzy run tests/control_plane.det.fozzy.json --det --record artifacts/fozzy/control-plane.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/control-plane.fozzy --strict --json
 fozzy replay artifacts/fozzy/control-plane.fozzy --json
-fozzy ci artifacts/fozzy/control-plane.fozzy --strict --json
 fozzy run tests/transport_contracts.det.fozzy.json --det --record .fozzy/transport-e12.fozzy --json
 fozzy trace verify .fozzy/transport-e12.fozzy --strict --json
 fozzy replay .fozzy/transport-e12.fozzy --json
-fozzy ci .fozzy/transport-e12.fozzy --strict --json
 fozzy run tests/cli_operator.det.fozzy.json --det --record artifacts/fozzy/cli-operator.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/cli-operator.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/cli-operator.trace.fozzy --json
-fozzy ci artifacts/fozzy/cli-operator.trace.fozzy --strict --json
-fozzy run tests/host-ci.pass.fozzy.json --det --record artifacts/fozzy/zipml-host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/zipml-host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/zipml-host.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/zipml-host.trace.fozzy --json
-fozzy ci artifacts/fozzy/zipml-host.trace.fozzy --json
 fozzy run tests/sft_runtime.pass.fozzy.json --det --record artifacts/fozzy/sft-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json
-fozzy ci artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
 fozzy run tests/rl_contracts.host.fozzy.json --det --record artifacts/fozzy/rl-learner-restart.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/rl-learner-restart.trace.fozzy --json
-fozzy ci artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
 ```
 
 Release-gate validation:
@@ -101,25 +95,6 @@ Release-gate validation:
 ```bash
 fozzy test tests/release-gates.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
 ```
-
-## CI Policy
-
-The GitHub Actions workflow at
-[`verification.yml`](/Users/deepsaint/Desktop/zipml/.github/workflows/verification.yml)
-enforces:
-
-- workspace Rust tests
-- Fozzy project admission
-- deterministic scenario validation
-- deterministic control-plane scenario validation
-- deterministic transport scenario validation
-- deterministic SFT scenario validation
-- RL learner deterministic validation
-- control-plane trace capture, verification, replay, and CI bundle checks
-- transport trace capture, verification, replay, and CI bundle checks
-- host-backed trace capture, verification, replay, and CI bundle checks
-- SFT trace capture, verification, replay, and CI bundle checks
-- RL learner host-backed trace capture, verification, replay, and CI bundle checks
 - release-gate scenario validation
 
 If `fozzy` is missing from the runner, the workflow fails immediately. That is

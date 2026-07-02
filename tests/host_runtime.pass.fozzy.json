@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-host-ci-pass",
+  "name": "zipml-host-runtime-pass",
   "steps": [
     { "type": "trace_event", "name": "host-backed-validation" },
     {
@@ -8,7 +8,7 @@
       "cmd": "rg",
       "args": [
         "--line-number",
-        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host-ci.pass.fozzy.json",
+        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
         "VERIFICATION.md"
       ],
       "exit_code": 0,
@@ -21,7 +21,7 @@
       "cmd": "rg",
       "args": [
         "--line-number",
-        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host-ci.pass.fozzy.json",
+        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
         "VERIFICATION.md"
       ],
       "expect_exit": 0
@@ -31,8 +31,8 @@
       "cmd": "rg",
       "args": [
         "--line-number",
-        "Host-backed trace capture|Trace verification|Trace replay|Trace CI bundle",
-        ".github/workflows/verification.yml"
+        "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
+        "VERIFICATION.md"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -44,8 +44,8 @@
       "cmd": "rg",
       "args": [
         "--line-number",
-        "Host-backed trace capture|Trace verification|Trace replay|Trace CI bundle",
-        ".github/workflows/verification.yml"
+        "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
+        "VERIFICATION.md"
       ],
       "expect_exit": 0
     }

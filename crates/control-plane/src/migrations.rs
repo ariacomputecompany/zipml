@@ -502,4 +502,94 @@ CREATE TABLE IF NOT EXISTS replay_dedup_records (
     FOREIGN KEY(canonical_replay_trace_id) REFERENCES replay_traces(replay_trace_id)
 );
 "#,
+    r#"
+CREATE TABLE IF NOT EXISTS worker_trust_profiles (
+    device_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    pool_id TEXT,
+    trust_tier TEXT NOT NULL,
+    attestation_mode TEXT NOT NULL,
+    allow_public_peering INTEGER NOT NULL,
+    allow_untrusted_artifact_write INTEGER NOT NULL,
+    allowed_roles_json TEXT NOT NULL,
+    allowed_workloads_json TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    expires_at TEXT,
+    FOREIGN KEY(device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_access_policies (
+    policy_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    resource_kind TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    access_mode TEXT NOT NULL,
+    allowed_roles_json TEXT NOT NULL,
+    allowed_device_ids_json TEXT NOT NULL,
+    allowed_job_ids_json TEXT NOT NULL,
+    require_same_network INTEGER NOT NULL,
+    require_trusted_worker INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS policy_publication_authorizations (
+    authorization_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    publisher_user_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    authorized_roles_json TEXT NOT NULL,
+    requires_dual_control INTEGER NOT NULL,
+    authorized_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS peer_connectivity_policies (
+    policy_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    source_device_id TEXT NOT NULL,
+    target_device_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(source_device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(target_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS role_permission_policies (
+    rule_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    allowed_capabilities_json TEXT NOT NULL,
+    required_trust_tier TEXT NOT NULL,
+    allowed_workloads_json TEXT NOT NULL,
+    allow_cross_pool_claims INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS sensitive_action_audit_events (
+    audit_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    status TEXT NOT NULL,
+    principal_device_id TEXT,
+    principal_user_id TEXT,
+    role TEXT,
+    workload_kind TEXT,
+    resource_kind TEXT,
+    resource_id TEXT,
+    target_device_id TEXT,
+    policy_ids_json TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    detail TEXT,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(principal_device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(target_device_id) REFERENCES devices(device_id)
+);
+"#,
 ];

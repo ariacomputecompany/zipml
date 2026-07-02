@@ -10,6 +10,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use zipml_shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
+    AuthorizationDeniedReason,
     ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
     ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
     CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DataLeaseState,
@@ -23,14 +24,16 @@ use zipml_shared::{
     FailoverDecision, PausePlan, RecoveryEventRecord, RecoveryEventStatus,
     RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
     RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot, RegisterDeviceRequest,
+    RolePermissionPolicyRecord,
     RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow, ReplayTrace,
     ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord, ResumeMode,
     ResumePlan, RetentionPolicyRecord, RoleKind, SchedulerBatchMetrics, SchedulerEventRecord,
     SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
-    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, StaleWorkAction,
-    StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest, SubmitWorkResponse,
+    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecurityCapability,
+    SensitiveActionAuditEventRecord, StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent,
+    SubmitWorkRequest, SubmitWorkResponse,
     TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse, WorkQueueEntryStatus,
-    WorkSchedulingPolicy, WorkSessionStatus, WorkloadKind,
+    WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
 };
 
 pub use error::{ControlPlaneError, ErrorCode, ErrorDetail, Result};
@@ -544,6 +547,82 @@ impl ControlPlane {
         Ok(())
     }
 
+    pub fn upsert_worker_trust(&self, trust: WorkerTrustRecord) -> Result<()> {
+        self.ensure_device_exists(&trust.network_id, &trust.device_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO worker_trust_profiles (
+                device_id, network_id, pool_id, trust_tier, attestation_mode,
+                allow_public_peering, allow_untrusted_artifact_write, allowed_roles_json,
+                allowed_workloads_json, verified_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(device_id) DO UPDATE SET
+                network_id = excluded.network_id,
+                pool_id = excluded.pool_id,
+                trust_tier = excluded.trust_tier,
+                attestation_mode = excluded.attestation_mode,
+                allow_public_peering = excluded.allow_public_peering,
+                allow_untrusted_artifact_write = excluded.allow_untrusted_artifact_write,
+                allowed_roles_json = excluded.allowed_roles_json,
+                allowed_workloads_json = excluded.allowed_workloads_json,
+                verified_at = excluded.verified_at,
+                expires_at = excluded.expires_at",
+            params![
+                trust.device_id,
+                trust.network_id,
+                trust.pool_id,
+                trust.trust_tier,
+                trust.attestation_mode,
+                trust.allow_public_peering,
+                trust.allow_untrusted_artifact_write,
+                serde_json::to_string(&trust.allowed_roles)?,
+                serde_json::to_string(&trust.allowed_workloads)?,
+                trust.verified_at,
+                trust.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_role_permission_policy(&self, rule: RolePermissionPolicyRecord) -> Result<()> {
+        self.ensure_network_exists(&rule.network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO role_permission_policies (
+                rule_id, network_id, role, allowed_capabilities_json, required_trust_tier,
+                allowed_workloads_json, allow_cross_pool_claims, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(rule_id) DO UPDATE SET
+                network_id = excluded.network_id,
+                role = excluded.role,
+                allowed_capabilities_json = excluded.allowed_capabilities_json,
+                required_trust_tier = excluded.required_trust_tier,
+                allowed_workloads_json = excluded.allowed_workloads_json,
+                allow_cross_pool_claims = excluded.allow_cross_pool_claims,
+                updated_at = excluded.updated_at",
+            params![
+                rule.rule_id,
+                rule.network_id,
+                rule.role,
+                serde_json::to_string(&rule.allowed_capabilities)?,
+                rule.required_trust_tier,
+                serde_json::to_string(&rule.allowed_workloads)?,
+                rule.allow_cross_pool_claims,
+                rule.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn security_audit_events(
+        &self,
+        network_id: &str,
+    ) -> Result<Vec<SensitiveActionAuditEventRecord>> {
+        self.ensure_network_exists(network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.security_audit_events_locked(&conn, network_id)
+    }
+
     pub fn submit_job(&self, request: SubmitWorkRequest) -> Result<SubmitWorkResponse> {
         self.ensure_device_exists(&request.network_id, &request.device_id)?;
         self.ensure_model_exists(&request.model_version_id)?;
@@ -551,6 +630,7 @@ impl ControlPlane {
             self.ensure_adapter_exists(adapter_id)?;
         }
         self.validate_submit_request(&request)?;
+        self.authorize_submit_request(&request)?;
 
         let now = now()?;
         let job = TrainingJob {
@@ -621,6 +701,23 @@ impl ControlPlane {
                 detail: "job admitted and queued for planning",
             },
         )?;
+        self.record_sensitive_action_audit_locked(&conn, SensitiveActionAuditEventRecord {
+            audit_id: format!("audit-submit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action: "claim_role".to_string(),
+            status: "allowed".to_string(),
+            principal_device_id: Some(request.device_id.clone()),
+            principal_user_id: None,
+            resource_kind: None,
+            resource_id: Some(request.request_id.clone()),
+            policy_ids: request
+                .required_roles
+                .iter()
+                .map(|role| format!("submit:{}:{role:?}", request.request_id))
+                .collect(),
+            occurred_at: now.clone(),
+            detail: Some("job submission authorized by live role policy enforcement".to_string()),
+        })?;
 
         Ok(SubmitWorkResponse {
             success: true,
@@ -1885,6 +1982,179 @@ impl ControlPlane {
         Ok(())
     }
 
+    fn authorize_submit_request(&self, request: &SubmitWorkRequest) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let workload_label = enum_label(request.workload_kind)?;
+        let trust = self
+            .worker_trust_profile_locked(&conn, &request.device_id)?
+            .ok_or_else(|| {
+                let error = ControlPlaneError::rejected(
+                    "worker_trust_missing",
+                    format!(
+                        "device {} is missing an active worker trust profile",
+                        request.device_id
+                    ),
+                );
+                let _ = self.record_sensitive_action_audit_locked(
+                    &conn,
+                    SensitiveActionAuditEventRecord {
+                        audit_id: format!("audit-deny-submit-{}", request.request_id),
+                        network_id: request.network_id.clone(),
+                        action: "claim_role".to_string(),
+                        status: "denied".to_string(),
+                        principal_device_id: Some(request.device_id.clone()),
+                        principal_user_id: None,
+                        resource_kind: None,
+                        resource_id: Some(request.request_id.clone()),
+                        policy_ids: Vec::new(),
+                        occurred_at: now().unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
+                        detail: Some("job submission denied because trust profile is missing".to_string()),
+                    },
+                );
+                error
+            })?;
+
+        if trust.network_id != request.network_id {
+            self.record_sensitive_action_audit_locked(
+                &conn,
+                SensitiveActionAuditEventRecord {
+                    audit_id: format!("audit-deny-submit-{}", request.request_id),
+                    network_id: request.network_id.clone(),
+                    action: "claim_role".to_string(),
+                    status: "denied".to_string(),
+                    principal_device_id: Some(request.device_id.clone()),
+                    principal_user_id: None,
+                    resource_kind: None,
+                    resource_id: Some(request.request_id.clone()),
+                    policy_ids: Vec::new(),
+                    occurred_at: now().unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
+                    detail: Some("job submission denied because trust profile targets another network".to_string()),
+                },
+            )?;
+            return Err(ControlPlaneError::rejected(
+                "worker_trust_network_mismatch",
+                format!(
+                    "device {} trust profile does not apply to network {}",
+                    request.device_id, request.network_id
+                ),
+            ));
+        }
+
+        for role in &request.required_roles {
+            let role_label = enum_label(role)?;
+            if !trust
+                .allowed_roles
+                .iter()
+                .any(|allowed| allowed == &role_label)
+            {
+                self.audit_submit_denial_locked(
+                    &conn,
+                    request,
+                    format!("role {:?} is not permitted for this worker trust profile", role),
+                    AuthorizationDeniedReason::RoleNotPermitted,
+                    vec![format!("trust:{}", request.device_id)],
+                )?;
+                return Err(ControlPlaneError::rejected(
+                    "role_not_permitted",
+                    format!("device {} is not trusted for role {:?}", request.device_id, role),
+                ));
+            }
+            if !trust
+                .allowed_workloads
+                .iter()
+                .any(|workload| workload == &workload_label)
+            {
+                self.audit_submit_denial_locked(
+                    &conn,
+                    request,
+                    format!(
+                        "workload {:?} is not permitted by worker trust profile",
+                        request.workload_kind
+                    ),
+                    AuthorizationDeniedReason::WorkloadNotPermitted,
+                    vec![format!("trust:{}", request.device_id)],
+                )?;
+                return Err(ControlPlaneError::rejected(
+                    "workload_not_permitted",
+                    format!(
+                        "device {} is not trusted for workload {:?}",
+                        request.device_id, request.workload_kind
+                    ),
+                ));
+            }
+
+            let rules = self.role_permission_policies_locked(&conn, &request.network_id, role)?;
+            if rules.is_empty() {
+                self.audit_submit_denial_locked(
+                    &conn,
+                    request,
+                    format!("role {:?} has no live permission policy", role),
+                    AuthorizationDeniedReason::RoleNotPermitted,
+                    Vec::new(),
+                )?;
+                return Err(ControlPlaneError::rejected(
+                    "role_policy_missing",
+                    format!("role {:?} has no live permission policy", role),
+                ));
+            }
+
+            let matched = rules.iter().find(|rule| {
+                rule.allowed_capabilities
+                    .iter()
+                    .any(|cap| cap == &enum_label(SecurityCapability::ClaimRole).unwrap())
+                    && trust_tier_allows(&trust.trust_tier, &rule.required_trust_tier)
+                    && rule
+                        .allowed_workloads
+                        .iter()
+                        .any(|workload| workload == &workload_label)
+            });
+
+            if let Some(rule) = matched {
+                let policy_ids = vec![rule.rule_id.clone()];
+                self.record_sensitive_action_audit_locked(
+                    &conn,
+                    SensitiveActionAuditEventRecord {
+                        audit_id: format!("audit-allow-{}-{:?}", request.request_id, role),
+                        network_id: request.network_id.clone(),
+                        action: "claim_role".to_string(),
+                        status: "allowed".to_string(),
+                        principal_device_id: Some(request.device_id.clone()),
+                        principal_user_id: None,
+                        resource_kind: None,
+                        resource_id: Some(request.request_id.clone()),
+                        policy_ids,
+                        occurred_at: now()?,
+                        detail: Some(format!(
+                            "job submission authorized for role {:?} and workload {:?}",
+                            role, request.workload_kind
+                        )),
+                    },
+                )?;
+                continue;
+            }
+
+            self.audit_submit_denial_locked(
+                &conn,
+                request,
+                format!(
+                    "device {} lacks claim_role capability or sufficient trust tier for role {:?}",
+                    request.device_id, role
+                ),
+                AuthorizationDeniedReason::TrustTierTooLow,
+                rules.iter().map(|rule| rule.rule_id.clone()).collect(),
+            )?;
+            return Err(ControlPlaneError::rejected(
+                "role_claim_denied",
+                format!(
+                    "device {} is not authorized to claim role {:?} for workload {:?}",
+                    request.device_id, role, request.workload_kind
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+
     fn ensure_network_exists(&self, network_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("control plane mutex poisoned");
         let exists: Option<String> = conn
@@ -2883,6 +3153,151 @@ impl ControlPlane {
         Ok(())
     }
 
+    fn record_sensitive_action_audit_locked(
+        &self,
+        conn: &Connection,
+        audit: SensitiveActionAuditEventRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO sensitive_action_audit_events (
+                audit_id, network_id, action, status, principal_device_id, principal_user_id,
+                resource_kind, resource_id, policy_ids_json, occurred_at, detail
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                audit.audit_id,
+                audit.network_id,
+                audit.action,
+                audit.status,
+                audit.principal_device_id,
+                audit.principal_user_id,
+                audit.resource_kind,
+                audit.resource_id,
+                serde_json::to_string(&audit.policy_ids)?,
+                audit.occurred_at,
+                audit.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn worker_trust_profile_locked(
+        &self,
+        conn: &Connection,
+        device_id: &str,
+    ) -> Result<Option<WorkerTrustRecord>> {
+        conn.query_row(
+            "SELECT device_id, network_id, pool_id, trust_tier, attestation_mode,
+                    allow_public_peering, allow_untrusted_artifact_write, allowed_roles_json,
+                    allowed_workloads_json, verified_at, expires_at
+             FROM worker_trust_profiles
+             WHERE device_id = ?1",
+            [device_id],
+            |row| {
+                Ok(WorkerTrustRecord {
+                    device_id: row.get(0)?,
+                    network_id: row.get(1)?,
+                    pool_id: row.get(2)?,
+                    trust_tier: row.get(3)?,
+                    attestation_mode: row.get(4)?,
+                    allow_public_peering: row.get(5)?,
+                    allow_untrusted_artifact_write: row.get(6)?,
+                    allowed_roles: parse_json_column(row.get(7)?)?,
+                    allowed_workloads: parse_json_column(row.get(8)?)?,
+                    verified_at: row.get(9)?,
+                    expires_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn role_permission_policies_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+        role: &RoleKind,
+    ) -> Result<Vec<RolePermissionPolicyRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, network_id, role, allowed_capabilities_json, required_trust_tier,
+                    allowed_workloads_json, allow_cross_pool_claims, updated_at
+             FROM role_permission_policies
+             WHERE network_id = ?1 AND role = ?2
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map(params![network_id, enum_label(role)?], |row| {
+            Ok(RolePermissionPolicyRecord {
+                rule_id: row.get(0)?,
+                network_id: row.get(1)?,
+                role: row.get(2)?,
+                allowed_capabilities: parse_json_column(row.get(3)?)?,
+                required_trust_tier: row.get(4)?,
+                allowed_workloads: parse_json_column(row.get(5)?)?,
+                allow_cross_pool_claims: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn security_audit_events_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<Vec<SensitiveActionAuditEventRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT audit_id, network_id, action, status, principal_device_id, principal_user_id,
+                    resource_kind, resource_id, policy_ids_json, occurred_at, detail
+             FROM sensitive_action_audit_events
+             WHERE network_id = ?1
+             ORDER BY occurred_at ASC, audit_id ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(SensitiveActionAuditEventRecord {
+                audit_id: row.get(0)?,
+                network_id: row.get(1)?,
+                action: row.get(2)?,
+                status: row.get(3)?,
+                principal_device_id: row.get(4)?,
+                principal_user_id: row.get(5)?,
+                resource_kind: row.get(6)?,
+                resource_id: row.get(7)?,
+                policy_ids: parse_json_column(row.get(8)?)?,
+                occurred_at: row.get(9)?,
+                detail: row.get(10)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn audit_submit_denial_locked(
+        &self,
+        conn: &Connection,
+        request: &SubmitWorkRequest,
+        detail: String,
+        denied_reason: AuthorizationDeniedReason,
+        policy_ids: Vec<String>,
+    ) -> Result<()> {
+        self.record_sensitive_action_audit_locked(
+            conn,
+            SensitiveActionAuditEventRecord {
+                audit_id: format!("audit-deny-submit-{}", request.request_id),
+                network_id: request.network_id.clone(),
+                action: "claim_role".to_string(),
+                status: "denied".to_string(),
+                principal_device_id: Some(request.device_id.clone()),
+                principal_user_id: None,
+                resource_kind: None,
+                resource_id: Some(request.request_id.clone()),
+                policy_ids,
+                occurred_at: now()?,
+                detail: Some(format!("{detail} ({denied_reason:?})")),
+            },
+        )
+    }
+
     fn requeue_dataset_shards_for_worker_loss(
         &self,
         network_id: &str,
@@ -3044,6 +3459,29 @@ fn parse_json_column_opt<T: serde::de::DeserializeOwned>(
 
 fn enum_json<T: serde::Serialize>(value: T) -> serde_json::Result<String> {
     serde_json::to_string(&value)
+}
+
+fn enum_label<T: serde::Serialize>(value: T) -> serde_json::Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(label) => Ok(label),
+        other => serde_json::to_string(&other),
+    }
+}
+
+fn trust_tier_allows(actual: &str, required: &str) -> bool {
+    fn rank(value: &str) -> Option<u8> {
+        match value {
+            "restricted" => Some(0),
+            "standard" => Some(1),
+            "privileged" => Some(2),
+            _ => None,
+        }
+    }
+
+    match (rank(actual), rank(required)) {
+        (Some(actual), Some(required)) => actual >= required,
+        _ => false,
+    }
 }
 
 fn parse_recovery_state(value: String) -> rusqlite::Result<RecoveryState> {

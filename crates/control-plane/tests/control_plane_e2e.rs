@@ -16,8 +16,8 @@ use zipml_shared::{
     RegisterDeviceRequest, ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus,
     ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
     RestoreOperationRecord, RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind,
-    SchedulerEventRecord, SubmitWorkRequest, Tier, TransportPolicy, WorkSchedulingPolicy,
-    WorkloadKind,
+    RolePermissionPolicyRecord, SchedulerEventRecord, SubmitWorkRequest, Tier, TransportPolicy,
+    WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -51,6 +51,66 @@ fn sample_direct_candidate() -> DirectPeerCandidate {
         source: DirectCandidateSource::LocalListen,
         priority: 1,
         last_updated_ms: 1_720_000_000,
+    }
+}
+
+fn authorize_submitter(
+    control_plane: &ControlPlane,
+    network_id: &str,
+    device_id: &str,
+    roles: &[RoleKind],
+    workloads: &[WorkloadKind],
+) {
+    let role_labels = roles
+        .iter()
+        .map(|role| {
+            serde_json::to_value(role)
+                .expect("serialize role")
+                .as_str()
+                .expect("role label")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let workload_labels = workloads
+        .iter()
+        .map(|workload| {
+            serde_json::to_value(workload)
+                .expect("serialize workload")
+                .as_str()
+                .expect("workload label")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+
+    control_plane
+        .upsert_worker_trust(WorkerTrustRecord {
+            device_id: device_id.to_string(),
+            network_id: network_id.to_string(),
+            pool_id: Some("pool-a".to_string()),
+            trust_tier: "privileged".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: false,
+            allowed_roles: role_labels.clone(),
+            allowed_workloads: workload_labels.clone(),
+            verified_at: "2026-07-01T00:07:30Z".to_string(),
+            expires_at: None,
+        })
+        .expect("upsert worker trust");
+
+    for (index, role) in role_labels.iter().enumerate() {
+        control_plane
+            .upsert_role_permission_policy(RolePermissionPolicyRecord {
+                rule_id: format!("rule-{device_id}-{index}"),
+                network_id: network_id.to_string(),
+                role: role.clone(),
+                allowed_capabilities: vec!["claim_role".to_string()],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: workload_labels.clone(),
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:07:35Z".to_string(),
+            })
+            .expect("upsert role permission");
     }
 }
 
@@ -158,6 +218,14 @@ fn engineer_two_flow_is_durable_and_queryable() {
             created_at: "2026-07-01T00:07:00Z".to_string(),
         })
         .expect("register dataset");
+
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+    );
 
     control_plane
         .submit_job(SubmitWorkRequest {
@@ -424,6 +492,14 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
         })
         .expect("register dataset");
 
+    authorize_submitter(
+        &control_plane,
+        "net-data",
+        "device-1",
+        &[RoleKind::Learner],
+        &[WorkloadKind::AdapterSft],
+    );
+
     control_plane
         .submit_job(SubmitWorkRequest {
             request_id: "job-1".to_string(),
@@ -649,6 +725,14 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
         })
         .expect("register dataset");
 
+    authorize_submitter(
+        &control_plane,
+        "net-corrupt",
+        "device-1",
+        &[RoleKind::Learner],
+        &[WorkloadKind::Sft],
+    );
+
     control_plane
         .submit_job(SubmitWorkRequest {
             request_id: "job-dup".to_string(),
@@ -843,6 +927,14 @@ fn false_or_incomplete_submissions_are_rejected() {
         })
         .expect("register device");
 
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner],
+        &[WorkloadKind::AdapterSft],
+    );
+
     let error = control_plane
         .submit_job(SubmitWorkRequest {
             request_id: "job-bad".to_string(),
@@ -858,6 +950,137 @@ fn false_or_incomplete_submissions_are_rejected() {
         .expect_err("submission must reject");
 
     assert_eq!(error.as_detail().code, ErrorCode::Rejected);
+}
+
+#[test]
+fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-sec".to_string(),
+            name: "zipml-sec".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-sec".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 2048,
+            size_bytes: 32_768,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    let denied = control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-denied".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-sec".to_string(),
+            workload_kind: WorkloadKind::Sft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect_err("missing trust profile should deny submit")
+        .as_detail();
+    assert_eq!(denied.code, ErrorCode::Rejected);
+    assert_eq!(denied.reason, "worker_trust_missing");
+
+    control_plane
+        .upsert_worker_trust(WorkerTrustRecord {
+            device_id: "device-1".to_string(),
+            network_id: "net-sec".to_string(),
+            pool_id: Some("pool-a".to_string()),
+            trust_tier: "standard".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: false,
+            allowed_roles: vec!["learner".to_string()],
+            allowed_workloads: vec!["sft".to_string()],
+            verified_at: "2026-07-01T00:08:00Z".to_string(),
+            expires_at: None,
+        })
+        .expect("upsert trust");
+    control_plane
+        .upsert_role_permission_policy(RolePermissionPolicyRecord {
+            rule_id: "rule-1".to_string(),
+            network_id: "net-sec".to_string(),
+            role: "learner".to_string(),
+            allowed_capabilities: vec!["claim_role".to_string()],
+            required_trust_tier: "standard".to_string(),
+            allowed_workloads: vec!["sft".to_string()],
+            allow_cross_pool_claims: false,
+            updated_at: "2026-07-01T00:08:05Z".to_string(),
+        })
+        .expect("upsert role policy");
+
+    let allowed = control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-allowed".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-sec".to_string(),
+            workload_kind: WorkloadKind::Sft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect("authorized submit");
+    assert_eq!(allowed.status, "queued");
+
+    let audits = control_plane
+        .security_audit_events("net-sec")
+        .expect("load security audits");
+    assert!(audits.iter().any(|event| {
+        event.status == "denied"
+            && event.principal_device_id.as_deref() == Some("device-1")
+            && event.resource_id.as_deref() == Some("job-denied")
+    }));
+    assert!(audits.iter().any(|event| {
+        event.status == "allowed"
+            && event.principal_device_id.as_deref() == Some("device-1")
+            && event.resource_id.as_deref() == Some("job-allowed")
+    }));
 }
 
 #[test]
@@ -921,6 +1144,13 @@ fn artifact_registry_tracks_manifest_transfer_restore_and_retention() {
             })
             .expect("register device");
     }
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+    );
     control_plane
         .register_dataset_shard(DatasetShard {
             dataset_shard_id: "dataset-1".to_string(),
@@ -1279,6 +1509,13 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
             contributed_memory: Some(16 * 1024 * 1024 * 1024),
         })
         .expect("register replacement learner");
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+    );
     control_plane
         .submit_job(SubmitWorkRequest {
             request_id: "job-1".to_string(),

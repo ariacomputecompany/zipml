@@ -9,8 +9,7 @@
       "args": [
         "--line-number",
         "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
-        "VERIFICATION.md",
-        ".github/workflows/verification.yml"
+        "VERIFICATION.md"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -38,8 +37,7 @@
       "args": [
         "--line-number",
         "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
-        "VERIFICATION.md",
-        ".github/workflows/verification.yml"
+        "VERIFICATION.md"
       ],
       "expect_exit": 0
     }

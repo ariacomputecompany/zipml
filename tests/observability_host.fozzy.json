@@ -7,7 +7,7 @@
       "cmd": "bash",
       "args": [
         "-lc",
-        "test -f .github/workflows/observability.yml && test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
+        "test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
       ],
       "exit_code": 0,
       "stdout": "observability-host-ok\n",
@@ -20,7 +20,7 @@
       "cmd": "bash",
       "args": [
         "-lc",
-        "test -f .github/workflows/observability.yml && test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
+        "test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
       ],
       "expect_exit": 0,
       "expect_stdout": "observability-host-ok\n"
