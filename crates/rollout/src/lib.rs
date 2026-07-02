@@ -8,7 +8,8 @@ use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, FailoverDecision, PolicyPublication, ReplayTrace,
-    ResumeMode, RewardAttachment, RoleKind, RolloutPrompt, RolloutRecoveryPoint,
+    ResumeMode, RewardAttachment, RoleKind, RolloutEngineMemoryRegionStatus,
+    RolloutEngineStatus, RolloutMemoryRegion, RolloutPrompt, RolloutRecoveryPoint,
     RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
     RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
     VerifierAttachment, WorkloadKind,
@@ -76,6 +77,18 @@ pub enum RolloutError {
     UnsupportedResumeMode {
         role: RoleKind,
         resume_mode: ResumeMode,
+    },
+    UnsupportedEngineControl {
+        actor_device_id: String,
+        operation: &'static str,
+    },
+    EngineNotIdle {
+        actor_device_id: String,
+        operation: &'static str,
+        lifecycle_state: ActorLifecycleState,
+    },
+    MissingPausedContinuation {
+        rollout_shard_id: String,
     },
 }
 
@@ -173,6 +186,28 @@ impl fmt::Display for RolloutError {
                 f,
                 "unsupported resume mode {:?} for rollout failover role {:?}",
                 resume_mode, role
+            ),
+            Self::UnsupportedEngineControl {
+                actor_device_id,
+                operation,
+            } => write!(
+                f,
+                "actor {} does not support rollout engine operation {}",
+                actor_device_id, operation
+            ),
+            Self::EngineNotIdle {
+                actor_device_id,
+                operation,
+                lifecycle_state,
+            } => write!(
+                f,
+                "actor {} is not idle for {} while in lifecycle state {:?}",
+                actor_device_id, operation, lifecycle_state
+            ),
+            Self::MissingPausedContinuation { rollout_shard_id } => write!(
+                f,
+                "rollout shard {} has no paused continuation to resume",
+                rollout_shard_id
             ),
         }
     }
@@ -285,6 +320,10 @@ pub struct ActorRuntime {
     security: RolloutRuntimeSecurity,
     lifecycle_state: ActorLifecycleState,
     active_policy: Option<PolicyPublication>,
+    paused_recovery_points: BTreeMap<String, RolloutRecoveryPoint>,
+    memory_regions: BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus>,
+    total_paused_requests: u32,
+    total_resumed_requests: u32,
     last_error: Option<String>,
     security_audits: Vec<SensitiveActionAuditEvent>,
 }
@@ -301,6 +340,10 @@ impl ActorRuntime {
             security,
             lifecycle_state: ActorLifecycleState::Registering,
             active_policy: None,
+            paused_recovery_points: BTreeMap::new(),
+            memory_regions: default_memory_regions(),
+            total_paused_requests: 0,
+            total_resumed_requests: 0,
             last_error: None,
             security_audits: Vec::new(),
         }
@@ -309,6 +352,8 @@ impl ActorRuntime {
     pub fn activate_policy(&mut self, publication: PolicyPublication) {
         self.lifecycle_state = ActorLifecycleState::ActivatingPolicy;
         self.active_policy = Some(publication);
+        self.memory_regions = default_memory_regions();
+        self.set_memory_region_resident(RolloutMemoryRegion::Weights, true);
         self.last_error = None;
         self.lifecycle_state = ActorLifecycleState::Ready;
     }
@@ -327,6 +372,136 @@ impl ActorRuntime {
         };
         if self.active_policy.is_some() {
             self.last_error = None;
+        }
+    }
+
+    pub fn pause_generation(
+        &mut self,
+        shard: &RolloutShardSpec,
+        reward_model: Option<&dyn RewardModelClient>,
+        verifier: Option<&dyn VerifierClient>,
+        recovery_point: Option<&RolloutRecoveryPoint>,
+        batch_policy: &BatchExecutionPolicy,
+    ) -> Result<RolloutExecutionOutcome, RolloutError> {
+        if !shard.engine_control.pause_generation_supported {
+            return Err(RolloutError::UnsupportedEngineControl {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "pause_generation",
+            });
+        }
+        self.execute_shard(
+            shard,
+            reward_model,
+            verifier,
+            recovery_point,
+            batch_policy,
+            &ExecutionControl {
+                max_batches: Some(1),
+            },
+        )
+    }
+
+    pub fn continue_generation(
+        &mut self,
+        shard: &RolloutShardSpec,
+        reward_model: Option<&dyn RewardModelClient>,
+        verifier: Option<&dyn VerifierClient>,
+        batch_policy: &BatchExecutionPolicy,
+    ) -> Result<RolloutExecutionOutcome, RolloutError> {
+        if !shard.engine_control.continue_generation_supported {
+            return Err(RolloutError::UnsupportedEngineControl {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "continue_generation",
+            });
+        }
+        let recovery_point = self
+            .paused_recovery_points
+            .get(&shard.rollout_shard_id)
+            .cloned()
+            .ok_or_else(|| RolloutError::MissingPausedContinuation {
+                rollout_shard_id: shard.rollout_shard_id.clone(),
+            })?;
+        self.execute_shard(
+            shard,
+            reward_model,
+            verifier,
+            Some(&recovery_point),
+            batch_policy,
+            &ExecutionControl { max_batches: None },
+        )
+    }
+
+    pub fn release_memory(
+        &mut self,
+        shard: &RolloutShardSpec,
+        regions: &[RolloutMemoryRegion],
+    ) -> Result<(), RolloutError> {
+        if !shard.engine_control.release_memory_supported {
+            return Err(RolloutError::UnsupportedEngineControl {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "release_memory",
+            });
+        }
+        if shard.engine_control.requires_idle_for_release && !self.ready_for_idle_handoff() {
+            return Err(RolloutError::EngineNotIdle {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "release_memory",
+                lifecycle_state: self.lifecycle_state,
+            });
+        }
+        for region in regions {
+            self.set_memory_region_resident(*region, false);
+        }
+        Ok(())
+    }
+
+    pub fn resume_memory(
+        &mut self,
+        shard: &RolloutShardSpec,
+        regions: &[RolloutMemoryRegion],
+    ) -> Result<(), RolloutError> {
+        if !shard.engine_control.resume_memory_supported {
+            return Err(RolloutError::UnsupportedEngineControl {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "resume_memory",
+            });
+        }
+        for region in regions {
+            self.set_memory_region_resident(*region, true);
+        }
+        Ok(())
+    }
+
+    pub fn ready_for_idle_handoff(&self) -> bool {
+        matches!(
+            self.lifecycle_state,
+            ActorLifecycleState::Ready | ActorLifecycleState::WaitingForPolicy
+        )
+    }
+
+    pub fn rollout_engine_status(&self) -> RolloutEngineStatus {
+        let (active_weight_version_label, determinism_mode) = self
+            .active_policy
+            .as_ref()
+            .map(|policy| {
+                (
+                    policy.weight_version_label.clone(),
+                    policy.parity_policy.determinism_mode,
+                )
+            })
+            .unwrap_or((None, shared::RolloutDeterminismMode::Deterministic));
+        RolloutEngineStatus {
+            engine_id: self.identity.actor_device_id.clone(),
+            backend: "zipml-native-rollout".to_string(),
+            backend_version: "0.1.0".to_string(),
+            active_weight_version_label,
+            determinism_mode,
+            paused_request_count: self.total_paused_requests,
+            resumed_request_count: self.total_resumed_requests,
+            refit_in_progress: false,
+            refit_method: None,
+            refit_propagation_lag_ms: None,
+            memory_regions: self.memory_regions.values().cloned().collect(),
         }
     }
 
@@ -401,6 +576,13 @@ impl ActorRuntime {
         execution_control: &ExecutionControl,
     ) -> Result<RolloutExecutionOutcome, RolloutError> {
         self.validate_execution(shard, recovery_point)?;
+        self.set_memory_region_resident(RolloutMemoryRegion::KvCache, true);
+        self.set_memory_region_resident(RolloutMemoryRegion::Activations, true);
+        self.set_memory_region_resident(
+            RolloutMemoryRegion::RoutingCache,
+            shard.routing_provenance.routing_artifact_id.is_some()
+                || shard.routing_provenance.expert_count.is_some(),
+        );
         self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
 
         let completed_ids: BTreeSet<String> = recovery_point
@@ -587,14 +769,18 @@ impl ActorRuntime {
 
         if recovery_point.completed_prompt_ids.len() < shard.prompts.len() {
             self.lifecycle_state = ActorLifecycleState::Ready;
-            return Ok(RolloutExecutionOutcome {
+            self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+            self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
+            let outcome = RolloutExecutionOutcome {
                 disposition: ExecutionDisposition::InterruptedForRecovery,
                 replay_trace: None,
                 trace_envelope: None,
                 recovery_point,
                 telemetry,
                 security_audits: self.security_audits.clone(),
-            });
+            };
+            self.record_execution_outcome(shard, &outcome);
+            return Ok(outcome);
         }
 
         self.lifecycle_state = ActorLifecycleState::EmittingTrace;
@@ -613,15 +799,49 @@ impl ActorRuntime {
         )?;
         let replay_trace = build_replay_trace(&trace_envelope);
         self.lifecycle_state = ActorLifecycleState::Ready;
+        self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+        self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
 
-        Ok(RolloutExecutionOutcome {
+        let outcome = RolloutExecutionOutcome {
             disposition: ExecutionDisposition::Completed,
             replay_trace: Some(replay_trace),
             trace_envelope: Some(trace_envelope),
             recovery_point,
             telemetry,
             security_audits: self.security_audits.clone(),
-        })
+        };
+        self.record_execution_outcome(shard, &outcome);
+        Ok(outcome)
+    }
+
+    fn record_execution_outcome(
+        &mut self,
+        shard: &RolloutShardSpec,
+        outcome: &RolloutExecutionOutcome,
+    ) {
+        self.total_paused_requests = self
+            .total_paused_requests
+            .saturating_add(outcome.telemetry.paused_requests);
+        self.total_resumed_requests = self
+            .total_resumed_requests
+            .saturating_add(outcome.telemetry.resumed_requests);
+        match outcome.disposition {
+            ExecutionDisposition::InterruptedForRecovery => {
+                self.paused_recovery_points.insert(
+                    shard.rollout_shard_id.clone(),
+                    outcome.recovery_point.clone(),
+                );
+            }
+            ExecutionDisposition::Completed => {
+                self.paused_recovery_points.remove(&shard.rollout_shard_id);
+            }
+        }
+    }
+
+    fn set_memory_region_resident(&mut self, region: RolloutMemoryRegion, resident: bool) {
+        if let Some(status) = self.memory_regions.get_mut(&region) {
+            status.resident = resident;
+        }
     }
 
     fn authorize(
@@ -958,6 +1178,27 @@ fn ceil_div(numerator: u64, denominator: u64) -> u64 {
         return 0;
     }
     numerator.div_ceil(denominator)
+}
+
+fn default_memory_regions() -> BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus> {
+    [
+        RolloutMemoryRegion::KvCache,
+        RolloutMemoryRegion::Weights,
+        RolloutMemoryRegion::Activations,
+        RolloutMemoryRegion::RoutingCache,
+    ]
+    .into_iter()
+    .map(|region| {
+        (
+            region,
+            RolloutEngineMemoryRegionStatus {
+                region,
+                resident: false,
+                bytes_reserved: None,
+            },
+        )
+    })
+    .collect()
 }
 
 fn skew_rollout_telemetry(

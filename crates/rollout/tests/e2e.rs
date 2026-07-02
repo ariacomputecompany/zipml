@@ -10,9 +10,10 @@ use shared::{
     PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
     RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
     RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord,
-    RolloutLongTailPolicy, RolloutParityPolicy, RolloutPrompt, RolloutRoutingProvenance,
-    RolloutShardSpec, RolloutWeightRefitPolicy, RuntimeSecuritySnapshot, StaleWorkAction,
-    StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
+    RolloutLongTailPolicy, RolloutMemoryRegion, RolloutParityPolicy, RolloutPrompt,
+    RolloutRoutingProvenance, RolloutShardSpec, RolloutWeightRefitPolicy,
+    RuntimeSecuritySnapshot, StaleWorkAction, StaleWorkReclamationPlan, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 struct FixedRewardModel {
@@ -307,6 +308,117 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
     assert_eq!(trace.sample_count, 5);
     assert_eq!(trace.samples.len(), 5);
     assert_eq!(resumed.recovery_point.completed_prompt_ids.len(), 5);
+}
+
+#[test]
+fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-control".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-control"),
+        fanout_runtime_security("actor-control", &[rollout_trace_id("actor-control", 29)]),
+    );
+    actor.activate_policy(publication(29));
+
+    let shard = rollout_shard("actor-control", 5, 29);
+    let reward = FixedRewardModel {
+        latency_ms: 10,
+        score_micros: 250_000,
+    };
+
+    let paused = actor
+        .pause_generation(
+            &shard,
+            Some(&reward),
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("pause generation");
+    assert_eq!(
+        paused.disposition,
+        ExecutionDisposition::InterruptedForRecovery
+    );
+    assert_eq!(paused.recovery_point.completed_prompt_ids.len(), 2);
+    assert!(actor.ready_for_idle_handoff());
+
+    let paused_status = actor.rollout_engine_status();
+    assert_eq!(paused_status.paused_request_count, 1);
+    assert_eq!(paused_status.resumed_request_count, 0);
+    assert_eq!(
+        paused_status.active_weight_version_label.as_deref(),
+        Some("weights-29")
+    );
+    assert!(paused_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
+
+    actor
+        .release_memory(
+            &shard,
+            &[RolloutMemoryRegion::Weights, RolloutMemoryRegion::Activations],
+        )
+        .expect("release memory");
+    let released_status = actor.rollout_engine_status();
+    assert!(released_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && !region.resident));
+
+    actor
+        .resume_memory(
+            &shard,
+            &[RolloutMemoryRegion::Weights, RolloutMemoryRegion::Activations],
+        )
+        .expect("resume memory");
+    let resumed = actor
+        .continue_generation(
+            &shard,
+            Some(&reward),
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("continue generation");
+    assert_eq!(resumed.disposition, ExecutionDisposition::Completed);
+    assert_eq!(
+        resumed
+            .trace_envelope
+            .as_ref()
+            .expect("trace envelope")
+            .sample_count,
+        5
+    );
+
+    let final_status = actor.rollout_engine_status();
+    assert_eq!(final_status.paused_request_count, 1);
+    assert_eq!(final_status.resumed_request_count, 1);
+    assert!(final_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
+    assert!(matches!(
+        actor.continue_generation(
+            &shard,
+            Some(&reward),
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        ),
+        Err(RolloutError::MissingPausedContinuation { .. })
+    ));
 }
 
 #[test]
