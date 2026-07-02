@@ -2064,7 +2064,9 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .expect("spawn torch worker");
 
     let backend = PytorchRolloutBackend::new(
-        PytorchRolloutAssets::default(),
+        PytorchRolloutAssets {
+            framework: "pytorch_test_fixture".to_string(),
+        },
         PytorchRolloutConfig {
             artifact_root: root.clone(),
         },
@@ -2110,7 +2112,9 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     assert_eq!(outcome.recovery_point.completed_samples.len(), 4);
     assert!(outcome.telemetry.actor_compute_ms > 0);
     for sample in &outcome.recovery_point.completed_samples {
-        assert!(sample.completion_text.contains("pytorch-rollout"));
+        assert!(sample
+            .completion_text
+            .contains("pytorch-rollout-test-fixture"));
         assert!(sample.reward.is_some());
         assert!(sample.verifier.is_some());
     }

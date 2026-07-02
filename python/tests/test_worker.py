@@ -38,6 +38,42 @@ def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerW
 
 
 class TrainerWorkerRuntimeTests(unittest.TestCase):
+    def test_rollout_worker_rejects_production_backend_without_real_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "rollout-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "identity": {
+                                "network_id": "net-1",
+                                "actor_device_id": "actor-1",
+                                "role": "actor",
+                                "workload_kind": "rl_rollout",
+                            },
+                            "config": {
+                                "actor_device_id": "actor-1",
+                                "actor_mode": "training",
+                                "tokens_per_second": 1500,
+                                "fixed_overhead_ms_per_batch": 15,
+                            },
+                            "started_at": "2026-07-02T00:00:00Z",
+                        },
+                        "assets": {"framework": "pytorch"},
+                        "config": {"artifact_root": str(root / "artifacts")},
+                    },
+                }
+            )
+
+            self.assertFalse(response["success"])
+            self.assertIn("refusing synthetic fallback", response["error"]["message"])
+
     def test_bootstrap_initialization_starts_session_and_publishes_runtime_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -677,7 +713,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {"framework": "pytorch"},
+                        "assets": {"framework": "pytorch_test_fixture"},
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
@@ -1028,13 +1064,16 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {"framework": "pytorch"},
+                        "assets": {"framework": "pytorch_test_fixture"},
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
             )
             self.assertTrue(start["success"])
             session_id = start["payload"]["session_id"]
+            self.assertEqual(
+                start["payload"]["backend_name"], "pytorch_rollout_test_fixture"
+            )
 
             activate = runtime.handle_request(
                 {
@@ -1148,6 +1187,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(generate["success"])
             self.assertEqual(len(generate["payload"]["prompts"]), 2)
+            self.assertIn(
+                "pytorch-rollout-test-fixture",
+                generate["payload"]["prompts"][0]["completion_text"],
+            )
 
             reward = runtime.handle_request(
                 {

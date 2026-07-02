@@ -38,6 +38,10 @@ class RolloutBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
 
+    @staticmethod
+    def _framework_name(assets: JsonDict) -> str:
+        return str(assets.get("framework", "pytorch")).strip().lower()
+
     def start_session(self, payload: RolloutStartSessionPayload) -> JsonDict:
         request = payload.request
         identity = dict(request["identity"])
@@ -50,7 +54,23 @@ class RolloutBackend:
         binding_id = f"binding-{actor_device_id}"
         actor_mode = str(config["actor_mode"]).strip()
         workload_kind = str(identity["workload_kind"]).strip()
-        tokenizer_id = f"zipml-pytorch:{workload_kind}:{actor_mode}"
+        framework = self._framework_name(payload.assets)
+        fixture_backend = framework == "pytorch_test_fixture"
+        # Keep the synthetic path opt-in and explicit so the future Linux PyTorch
+        # implementation can replace the production branch cleanly without untangling
+        # hidden fallback behavior.
+        if framework == "pytorch":
+            raise ValueError(
+                "real PyTorch rollout execution is not implemented in this worker build; "
+                "refusing synthetic fallback for the production-selected backend"
+            )
+        if not fixture_backend:
+            raise ValueError(
+                "unsupported rollout framework "
+                f"{payload.assets.get('framework')!r}; use the real PyTorch backend on Linux "
+                "or the explicit pytorch_test_fixture for isolated tests"
+            )
+        tokenizer_id = f"zipml-pytorch-test-fixture:{workload_kind}:{actor_mode}"
         session = WorkerSession(
             session_id=f"rollout:{identity['network_id']}:{actor_device_id}",
             runtime_family="rollout",
@@ -61,13 +81,14 @@ class RolloutBackend:
                 "role": identity["role"],
                 "workload_kind": workload_kind,
                 "framework": payload.assets.get("framework", "pytorch"),
+                "execution_mode": "test_fixture",
             },
             started_at=request.get("started_at"),
         )
         binding = {
             "binding_id": binding_id,
             "tokenizer_id": tokenizer_id,
-            "runtime_family": "pytorch-rollout",
+            "runtime_family": "pytorch-rollout-test-fixture",
         }
         state = RolloutSessionState(
             session=session,
@@ -80,7 +101,7 @@ class RolloutBackend:
         self.runtime.persist_rollout_state(session.session_id)
         return {
             "session_id": session.session_id,
-            "backend_name": "pytorch_rollout",
+            "backend_name": "pytorch_rollout_test_fixture",
             "binding": binding,
         }
 
@@ -105,6 +126,8 @@ class RolloutBackend:
         state = self.require_session(session_id)
         request = dict(payload.request)
         state.active_weight_version_label = str(request["target_weight_version_label"])
+        # Preserve the refit result contract so the real backend can later replace this
+        # fixture bookkeeping with actual weight materialization without changing the RPC shape.
         result = {
             "backend_version": self.backend_version(),
             "refreshed_weight_label": state.active_weight_version_label,
@@ -135,6 +158,9 @@ class RolloutBackend:
             input_token_count = int(prompt["input_token_count"])
             output_token_count = int(prompt["max_output_tokens"])
             token_count += input_token_count + output_token_count
+            # Preserve the completion/logprob payload contract for the future model-backed
+            # implementation. The Linux execution pass should replace these formulas with
+            # actual token generation and forward-pass logprob capture.
             base_logprob = -((input_token_count * 137) + (output_token_count * 97))
             route_bias = expert_count * 11
             policy_logprob_micros = base_logprob - route_bias - index
@@ -182,6 +208,7 @@ class RolloutBackend:
         shard = payload.shard
         routing = cast(JsonDict, shard.get("routing_provenance") or {})
         expert_count = _coerce_int(routing, "expert_count", 1)
+        # Preserve the reward RPC shape for the future reward-model execution path.
         return {
             "results": [
                 {
@@ -199,6 +226,7 @@ class RolloutBackend:
         self, session_id: str | None, payload: RolloutVerifyBatchPayload
     ) -> JsonDict:
         self.require_session(session_id)
+        # Preserve the verifier RPC shape for the future verifier-model execution path.
         return {
             "results": [
                 {
