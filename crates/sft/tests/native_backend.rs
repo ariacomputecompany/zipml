@@ -1,18 +1,23 @@
 use std::fs;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use sft::{
-    CheckpointCadence, DatasetShardAssignment, ExportPolicy, NativeAdapterAsset, NativeModelAsset,
-    NativePrecisionRecipe, NativeSftTrainerBackend, NativeTrainerAssets, NativeTrainerConfig,
-    NativeTrainingSample, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer,
+    BackendSession, BackendStartRequest, CheckpointCadence, DatasetShardAssignment, ExportPolicy,
+    LocalTrainerBackend, NativeAdapterAsset, NativeModelAsset, NativePrecisionRecipe,
+    NativeSftTrainerBackend, NativeTrainerAssets, NativeTrainerConfig, NativeTrainingSample,
+    PytorchSftTrainerBackend, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity,
+    SimpleTokenizer, TrainerWorkerControlPlane,
 };
 use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
     ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass,
     ExecutionProviderKind, ExternalTrainerBackend, ProviderCompatibilityClass, RoleAssignment,
     RoleGroup, RoleKind, RolePermissionPolicyRecord, RuntimeFamily, RuntimeMode,
-    RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier,
-    WorkSegment, WorkerTrustRecord, WorkloadKind,
+    RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainingJob, TransportCapabilityTier, WorkSegment, WorkerTrustRecord,
+    WorkloadKind,
 };
 use tempfile::tempdir;
 
@@ -284,46 +289,130 @@ fn native_backend_supports_full_weight_checkpoint_and_export_planning() {
     assert!(manifest.contains("\"artifact_kind\": \"model_checkpoint\""));
 }
 
-fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {
-    NativeSftTrainerBackend::new(
-        NativeTrainerAssets {
-            tokenizer: SimpleTokenizer {
-                vocab: vec![
-                    "<pad>".to_string(),
-                    "<bos>".to_string(),
-                    "<eos>".to_string(),
-                    "<unk>".to_string(),
-                    "user".to_string(),
-                    "hi".to_string(),
-                    "assistant".to_string(),
-                    "hello".to_string(),
-                ],
-                pad_token_id: 0,
-                bos_token_id: 1,
-                eos_token_id: 2,
-                unk_token_id: 3,
-            },
-            model: NativeModelAsset {
-                model_version_id: "model-v1".to_string(),
-                tokenizer_revision: "tok-r1".to_string(),
-                sequence_length: 32,
-                base_weights: vec![vec![0.0; 8]; 8],
-            },
-            adapter: Some(NativeAdapterAsset {
-                adapter_version_id: "adapter-v1".to_string(),
-                rank: 2,
-                alpha: 8.0,
-            }),
-        },
-        NativeTrainerConfig {
-            learning_rate: 0.05,
-            weight_decay: 0.0,
-            max_grad_norm: 1.0,
-            warmup_steps: 1,
-            precision: NativePrecisionRecipe::Bf16,
-            artifact_root: root.join("artifacts"),
-        },
+#[test]
+fn pytorch_backend_client_emits_sft_worker_contract() {
+    let workspace = tempdir().expect("tempdir");
+    let requests_dir = workspace.path().join("requests");
+    let responses_dir = workspace.path().join("responses");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+
+    let assets = trainer_assets();
+    let config = trainer_config(workspace.path());
+    let backend = PytorchSftTrainerBackend::new(
+        assets,
+        config,
+        TrainerWorkerControlPlane::new(
+            requests_dir.clone(),
+            responses_dir.clone(),
+            Duration::from_secs(2),
+        ),
     )
+    .expect("pytorch backend");
+    let (job, assignment, _) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
+    let request = BackendStartRequest {
+        identity: sft::RuntimeIdentity {
+            job,
+            assignment: assignment.clone(),
+            update_mode: sft::LearnerUpdateMode::Adapter,
+        },
+        assignment,
+        samples_per_window: 2,
+    };
+
+    let responder = thread::spawn(move || {
+        let request_path = loop {
+            let mut entries = fs::read_dir(&requests_dir)
+                .expect("read request dir")
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            if let Some(entry) = entries.into_iter().next() {
+                break entry.path();
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let request: TrainerWorkerRpcRequest =
+            serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
+                .expect("request json");
+        assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+        assert_eq!(request.payload["trainer_kind"], "sft");
+        assert_eq!(
+            request.payload["request"]["identity"]["job"]["job_id"],
+            "job-1"
+        );
+
+        let response = TrainerWorkerRpcResponse {
+            request_id: request.request_id.clone(),
+            success: true,
+            payload: Some(
+                serde_json::to_value(BackendSession {
+                    session_id: "job-1:pytorch_sft".to_string(),
+                    backend_name: "pytorch_sft".to_string(),
+                    update_mode: sft::LearnerUpdateMode::Adapter,
+                })
+                .expect("session payload"),
+            ),
+            error: None,
+        };
+        fs::write(
+            responses_dir.join(format!("{}.json", request.request_id)),
+            serde_json::to_vec_pretty(&response).expect("response bytes"),
+        )
+        .expect("write response");
+    });
+
+    let mut backend = backend;
+    let session = backend.start_session(&request).expect("start session");
+    assert_eq!(session.backend_name, "pytorch_sft");
+    responder.join().expect("responder");
+}
+
+fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {
+    NativeSftTrainerBackend::new(trainer_assets(), trainer_config(root))
+}
+
+fn trainer_assets() -> NativeTrainerAssets {
+    NativeTrainerAssets {
+        tokenizer: SimpleTokenizer {
+            vocab: vec![
+                "<pad>".to_string(),
+                "<bos>".to_string(),
+                "<eos>".to_string(),
+                "<unk>".to_string(),
+                "user".to_string(),
+                "hi".to_string(),
+                "assistant".to_string(),
+                "hello".to_string(),
+            ],
+            pad_token_id: 0,
+            bos_token_id: 1,
+            eos_token_id: 2,
+            unk_token_id: 3,
+        },
+        model: NativeModelAsset {
+            model_version_id: "model-v1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            sequence_length: 32,
+            base_weights: vec![vec![0.0; 8]; 8],
+        },
+        adapter: Some(NativeAdapterAsset {
+            adapter_version_id: "adapter-v1".to_string(),
+            rank: 2,
+            alpha: 8.0,
+        }),
+    }
+}
+
+fn trainer_config(root: &Path) -> NativeTrainerConfig {
+    NativeTrainerConfig {
+        learning_rate: 0.05,
+        weight_decay: 0.0,
+        max_grad_norm: 1.0,
+        warmup_steps: 1,
+        precision: NativePrecisionRecipe::Bf16,
+        artifact_root: root.join("artifacts"),
+    }
 }
 
 fn write_dataset(root: &Path, samples: &[NativeTrainingSample]) -> String {

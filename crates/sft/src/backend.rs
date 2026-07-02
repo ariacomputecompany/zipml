@@ -1,35 +1,38 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use shared::RoleAssignment;
+use shared::{
+    RoleAssignment, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+};
 
 use crate::types::{
     ExportArtifact, LearnerCheckpoint, LearnerUpdateMode, MicroBatchSlice, RuntimeIdentity,
     SftRuntimeError,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendSession {
     pub session_id: String,
     pub backend_name: String,
     pub update_mode: LearnerUpdateMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendStartRequest {
     pub identity: RuntimeIdentity,
     pub assignment: RoleAssignment,
     pub samples_per_window: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendMicroBatchResult {
     pub samples_processed: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendUpdateResult {
     pub optimizer_step_completed: u64,
     pub backend_state_reference: String,
@@ -74,6 +77,38 @@ pub trait LocalTrainerBackend {
         session: &BackendSession,
         export: &ExportArtifact,
     ) -> Result<(), SftRuntimeError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainerWorkerControlPlane {
+    pub requests_dir: PathBuf,
+    pub responses_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+impl TrainerWorkerControlPlane {
+    pub fn new(requests_dir: PathBuf, responses_dir: PathBuf, timeout: Duration) -> Self {
+        Self {
+            requests_dir,
+            responses_dir,
+            timeout,
+        }
+    }
+
+    pub fn from_env() -> Result<Self, SftRuntimeError> {
+        Ok(Self {
+            requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
+            responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
+            timeout: Duration::from_secs(5),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PytorchSftTrainerBackend {
+    assets: NativeTrainerAssets,
+    config: NativeTrainerConfig,
+    control_plane: TrainerWorkerControlPlane,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +276,45 @@ pub struct NativeSftTrainerBackend {
     config: NativeTrainerConfig,
     datasets: HashMap<PathBuf, Vec<NativeTrainingSample>>,
     sessions: HashMap<String, ActiveSessionState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftStartPayload {
+    trainer_kind: String,
+    request: BackendStartRequest,
+    assets: NativeTrainerAssets,
+    config: NativeTrainerConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftRestorePayload {
+    trainer_kind: String,
+    checkpoint: LearnerCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftMicroBatchPayload {
+    trainer_kind: String,
+    slice: MicroBatchSlice,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftFinishPayload {
+    trainer_kind: String,
+    window_id: String,
+    optimizer_step: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftCheckpointPayload {
+    trainer_kind: String,
+    checkpoint: LearnerCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchSftExportPayload {
+    trainer_kind: String,
+    export: ExportArtifact,
 }
 
 impl NativeSftTrainerBackend {
@@ -693,6 +767,185 @@ impl NativeSftTrainerBackend {
     }
 }
 
+impl PytorchSftTrainerBackend {
+    pub fn new(
+        assets: NativeTrainerAssets,
+        config: NativeTrainerConfig,
+        control_plane: TrainerWorkerControlPlane,
+    ) -> Result<Self, SftRuntimeError> {
+        NativeSftTrainerBackend::new(assets.clone(), config.clone())?;
+        fs::create_dir_all(&control_plane.requests_dir).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.responses_dir).map_err(io_error)?;
+        Ok(Self {
+            assets,
+            config,
+            control_plane,
+        })
+    }
+
+    pub fn from_env(
+        assets: NativeTrainerAssets,
+        config: NativeTrainerConfig,
+    ) -> Result<Self, SftRuntimeError> {
+        Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
+    }
+
+    fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: TrainerWorkerRpcMethod,
+        session_id: Option<&str>,
+        payload: &T,
+    ) -> Result<R, SftRuntimeError> {
+        let request_id = next_request_id();
+        let request_path = self
+            .control_plane
+            .requests_dir
+            .join(format!("{request_id}.json"));
+        let response_path = self
+            .control_plane
+            .responses_dir
+            .join(format!("{request_id}.json"));
+        if response_path.exists() {
+            fs::remove_file(&response_path).map_err(io_error)?;
+        }
+        let request = TrainerWorkerRpcRequest {
+            request_id: request_id.clone(),
+            session_id: session_id.map(ToOwned::to_owned),
+            method,
+            payload: serde_json::to_value(payload).map_err(json_error)?,
+        };
+        write_json(request_path, &request)?;
+
+        let deadline = std::time::Instant::now() + self.control_plane.timeout;
+        while std::time::Instant::now() < deadline {
+            if response_path.exists() {
+                let response: TrainerWorkerRpcResponse =
+                    serde_json::from_str(&fs::read_to_string(&response_path).map_err(io_error)?)
+                        .map_err(json_error)?;
+                if !response.success {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "trainer worker request failed".to_string());
+                    return Err(SftRuntimeError::Backend(message));
+                }
+                let payload = response.payload.ok_or_else(|| {
+                    SftRuntimeError::Backend("trainer worker response payload missing".to_string())
+                })?;
+                return serde_json::from_value(payload).map_err(json_error);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        Err(SftRuntimeError::Backend(format!(
+            "trainer worker request timed out after {:?}",
+            self.control_plane.timeout
+        )))
+    }
+}
+
+impl LocalTrainerBackend for PytorchSftTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        "pytorch_sft"
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, SftRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::StartSession,
+            None,
+            &PytorchSftStartPayload {
+                trainer_kind: "sft".to_string(),
+                request: request.clone(),
+                assets: self.assets.clone(),
+                config: self.config.clone(),
+            },
+        )
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::RestoreCheckpoint,
+            Some(&session.session_id),
+            &PytorchSftRestorePayload {
+                trainer_kind: "sft".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn run_micro_batch(
+        &mut self,
+        session: &BackendSession,
+        slice: &MicroBatchSlice,
+    ) -> Result<BackendMicroBatchResult, SftRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::RunMicroBatch,
+            Some(&session.session_id),
+            &PytorchSftMicroBatchPayload {
+                trainer_kind: "sft".to_string(),
+                slice: slice.clone(),
+            },
+        )
+    }
+
+    fn finish_optimizer_step(
+        &mut self,
+        session: &BackendSession,
+        window_id: &str,
+        optimizer_step: u64,
+    ) -> Result<BackendUpdateResult, SftRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::FinishOptimizerStep,
+            Some(&session.session_id),
+            &PytorchSftFinishPayload {
+                trainer_kind: "sft".to_string(),
+                window_id: window_id.to_string(),
+                optimizer_step,
+            },
+        )
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::WriteCheckpoint,
+            Some(&session.session_id),
+            &PytorchSftCheckpointPayload {
+                trainer_kind: "sft".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn publish_export(
+        &mut self,
+        session: &BackendSession,
+        export: &ExportArtifact,
+    ) -> Result<(), SftRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::PublishExport,
+            Some(&session.session_id),
+            &PytorchSftExportPayload {
+                trainer_kind: "sft".to_string(),
+                export: export.clone(),
+            },
+        )?;
+        Ok(())
+    }
+}
+
 fn empty_gradients_for_state(vocab_size: usize, state: &TrainerState) -> GradientAccumulator {
     match state.update_mode {
         LearnerUpdateMode::Adapter => {
@@ -1006,4 +1259,18 @@ fn json_error(error: serde_json::Error) -> SftRuntimeError {
 
 fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), SftRuntimeError> {
     fs::write(path, serde_json::to_vec_pretty(value).map_err(json_error)?).map_err(io_error)
+}
+
+fn env_required(name: &str) -> Result<String, SftRuntimeError> {
+    std::env::var(name).map_err(|_| {
+        SftRuntimeError::Backend(format!("missing required environment variable {name}"))
+    })
+}
+
+fn next_request_id() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("sft-{nonce}")
 }

@@ -55,7 +55,7 @@ pub struct SftRuntimeConfig {
     pub export_policy: ExportPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchWindow {
     pub window_id: String,
     pub dataset_shard_id: String,
@@ -73,7 +73,7 @@ impl BatchWindow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MicroBatchSlice {
     pub window_id: String,
     pub dataset_shard_id: String,
@@ -85,7 +85,7 @@ pub struct MicroBatchSlice {
     pub optimizer_step: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearnerCheckpoint {
     pub record: CheckpointRecord,
     pub publication: CheckpointPublicationRecord,
@@ -102,7 +102,7 @@ pub struct LearnerCheckpoint {
     pub backend_state_reference: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportArtifact {
     pub publication_id: String,
     pub artifact_id: String,
@@ -117,7 +117,7 @@ pub struct ExportArtifact {
     pub publication_assets: Vec<HuggingFaceAsset>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuntimeMetrics {
     pub optimizer_steps_completed: u64,
     pub micro_batches_completed: u64,
@@ -127,7 +127,7 @@ pub struct RuntimeMetrics {
     pub restarts: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SftRunReport {
     pub job_id: String,
     pub workload_kind: WorkloadKind,
@@ -139,7 +139,7 @@ pub struct SftRunReport {
     pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeIdentity {
     pub job: TrainingJob,
     pub assignment: RoleAssignment,
