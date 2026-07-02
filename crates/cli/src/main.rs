@@ -7,8 +7,9 @@ use cli::{
     render_doctor, render_evals, render_event_history, render_job_scheduler_status,
     render_job_status, render_networks, render_observability_manifest, render_planner_status,
     render_recovery, render_release_readiness, render_replays, render_role_assignment,
-    render_role_health, render_scheduler_status, render_topology, render_training_job,
-    render_verification_runs, render_worker_log_status, render_worker_runtime_status,
+    render_role_health, render_rollout_live_readiness, render_scheduler_status,
+    render_topology, render_training_job, render_verification_runs, render_worker_log_status,
+    render_worker_runtime_status,
     AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot, ItemList, OutputFormat,
     RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
 };
@@ -18,8 +19,9 @@ use shared::{
     canonical_scenario_matrix, evaluate_release_readiness, CheckpointRecord, EvaluationResult,
     JobSchedulerStatusResponse, ListNetworksResponse, NetworkSchedulerStatusResponse,
     PlannerWorkloadResponse, ReplayTrace, RoleAssignment, RoleKind, SubmitWorkRequest,
-    TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
-    WorkSessionMetadata, WorkerLogStatusResponse, WorkerRuntimeStatusResponse, WorkloadKind,
+    TopologyResponse, TrainerWorkerHealth, TrainingJob, VerificationRunRecord,
+    WorkJobStatusResponse, WorkSessionMetadata, WorkerLogStatusResponse,
+    WorkerRuntimeStatusResponse, WorkloadKind,
 };
 use worker::{read_persisted_worker_logs, read_persisted_worker_runtime_status, RuntimeHome};
 
@@ -183,6 +185,15 @@ enum VerifySubcommand {
         #[arg(long)]
         workload: Option<CliWorkloadKind>,
         #[arg(long, default_value = "cli-release-gate")]
+        report_id: String,
+        #[arg(long, default_value = "2026-07-02T00:00:00Z")]
+        generated_at: String,
+    },
+    RolloutLiveGate {
+        runs: PathBuf,
+        #[arg(long)]
+        health: PathBuf,
+        #[arg(long, default_value = "cli-rollout-live-gate")]
         report_id: String,
         #[arg(long, default_value = "2026-07-02T00:00:00Z")]
         generated_at: String,
@@ -404,6 +415,27 @@ fn run() -> Result<()> {
                     generated_at,
                 );
                 render_release_readiness(&report, format)?
+            }
+            VerifySubcommand::RolloutLiveGate {
+                runs,
+                health,
+                report_id,
+                generated_at,
+            } => {
+                let payload: ItemList<VerificationRunRecord> = load_json(&runs)?;
+                let health_payload: TrainerWorkerHealth = load_json(&health)?;
+                let matrix = canonical_scenario_matrix();
+                let policy = canonical_release_readiness_policy();
+                let verification = evaluate_release_readiness(
+                    &policy,
+                    &matrix,
+                    &payload.into_items(),
+                    Some(WorkloadKind::RlRollout),
+                    report_id,
+                    generated_at,
+                );
+                let report = cli::evaluate_rollout_live_readiness(health_payload, verification);
+                render_rollout_live_readiness(&report, format)?
             }
         },
         Command::Status(command) => match command.command {

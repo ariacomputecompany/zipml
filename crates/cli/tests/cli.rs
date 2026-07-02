@@ -874,6 +874,113 @@ fn fixture_verification_runs() -> serde_json::Value {
     .expect("deserialize verification runs fixture")
 }
 
+fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Value {
+    json!({
+      "worker_id": "worker-rollout-1",
+      "backend": "pytorch_worker",
+      "runtime_family": "rollout",
+      "framework": "pytorch",
+      "runtime_manager": "uv",
+      "protocol": "zipml_trainer_worker_v1",
+      "runtime_generation": "runtime-gen-1",
+      "worker_version": "0.1.0",
+      "status": "ready",
+      "torch_version": "2.6.0",
+      "cuda_available": true,
+      "execution": {
+        "mode": mode,
+        "synthetic": synthetic,
+        "device_kind": "cuda",
+        "device_id": "actor-1",
+        "precision": "bf16",
+        "active_weight_version_label": "weights-42",
+        "failure_mode": null,
+        "asset_validation": {
+          "validated": true,
+          "manifest_identity": "manifest-rollout-v1",
+          "failure_mode": null
+        }
+      },
+      "rollout_runtime": {
+        "binding": {
+          "binding_id": "binding-actor-1",
+          "tokenizer_id": "tok-1",
+          "runtime_family": "pytorch-rollout"
+        },
+        "execution_surface": {
+          "mode": mode,
+          "synthetic": synthetic,
+          "device_kind": "cuda",
+          "device_id": "actor-1",
+          "precision": "bf16",
+          "active_weight_version_label": "weights-42",
+          "failure_mode": null,
+          "asset_validation": {
+            "validated": true,
+            "manifest_identity": "manifest-rollout-v1",
+            "failure_mode": null
+          }
+        },
+        "memory_regions": [{
+          "region": "weights",
+          "resident": true,
+          "bytes_reserved": 4096
+        }]
+      }
+    })
+}
+
+fn fixture_rollout_live_gate_runs() -> serde_json::Value {
+    let scenarios = [
+        ("environment-vector-fanout", 18, 1_200u32, Some(25u32)),
+        ("rollout-throughput", 18, 700u32, Some(35u32)),
+        ("agent-tool-loop", 41, 4u32, None),
+        ("transport-class-governance", 12, 400u32, None),
+    ];
+    let mut items = Vec::new();
+    for (scenario_id, seed, rollout_items_per_second, soak_minutes) in scenarios {
+        let trace_path = format!("artifacts/fozzy/{scenario_id}.trace.fozzy");
+        let metrics = if let Some(soak_duration_minutes) = soak_minutes {
+            json!({
+              "rollout_items_per_second": rollout_items_per_second,
+              "recovery_time_ms": 1000,
+              "soak_duration_minutes": soak_duration_minutes,
+              "restart_events": 0,
+              "failed_runs": 0
+            })
+        } else {
+            json!({
+              "rollout_items_per_second": rollout_items_per_second,
+              "recovery_time_ms": 1000
+            })
+        };
+        for (suffix, runner_kind, trace_record_path) in [
+            ("doctor", "fozzy_doctor", None),
+            ("test", "fozzy_test", None),
+            ("run", "fozzy_run", Some(trace_path.clone())),
+            ("verify", "fozzy_trace_verify", None),
+            ("replay", "fozzy_replay", None),
+            ("ci", "fozzy_ci", None),
+        ] {
+            items.push(json!({
+              "run_id": format!("{scenario_id}-{suffix}"),
+              "scenario_id": scenario_id,
+              "workload_kind": "rl_rollout",
+              "runner_kind": runner_kind,
+              "status": "passing",
+              "deterministic_seed": seed,
+              "provider_shape": "mixed_provider",
+              "host_backed": true,
+              "trace_record_path": trace_record_path,
+              "metrics": metrics.clone(),
+              "started_at": "2026-07-02T00:00:00Z",
+              "completed_at": "2026-07-02T00:01:00Z"
+            }));
+        }
+    }
+    json!({ "items": items })
+}
+
 #[test]
 fn device_topology_renders_text() {
     let temp = TempDir::new().unwrap();
@@ -1205,6 +1312,63 @@ fn release_gate_blocks_when_worker_supervisor_runs_are_missing() {
         .success()
         .stdout(predicate::str::contains("\"status\": \"blocked\""))
         .stdout(predicate::str::contains("worker-supervisor-runtime"));
+}
+
+#[test]
+fn rollout_live_gate_blocks_synthetic_execution_backend() {
+    let temp = TempDir::new().unwrap();
+    let runs_path = write_json(&temp, "verification-runs.json", fixture_verification_runs());
+    let health_path = write_json(
+        &temp,
+        "rollout-health.json",
+        fixture_rollout_worker_health("test_fixture", true),
+    );
+
+    bin()
+        .args([
+            "--format",
+            "json",
+            "verify",
+            "rollout-live-gate",
+            "--health",
+        ])
+        .arg(health_path)
+        .arg(runs_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"ready\": false"))
+        .stdout(predicate::str::contains("synthetic execution backend"))
+        .stdout(predicate::str::contains("execution mode must be live"));
+}
+
+#[test]
+fn rollout_live_gate_passes_when_runtime_and_verification_are_ready() {
+    let temp = TempDir::new().unwrap();
+    let runs_path = write_json(
+        &temp,
+        "verification-runs.json",
+        fixture_rollout_live_gate_runs(),
+    );
+    let health_path = write_json(
+        &temp,
+        "rollout-health.json",
+        fixture_rollout_worker_health("live", false),
+    );
+
+    bin()
+        .args([
+            "--format",
+            "json",
+            "verify",
+            "rollout-live-gate",
+            "--health",
+        ])
+        .arg(health_path)
+        .arg(runs_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"ready\": true"))
+        .stdout(predicate::str::contains("\"status\": \"passing\""));
 }
 
 #[test]

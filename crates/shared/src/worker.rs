@@ -432,6 +432,33 @@ pub struct TrainerWorkerBootstrapRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerAssetValidation {
+    pub validated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerExecutionSurface {
+    pub mode: String,
+    pub synthetic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_validation: Option<TrainerWorkerAssetValidation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrainerWorkerHealth {
     pub worker_id: String,
     pub backend: ExternalTrainerBackend,
@@ -442,6 +469,14 @@ pub struct TrainerWorkerHealth {
     pub runtime_generation: String,
     pub worker_version: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torch_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuda_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<TrainerWorkerExecutionSurface>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_runtime: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

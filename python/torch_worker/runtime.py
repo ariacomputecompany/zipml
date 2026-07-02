@@ -97,6 +97,8 @@ class TrainerWorkerRuntime:
         status = "ready"
         resolved_torch_version = None
         resolved_cuda_available = False
+        execution_payload: JsonDict | None = None
+        rollout_runtime_payload: JsonDict | None = None
         if torch_is_available():
             resolved_torch_version = torch_version()
             resolved_cuda_available = cuda_available()
@@ -118,8 +120,17 @@ class TrainerWorkerRuntime:
         if self.runtime_family == "rollout":
             session_id = self.current_session_id()
             if session_id is not None and session_id in self.rollout_sessions:
-                rollout_state = self.rollout.inspect_runtime(session_id)
-                payload["rollout_runtime"] = rollout_state
+                rollout_runtime_payload = self.rollout.inspect_runtime(session_id)
+                execution_payload = dict(
+                    cast(
+                        JsonDict,
+                        rollout_runtime_payload.get("execution_surface") or {},
+                    )
+                )
+        if execution_payload is not None:
+            payload["execution"] = execution_payload
+        if rollout_runtime_payload is not None:
+            payload["rollout_runtime"] = rollout_runtime_payload
         atomic_json_write(self.paths.health_path, payload)
         return payload
 

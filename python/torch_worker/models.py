@@ -51,6 +51,27 @@ def _default_rollout_scheduler() -> JsonDict:
     }
 
 
+def _default_rollout_asset_validation() -> JsonDict:
+    return {
+        "validated": False,
+        "manifest_identity": None,
+        "failure_mode": "asset_manifest_missing",
+    }
+
+
+def _default_rollout_execution_surface() -> JsonDict:
+    return {
+        "mode": "unknown",
+        "synthetic": True,
+        "device_kind": None,
+        "device_id": None,
+        "precision": None,
+        "active_weight_version_label": None,
+        "failure_mode": None,
+        "asset_validation": _default_rollout_asset_validation(),
+    }
+
+
 def _default_preference_params() -> list[float]:
     return [1.0, 0.0, 0.0]
 
@@ -527,6 +548,7 @@ class RolloutSessionState:
     draining: bool = False
     scheduler: JsonDict = field(default_factory=_default_rollout_scheduler)
     last_schedule: JsonDict = field(default_factory=_empty_json_dict)
+    execution_surface: JsonDict = field(default_factory=_default_rollout_execution_surface)
 
     def to_json(self) -> JsonDict:
         return {
@@ -550,6 +572,7 @@ class RolloutSessionState:
             "draining": self.draining,
             "scheduler": dict(self.scheduler),
             "last_schedule": dict(self.last_schedule),
+            "execution_surface": dict(self.execution_surface),
             "recovery_contract": {
                 "inflight_generation_resumable": False,
                 "preserved_state": [
@@ -602,6 +625,9 @@ class RolloutSessionState:
             draining=bool(payload.get("draining", False)),
             scheduler=dict(payload.get("scheduler") or _default_rollout_scheduler()),
             last_schedule=dict(payload.get("last_schedule") or {}),
+            execution_surface=dict(
+                payload.get("execution_surface") or _default_rollout_execution_surface()
+            ),
         )
 
 

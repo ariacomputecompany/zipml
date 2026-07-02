@@ -712,12 +712,16 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "config": {
                                 "actor_device_id": "actor-1",
                                 "actor_mode": "training",
+                                "precision_recipe": "bf16",
                                 "tokens_per_second": 1500,
                                 "fixed_overhead_ms_per_batch": 15,
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {"framework": "pytorch_test_fixture"},
+                        "assets": {
+                            "framework": "pytorch_test_fixture",
+                            "manifest": {"revision_identity": "manifest-rollout-v1"},
+                        },
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
@@ -1134,6 +1138,15 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(inspect["success"])
             self.assertEqual(inspect["payload"]["lifecycle_state"], "ready")
+            self.assertEqual(
+                inspect["payload"]["execution_surface"]["asset_validation"][
+                    "manifest_identity"
+                ],
+                "manifest-rollout-v1",
+            )
+            self.assertEqual(
+                inspect["payload"]["execution_surface"]["precision"], "bf16"
+            )
 
             generate = runtime.handle_request(
                 {
@@ -1276,6 +1289,33 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 inspect_after_generate["payload"]["last_schedule"]["scheduled_batch_sizes"],
                 [2],
             )
+            self.assertEqual(
+                inspect_after_generate["payload"]["execution_surface"][
+                    "active_weight_version_label"
+                ],
+                "weights-7",
+            )
+
+            health = runtime.handle_request(
+                {
+                    "request_id": "req-health-post-generate",
+                    "method": "health_check",
+                    "payload": {},
+                }
+            )
+            self.assertTrue(health["success"])
+            self.assertEqual(health["payload"]["execution"]["mode"], "test_fixture")
+            self.assertTrue(health["payload"]["execution"]["synthetic"])
+            self.assertEqual(health["payload"]["execution"]["precision"], "bf16")
+            self.assertEqual(
+                health["payload"]["execution"]["asset_validation"]["manifest_identity"],
+                "manifest-rollout-v1",
+            )
+            self.assertEqual(
+                health["payload"]["execution"]["active_weight_version_label"],
+                "weights-7",
+            )
+            self.assertIn("rollout_runtime", health["payload"])
 
             reward = runtime.handle_request(
                 {
@@ -1373,6 +1413,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "config": {
                                 "actor_device_id": "actor-1",
                                 "actor_mode": "training",
+                                "precision_recipe": "bf16",
                                 "tokens_per_second": 1500,
                                 "fixed_overhead_ms_per_batch": 15,
                                 "max_batch_size": 2,
@@ -1382,7 +1423,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {"framework": "pytorch_test_fixture"},
+                        "assets": {
+                            "framework": "pytorch_test_fixture",
+                            "manifest": {"revision_identity": "manifest-rollout-v2"},
+                        },
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }

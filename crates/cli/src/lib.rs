@@ -6,12 +6,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::{
-    EvaluationResult, FailoverDecision, ListNetworksResponse, NetworkSchedulerStatusResponse,
-    ObservabilityCoverageManifest, PendingStateTransferStatus, PlannerWorkloadResponse,
-    ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus, SubmitWorkRequest,
-    TopologyResponse, TrainerWorkerHealth, TrainerWorkerMetricsRecord, TrainerWorkerTerminalState,
-    TrainerWorkerTerminalStatus, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
-    WorkSessionMetadata, WorkerHeartbeat, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
+    EvaluationResult, FailoverDecision, GateEnforcement, GateStatus, ListNetworksResponse,
+    NetworkSchedulerStatusResponse, ObservabilityCoverageManifest, PendingStateTransferStatus,
+    PlannerWorkloadResponse, ReleaseReadinessReport, ReplayTrace, RoleAssignment,
+    RoleGroupStatus, SubmitWorkRequest, TopologyResponse, TrainerWorkerHealth,
+    TrainerWorkerMetricsRecord, TrainerWorkerTerminalState, TrainerWorkerTerminalStatus,
+    TrainingJob, VerificationRunRecord, WorkJobStatusResponse, WorkSessionMetadata,
+    WorkerHeartbeat, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -1081,6 +1082,68 @@ pub fn render_release_readiness(
     Ok(out)
 }
 
+pub fn render_rollout_live_readiness(
+    report: &RolloutLiveReadinessReport,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(report);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "rollout_live_readiness: ready={} worker={} status={} runtime_family={:?}",
+        report.ready,
+        report.runtime_health.worker_id,
+        report.runtime_health.status,
+        report.runtime_health.runtime_family
+    )?;
+    if let Some(execution) = &report.runtime_health.execution {
+        writeln!(
+            &mut out,
+            "execution: mode={} synthetic={} device_kind={} device_id={} precision={} active_weight_version_label={} failure_mode={}",
+            execution.mode,
+            execution.synthetic,
+            execution.device_kind.as_deref().unwrap_or("none"),
+            execution.device_id.as_deref().unwrap_or("none"),
+            execution.precision.as_deref().unwrap_or("none"),
+            execution
+                .active_weight_version_label
+                .as_deref()
+                .unwrap_or("none"),
+            execution.failure_mode.as_deref().unwrap_or("none")
+        )?;
+        if let Some(asset_validation) = &execution.asset_validation {
+            writeln!(
+                &mut out,
+                "asset_validation: validated={} manifest_identity={} failure_mode={}",
+                asset_validation.validated,
+                asset_validation
+                    .manifest_identity
+                    .as_deref()
+                    .unwrap_or("none"),
+                asset_validation.failure_mode.as_deref().unwrap_or("none")
+            )?;
+        }
+    }
+    writeln!(
+        &mut out,
+        "verification: status={:?} stage={:?} workload={}",
+        report.verification.status,
+        report.verification.release_stage,
+        report
+            .verification
+            .workload_kind
+            .map(|kind| format!("{kind:?}"))
+            .unwrap_or_else(|| "all".to_string())
+    )?;
+    for blocker in &report.blockers {
+        writeln!(&mut out, "- {}", blocker)?;
+    }
+    Ok(out)
+}
+
 pub fn render_doctor(snapshot: &DoctorSnapshot, format: OutputFormat) -> Result<(String, bool)> {
     let findings = doctor_findings(snapshot);
     if format.is_json() {
@@ -1278,6 +1341,15 @@ pub struct DoctorFindings {
     pub findings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutLiveReadinessReport {
+    pub ready: bool,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub runtime_health: TrainerWorkerHealth,
+    pub verification: ReleaseReadinessReport,
+}
+
 pub fn doctor_findings(snapshot: &DoctorSnapshot) -> DoctorFindings {
     let mut findings = Vec::new();
 
@@ -1354,6 +1426,134 @@ pub fn doctor_findings(snapshot: &DoctorSnapshot) -> DoctorFindings {
     DoctorFindings {
         ready: findings.is_empty(),
         findings,
+    }
+}
+
+pub fn evaluate_rollout_live_readiness(
+    runtime_health: TrainerWorkerHealth,
+    verification: ReleaseReadinessReport,
+) -> RolloutLiveReadinessReport {
+    let mut blockers = Vec::new();
+
+    if runtime_health.status != "ready" {
+        blockers.push(format!(
+            "worker health status must be ready, got {}",
+            runtime_health.status
+        ));
+    }
+    if runtime_health.runtime_family != shared::RuntimeFamily::Rollout {
+        blockers.push(format!(
+            "worker runtime_family must be rollout, got {:?}",
+            runtime_health.runtime_family
+        ));
+    }
+    if runtime_health.framework != shared::TrainerWorkerFramework::Pytorch {
+        blockers.push(format!(
+            "worker framework must be pytorch, got {:?}",
+            runtime_health.framework
+        ));
+    }
+
+    let execution = runtime_health.execution.as_ref();
+    match execution {
+        Some(execution) => {
+            if execution.mode != "live" {
+                blockers.push(format!(
+                    "execution mode must be live for the first v0 staged rollout, got {}",
+                    execution.mode
+                ));
+            }
+            if execution.synthetic {
+                blockers.push(
+                    "synthetic execution backend is not allowed for the first v0 staged rollout"
+                        .to_string(),
+                );
+            }
+            if execution.device_kind.as_deref().unwrap_or("").is_empty() {
+                blockers.push("execution device_kind must be visible to operators".to_string());
+            }
+            if execution.device_id.as_deref().unwrap_or("").is_empty() {
+                blockers.push("execution device_id must be visible to operators".to_string());
+            }
+            if execution.precision.as_deref().unwrap_or("").is_empty() {
+                blockers.push("execution precision must be visible to operators".to_string());
+            }
+            if execution
+                .active_weight_version_label
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+            {
+                blockers.push(
+                    "active_weight_version_label must be visible before the first v0 staged rollout"
+                        .to_string(),
+                );
+            }
+            if let Some(failure_mode) = execution.failure_mode.as_deref() {
+                if !failure_mode.is_empty() {
+                    blockers.push(format!(
+                        "execution surface reports failure_mode={failure_mode}"
+                    ));
+                }
+            }
+            match execution.asset_validation.as_ref() {
+                Some(asset_validation) => {
+                    if !asset_validation.validated {
+                        blockers.push("startup asset validation must pass".to_string());
+                    }
+                    if asset_validation
+                        .manifest_identity
+                        .as_deref()
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        blockers.push(
+                            "startup asset validation must expose manifest identity".to_string(),
+                        );
+                    }
+                    if let Some(failure_mode) = asset_validation.failure_mode.as_deref() {
+                        if !failure_mode.is_empty() {
+                            blockers.push(format!(
+                                "asset validation reports failure_mode={failure_mode}"
+                            ));
+                        }
+                    }
+                }
+                None => blockers.push(
+                    "startup asset validation must be present in worker health".to_string(),
+                ),
+            }
+        }
+        None => blockers.push(
+            "execution surface must be present in rollout worker health for the first v0 staged rollout"
+                .to_string(),
+        ),
+    }
+
+    if runtime_health.rollout_runtime.is_none() {
+        blockers.push("rollout runtime snapshot must be present in worker health".to_string());
+    }
+
+    if verification.status != GateStatus::Passing {
+        blockers.push(format!(
+            "release readiness verification must be passing, got {:?}",
+            verification.status
+        ));
+    }
+    for gate in &verification.gate_results {
+        if gate.enforcement == GateEnforcement::Required && gate.status != GateStatus::Passing {
+            blockers.push(format!(
+                "required gate {:?} is {:?}: {}",
+                gate.gate, gate.status, gate.detail
+            ));
+        }
+    }
+
+    RolloutLiveReadinessReport {
+        ready: blockers.is_empty(),
+        blockers,
+        runtime_health,
+        verification,
     }
 }
 

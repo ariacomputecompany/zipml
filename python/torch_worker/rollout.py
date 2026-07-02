@@ -34,6 +34,14 @@ def _coerce_int(payload: JsonDict, key: str, default: int) -> int:
     return default
 
 
+def _optional_string(payload: JsonDict, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    resolved = str(value).strip()
+    return resolved or None
+
+
 class RolloutBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
@@ -63,6 +71,7 @@ class RolloutBackend:
             "draining": state.draining,
             "scheduler": dict(state.scheduler),
             "last_schedule": dict(state.last_schedule),
+            "execution_surface": dict(state.execution_surface),
             "memory_regions": [
                 {
                     "region": region,
@@ -71,6 +80,38 @@ class RolloutBackend:
                 }
                 for region, region_state in state.memory_regions.items()
             ],
+        }
+
+    @staticmethod
+    def _manifest_identity(assets: JsonDict) -> str | None:
+        manifest = cast(JsonDict, assets.get("manifest") or {})
+        candidates = (
+            manifest.get("revision_identity"),
+            manifest.get("manifest_id"),
+            assets.get("model_version_id"),
+            assets.get("revision_identity"),
+        )
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            value = str(candidate).strip()
+            if value:
+                return value
+        return None
+
+    @classmethod
+    def _validate_assets(cls, assets: JsonDict) -> JsonDict:
+        manifest_identity = cls._manifest_identity(assets)
+        if manifest_identity is None:
+            return {
+                "validated": False,
+                "manifest_identity": None,
+                "failure_mode": "asset_manifest_missing",
+            }
+        return {
+            "validated": True,
+            "manifest_identity": manifest_identity,
+            "failure_mode": None,
         }
 
     def release_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
@@ -137,6 +178,23 @@ class RolloutBackend:
             "tokenizer_id": tokenizer_id,
             "runtime_family": "pytorch-rollout-test-fixture",
         }
+        precision = (
+            _optional_string(config, "precision")
+            or _optional_string(config, "precision_recipe")
+            or _optional_string(payload.assets, "precision")
+        )
+        asset_validation = self._validate_assets(payload.assets)
+        device_kind = "cuda" if torch_is_available() and cuda_available() else "cpu"
+        execution_surface = {
+            "mode": "test_fixture",
+            "synthetic": True,
+            "device_kind": device_kind,
+            "device_id": actor_device_id,
+            "precision": precision,
+            "active_weight_version_label": None,
+            "failure_mode": asset_validation.get("failure_mode"),
+            "asset_validation": asset_validation,
+        }
         state = RolloutSessionState(
             session=session,
             assets=dict(payload.assets),
@@ -155,6 +213,7 @@ class RolloutBackend:
                 0, _coerce_int(config, "overlap_factor_micros", 0)
             ),
         }
+        state.execution_surface = execution_surface
         self._set_region_resident(state, "weights", False)
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
@@ -173,6 +232,10 @@ class RolloutBackend:
         state.active_policy = publication
         state.active_routing = dict(payload.routing)
         state.active_weight_version_label = publication.get("weight_version_label")
+        state.execution_surface["active_weight_version_label"] = (
+            state.active_weight_version_label
+        )
+        state.execution_surface["failure_mode"] = None
         state.session.model_ref = publication.get("model_version_id")
         state.lifecycle_state = "ready"
         self._set_region_resident(state, "weights", True)
@@ -189,6 +252,9 @@ class RolloutBackend:
         state = self.require_session(session_id)
         request = dict(payload.request)
         state.active_weight_version_label = str(request["target_weight_version_label"])
+        state.execution_surface["active_weight_version_label"] = (
+            state.active_weight_version_label
+        )
         flush_cache = bool(request.get("policy", {}).get("flush_cache", False))
         recapture_execution_graph = bool(
             request.get("policy", {}).get("recapture_execution_graph", False)
