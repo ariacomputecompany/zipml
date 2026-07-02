@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::connectivity::WorkSchedulingPolicy;
+use crate::failover::StaleWorkAction;
 use crate::lifecycle::ClaimWorkAssignmentRequest;
 use crate::runtime::{RoleKind, RuntimeMode, WorkClaimMode, WorkloadKind};
 
@@ -272,6 +273,8 @@ pub struct SchedulerAssignmentState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_epoch: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_on_device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred_device_id: Option<String>,
@@ -370,6 +373,8 @@ pub struct SchedulerEventEmission {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub event_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_work_action: Option<StaleWorkAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub created_at: String,
@@ -582,6 +587,7 @@ pub fn schedule_claim(
                 job_id: Some(assignment.candidate.job_id.clone()),
                 session_id: Some(assignment.candidate.session_id.clone()),
                 event_kind: "assignment_selected".to_string(),
+                stale_work_action: None,
                 detail: Some(format!(
                     "{} selected for {}",
                     assignment.candidate.assignment_id, worker.device_id
@@ -628,81 +634,76 @@ pub fn reconcile_assignments(
     for assignment in assignments {
         let mut next = assignment.clone();
 
-        if let Some(device_id) = assignment.leased_to_device_id.as_deref() {
-            match worker_by_device.get(device_id) {
+        if assignment_lease_expired(assignment, observed_at) {
+            reclaim_assignment(
+                network_id,
+                observed_at,
+                &mut next,
+                &mut telemetry,
+                &mut events,
+                "assignment_requeued_after_lease_expiry",
+                Some(StaleWorkAction::ReleaseLease),
+                "lease expired before assignment was acknowledged".to_string(),
+            );
+        }
+
+        if let Some(device_id) = next.leased_to_device_id.clone() {
+            match worker_by_device.get(device_id.as_str()) {
                 Some(worker) if worker.online => {
-                    if assignment.lease_epoch != Some(worker.restart_epoch) {
-                        next.leased_to_device_id = None;
-                        next.lease_epoch = None;
-                        next.candidate.status = "queued".to_string();
-                        telemetry.requeued_after_restart += 1;
-                        events.push(SchedulerEventEmission {
-                            network_id: network_id.to_string(),
-                            job_id: Some(next.candidate.job_id.clone()),
-                            session_id: Some(next.candidate.session_id.clone()),
-                            event_kind: "assignment_requeued_after_restart".to_string(),
-                            detail: Some(format!(
-                                "{} restarted before claim completion",
-                                worker.device_id
-                            )),
-                            created_at: observed_at.to_string(),
-                        });
+                    if next.lease_epoch != Some(worker.restart_epoch) {
+                        reclaim_assignment(
+                            network_id,
+                            observed_at,
+                            &mut next,
+                            &mut telemetry,
+                            &mut events,
+                            "assignment_requeued_after_restart",
+                            Some(StaleWorkAction::ReleaseLease),
+                            format!("{} restarted before claim completion", worker.device_id),
+                        );
                     }
                 }
                 _ => {
-                    next.leased_to_device_id = None;
-                    next.lease_epoch = None;
-                    next.active_on_device_id = None;
-                    next.candidate.status = "queued".to_string();
-                    telemetry.requeued_after_loss += 1;
-                    events.push(SchedulerEventEmission {
-                        network_id: network_id.to_string(),
-                        job_id: Some(next.candidate.job_id.clone()),
-                        session_id: Some(next.candidate.session_id.clone()),
-                        event_kind: "assignment_requeued_after_loss".to_string(),
-                        detail: Some(format!("{} lost during lease", device_id)),
-                        created_at: observed_at.to_string(),
-                    });
+                    reclaim_assignment(
+                        network_id,
+                        observed_at,
+                        &mut next,
+                        &mut telemetry,
+                        &mut events,
+                        "assignment_requeued_after_loss",
+                        Some(StaleWorkAction::ReleaseLease),
+                        format!("{} lost during lease", device_id),
+                    );
                 }
             }
         }
 
-        if let Some(device_id) = assignment.active_on_device_id.as_deref() {
-            match worker_by_device.get(device_id) {
-                Some(worker)
-                    if worker.online && assignment.lease_epoch == Some(worker.restart_epoch) => {}
+        if let Some(device_id) = next.active_on_device_id.clone() {
+            match worker_by_device.get(device_id.as_str()) {
+                Some(worker) if worker.online && next.lease_epoch == Some(worker.restart_epoch) => {}
                 Some(worker) if worker.online => {
-                    next.active_on_device_id = None;
-                    next.leased_to_device_id = None;
-                    next.lease_epoch = None;
-                    next.candidate.status = "queued".to_string();
-                    telemetry.requeued_after_restart += 1;
-                    events.push(SchedulerEventEmission {
-                        network_id: network_id.to_string(),
-                        job_id: Some(next.candidate.job_id.clone()),
-                        session_id: Some(next.candidate.session_id.clone()),
-                        event_kind: "assignment_requeued_after_active_restart".to_string(),
-                        detail: Some(format!(
-                            "{} restarted while assignment was active",
-                            worker.device_id
-                        )),
-                        created_at: observed_at.to_string(),
-                    });
+                    reclaim_assignment(
+                        network_id,
+                        observed_at,
+                        &mut next,
+                        &mut telemetry,
+                        &mut events,
+                        "assignment_requeued_after_active_restart",
+                        Some(StaleWorkAction::RequeueSegment),
+                        format!("{} restarted while assignment was active", worker.device_id),
+                    );
                 }
                 _ => {
-                    next.active_on_device_id = None;
-                    next.leased_to_device_id = None;
-                    next.lease_epoch = None;
-                    next.candidate.status = "queued".to_string();
-                    telemetry.requeued_after_loss += 1;
-                    events.push(SchedulerEventEmission {
-                        network_id: network_id.to_string(),
-                        job_id: Some(next.candidate.job_id.clone()),
-                        session_id: Some(next.candidate.session_id.clone()),
-                        event_kind: "assignment_requeued_after_active_loss".to_string(),
-                        detail: Some(format!("{} lost while assignment was active", device_id)),
-                        created_at: observed_at.to_string(),
-                    });
+                    reclaim_assignment(
+                        network_id,
+                        observed_at,
+                        &mut next,
+                        &mut telemetry,
+                        &mut events,
+                        "assignment_requeued_after_active_loss",
+                        Some(StaleWorkAction::RequeueSegment),
+                        format!("{} lost while assignment was active", device_id),
+                    );
                 }
             }
         }
@@ -722,6 +723,49 @@ pub fn reconcile_assignments(
         telemetry,
         events,
     }
+}
+
+fn assignment_lease_expired(assignment: &SchedulerAssignmentState, observed_at: &str) -> bool {
+    assignment
+        .lease_expires_at
+        .as_deref()
+        .map(|lease_expires_at| lease_expires_at <= observed_at)
+        .unwrap_or(false)
+        && assignment.leased_to_device_id.is_some()
+        && assignment.active_on_device_id.is_none()
+}
+
+fn reclaim_assignment(
+    network_id: &str,
+    observed_at: &str,
+    assignment: &mut SchedulerAssignmentState,
+    telemetry: &mut SchedulerTelemetry,
+    events: &mut Vec<SchedulerEventEmission>,
+    event_kind: &str,
+    stale_work_action: Option<StaleWorkAction>,
+    detail: String,
+) {
+    assignment.active_on_device_id = None;
+    assignment.leased_to_device_id = None;
+    assignment.lease_epoch = None;
+    assignment.lease_expires_at = None;
+    assignment.candidate.status = "queued".to_string();
+
+    if event_kind.contains("restart") {
+        telemetry.requeued_after_restart += 1;
+    } else {
+        telemetry.requeued_after_loss += 1;
+    }
+
+    events.push(SchedulerEventEmission {
+        network_id: network_id.to_string(),
+        job_id: Some(assignment.candidate.job_id.clone()),
+        session_id: Some(assignment.candidate.session_id.clone()),
+        event_kind: event_kind.to_string(),
+        stale_work_action,
+        detail: Some(detail),
+        created_at: observed_at.to_string(),
+    });
 }
 
 fn blocked_reason_for_assignment(
@@ -992,6 +1036,7 @@ mod tests {
             topology_ready: true,
             leased_to_device_id: None,
             lease_epoch: None,
+            lease_expires_at: None,
             active_on_device_id: None,
             preferred_device_id: None,
             eligible_device_ids: Vec::new(),
@@ -1186,6 +1231,57 @@ mod tests {
             .events
             .iter()
             .any(|event| event.event_kind == "assignment_requeued_after_active_restart"));
+        assert!(reconciliation.events.iter().any(|event| {
+            event.event_kind == "assignment_requeued_after_loss"
+                && event.stale_work_action == Some(StaleWorkAction::ReleaseLease)
+        }));
+        assert!(reconciliation.events.iter().any(|event| {
+            event.event_kind == "assignment_requeued_after_active_restart"
+                && event.stale_work_action == Some(StaleWorkAction::RequeueSegment)
+        }));
+    }
+
+    #[test]
+    fn reconciliation_reclaims_expired_leases_for_reassignment() {
+        let worker = worker(
+            "worker-1",
+            "pool-a",
+            vec![RoleKind::Learner],
+            vec!["model-a"],
+        );
+        let mut expired_assignment = assignment(
+            "assign-expired",
+            "job-expired",
+            "session-expired",
+            "submitter-a",
+            "pool-a",
+            RoleKind::Learner,
+            WorkloadKind::Sft,
+            "model-a",
+            "2026-07-01T10:00:00Z",
+        );
+        expired_assignment.leased_to_device_id = Some("worker-1".to_string());
+        expired_assignment.lease_epoch = Some(7);
+        expired_assignment.lease_expires_at = Some("2026-07-01T12:04:59Z".to_string());
+        expired_assignment.candidate.status = "leased".to_string();
+
+        let reconciliation = reconcile_assignments(
+            "net-1",
+            "2026-07-01T12:05:00Z",
+            &[worker],
+            &[expired_assignment],
+        );
+
+        assert_eq!(reconciliation.telemetry.requeued_after_loss, 1);
+        assert_eq!(reconciliation.telemetry.requeued_after_restart, 0);
+        assert_eq!(reconciliation.telemetry.runnable_assignments, 1);
+        assert_eq!(reconciliation.assignments[0].candidate.status, "queued");
+        assert!(reconciliation.assignments[0].leased_to_device_id.is_none());
+        assert!(reconciliation.assignments[0].lease_expires_at.is_none());
+        assert!(reconciliation.events.iter().any(|event| {
+            event.event_kind == "assignment_requeued_after_lease_expiry"
+                && event.stale_work_action == Some(StaleWorkAction::ReleaseLease)
+        }));
     }
 
     #[test]

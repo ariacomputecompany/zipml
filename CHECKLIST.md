@@ -111,24 +111,6 @@ Boundary:
 - this engineer owns environment execution, not policy learning or checkpoint
   lineage
 
-## Engineer 13: Recovery And Failover Lead
-
-Own runtime recovery and failover semantics across all workload families. Define
- restart behavior, stale work cleanup, partial replay continuation, learner
- resume boundaries, and checkpoint fallback rules. Every recovery action must be
- explicit, durable, bounded, and operator-visible. No “just retry” logic with
- hidden loops. Deliver production recovery behavior with tests for every major
- role loss.
-
-Checklist:
-
-- wire stale work reclamation and reassignment into scheduler execution paths
-
-Boundary:
-
-- this engineer owns failover semantics, not planner topology formation or
-  transport internals
-
 ## Engineer 14: Dataset And Replay Lead
 
 Own dataset ingestion, dataset shard lifecycle, replay stores, trace indexing,
