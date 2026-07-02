@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeAlias
@@ -8,6 +9,23 @@ from typing import Any, TypeAlias
 from .common import optional_env, required_env
 
 JsonDict: TypeAlias = dict[str, Any]
+TensorizeFn: TypeAlias = Callable[[Any], Any]
+
+
+def _empty_json_dict() -> JsonDict:
+    return {}
+
+
+def _empty_dataset_cache() -> dict[Path, list[dict[str, str]]]:
+    return {}
+
+
+def _empty_checkpoint_registry() -> dict[str, JsonDict]:
+    return {}
+
+
+def _empty_string_list() -> list[str]:
+    return []
 
 
 @dataclass(slots=True)
@@ -23,7 +41,7 @@ class WorkerPaths:
     checkpoints_dir: Path
 
     @classmethod
-    def from_env(cls) -> "WorkerPaths":
+    def from_env(cls) -> WorkerPaths:
         return cls(
             home=Path(required_env("ZIPML_HOME")),
             control_dir=Path(required_env("ZIPML_WORKER_CONTROL_DIR")),
@@ -52,7 +70,7 @@ class WorkerSession:
     optimizer_step: int = 0
     processed_items: int = 0
     started_at: str | None = None
-    metadata: JsonDict = field(default_factory=dict)
+    metadata: JsonDict = field(default_factory=_empty_json_dict)
 
 
 @dataclass(slots=True)
@@ -64,7 +82,7 @@ class TrainingAssignmentBootstrap:
     startup_request: JsonDict | None = None
 
     @classmethod
-    def from_env(cls) -> "TrainingAssignmentBootstrap | None":
+    def from_env(cls) -> TrainingAssignmentBootstrap | None:
         path = optional_env("ZIPML_TRAINER_BOOTSTRAP_PATH")
         if path is None:
             return None
@@ -90,7 +108,7 @@ class WorkerRpcRequest:
     payload: JsonDict
 
     @classmethod
-    def from_json(cls, payload: JsonDict) -> "WorkerRpcRequest":
+    def from_json(cls, payload: JsonDict) -> WorkerRpcRequest:
         return cls(
             request_id=str(payload["request_id"]),
             method=str(payload["method"]),
@@ -138,11 +156,132 @@ class SftSessionState:
     session: WorkerSession
     assets: JsonDict
     config: JsonDict
-    trainer_state: JsonDict
-    gradients: JsonDict
+    trainer_state: SftTrainerState
+    gradients: SftGradientState
     token_to_id: dict[str, int]
     base_weights: Any
-    dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
+    dataset_cache: dict[Path, list[dict[str, str]]] = field(
+        default_factory=_empty_dataset_cache
+    )
+
+
+@dataclass(slots=True)
+class SftAdamTensorState:
+    first_moment: Any
+    second_moment: Any
+
+    @classmethod
+    def from_json(cls, payload: JsonDict, tensorize: TensorizeFn) -> SftAdamTensorState:
+        return cls(
+            first_moment=tensorize(payload["first_moment"]),
+            second_moment=tensorize(payload["second_moment"]),
+        )
+
+    def to_json(self) -> JsonDict:
+        return {
+            "first_moment": self.first_moment.tolist(),
+            "second_moment": self.second_moment.tolist(),
+        }
+
+
+@dataclass(slots=True)
+class SftAdapterState:
+    rank: int
+    alpha: float
+    left: Any
+    right: Any
+
+    @classmethod
+    def from_json(cls, payload: JsonDict, tensorize: TensorizeFn) -> SftAdapterState:
+        return cls(
+            rank=int(payload["rank"]),
+            alpha=float(payload["alpha"]),
+            left=tensorize(payload["left"]),
+            right=tensorize(payload["right"]),
+        )
+
+    def to_json(self) -> JsonDict:
+        return {
+            "rank": self.rank,
+            "alpha": self.alpha,
+            "left": self.left.tolist(),
+            "right": self.right.tolist(),
+        }
+
+
+@dataclass(slots=True)
+class SftOptimizerState:
+    step: int
+    full_weight: SftAdamTensorState | None
+    adapter_left: SftAdamTensorState | None
+    adapter_right: SftAdamTensorState | None
+
+    @classmethod
+    def from_json(cls, payload: JsonDict, tensorize: TensorizeFn) -> SftOptimizerState:
+        return cls(
+            step=int(payload["step"]),
+            full_weight=(
+                None
+                if payload.get("full_weight") is None
+                else SftAdamTensorState.from_json(payload["full_weight"], tensorize)
+            ),
+            adapter_left=(
+                None
+                if payload.get("adapter_left") is None
+                else SftAdamTensorState.from_json(payload["adapter_left"], tensorize)
+            ),
+            adapter_right=(
+                None
+                if payload.get("adapter_right") is None
+                else SftAdamTensorState.from_json(payload["adapter_right"], tensorize)
+            ),
+        )
+
+    def to_json(self) -> JsonDict:
+        return {
+            "step": self.step,
+            "full_weight": None if self.full_weight is None else self.full_weight.to_json(),
+            "adapter_left": None if self.adapter_left is None else self.adapter_left.to_json(),
+            "adapter_right": None if self.adapter_right is None else self.adapter_right.to_json(),
+        }
+
+
+@dataclass(slots=True)
+class SftTrainerState:
+    update_mode: str
+    full_weights: Any | None
+    adapter: SftAdapterState | None
+    optimizer: SftOptimizerState
+
+    @classmethod
+    def from_json(cls, payload: JsonDict, tensorize: TensorizeFn) -> SftTrainerState:
+        return cls(
+            update_mode=str(payload["update_mode"]),
+            full_weights=(
+                None if payload.get("full_weights") is None else tensorize(payload["full_weights"])
+            ),
+            adapter=(
+                None
+                if payload.get("adapter") is None
+                else SftAdapterState.from_json(payload["adapter"], tensorize)
+            ),
+            optimizer=SftOptimizerState.from_json(payload["optimizer"], tensorize),
+        )
+
+    def to_json(self) -> JsonDict:
+        return {
+            "update_mode": self.update_mode,
+            "full_weights": None if self.full_weights is None else self.full_weights.tolist(),
+            "adapter": None if self.adapter is None else self.adapter.to_json(),
+            "optimizer": self.optimizer.to_json(),
+        }
+
+
+@dataclass(slots=True)
+class SftGradientState:
+    full_weight: Any | None
+    adapter_left: Any | None
+    adapter_right: Any | None
 
 
 @dataclass(slots=True)
@@ -156,7 +295,7 @@ class PreferenceSessionState:
     second_moment: float = 0.0
     pending_gradient: float = 0.0
     windows_processed: int = 0
-    checkpoint_registry: dict[str, JsonDict] = field(default_factory=dict)
+    checkpoint_registry: dict[str, JsonDict] = field(default_factory=_empty_checkpoint_registry)
 
 
 @dataclass(slots=True)
@@ -207,7 +346,7 @@ class RlUpdateSummary:
         }
 
     @classmethod
-    def from_json(cls, payload: JsonDict) -> "RlUpdateSummary":
+    def from_json(cls, payload: JsonDict) -> RlUpdateSummary:
         return cls(
             update_id=str(payload["update_id"]),
             algorithm=str(payload["algorithm"]),
@@ -251,7 +390,7 @@ class RlSessionSnapshot:
     last_backend_state_reference: str = ""
     last_checkpoint_id: str | None = None
     last_update: RlUpdateSummary | None = None
-    published_policy_ids: list[str] = field(default_factory=list)
+    published_policy_ids: list[str] = field(default_factory=_empty_string_list)
 
     def to_json(self) -> JsonDict:
         return {
@@ -276,7 +415,7 @@ class RlSessionSnapshot:
         }
 
     @classmethod
-    def from_json(cls, payload: JsonDict) -> "RlSessionSnapshot":
+    def from_json(cls, payload: JsonDict) -> RlSessionSnapshot:
         last_update = payload.get("last_update")
         return cls(
             session_id=str(payload["session_id"]),
@@ -295,7 +434,9 @@ class RlSessionSnapshot:
             loss_scale=float(payload["loss_scale"]),
             last_backend_state_reference=str(payload["last_backend_state_reference"]),
             last_checkpoint_id=(
-                None if payload.get("last_checkpoint_id") is None else str(payload["last_checkpoint_id"])
+                None
+                if payload.get("last_checkpoint_id") is None
+                else str(payload["last_checkpoint_id"])
             ),
             last_update=(
                 None if last_update is None else RlUpdateSummary.from_json(dict(last_update))
@@ -310,4 +451,4 @@ class RlSessionState:
     assets: JsonDict
     config: JsonDict
     snapshot: RlSessionSnapshot
-    checkpoints: dict[str, JsonDict] = field(default_factory=dict)
+    checkpoints: dict[str, JsonDict] = field(default_factory=_empty_checkpoint_registry)

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class RlBackend:
-    def __init__(self, runtime: "TrainerWorkerRuntime") -> None:
+    def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
         self.kernel = RlKernel()
 
@@ -26,11 +26,15 @@ class RlBackend:
         job = identity["job"]
         if job["model_version_id"] != assets["model_version_id"]:
             raise ValueError(
-                f"native rl assets model {assets['model_version_id']} does not match job model {job['model_version_id']}"
+                "native rl assets model "
+                f"{assets['model_version_id']} does not match job model "
+                f"{job['model_version_id']}"
             )
         if job.get("adapter_version_id") != assets.get("adapter_version_id"):
             raise ValueError(
-                f"native rl assets adapter {assets.get('adapter_version_id')} does not match job adapter {job.get('adapter_version_id')}"
+                "native rl assets adapter "
+                f"{assets.get('adapter_version_id')} does not match job adapter "
+                f"{job.get('adapter_version_id')}"
             )
         artifact_root = Path(config["artifact_root"])
         (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -76,7 +80,9 @@ class RlBackend:
             persisted = self._read_json(bundle_path)
         if persisted["backend_state_reference"] != state_ref:
             raise ValueError(
-                f"checkpoint {checkpoint['record']['checkpoint_id']} backend reference drifted from {state_ref} to {persisted['backend_state_reference']}"
+                f"checkpoint {checkpoint['record']['checkpoint_id']} backend reference "
+                f"drifted from {state_ref} to "
+                f"{persisted['backend_state_reference']}"
             )
         assets = state.assets
         if (
@@ -90,7 +96,8 @@ class RlBackend:
             != assets.get("verifier_model_version_id")
         ):
             raise ValueError(
-                f"checkpoint {checkpoint['record']['checkpoint_id']} assets do not match current native rl backend assets"
+                f"checkpoint {checkpoint['record']['checkpoint_id']} assets do not "
+                "match current native rl backend assets"
             )
         state.snapshot = RlSessionSnapshot.from_json(dict(persisted["snapshot"]))
         state.checkpoints[state_ref] = copy.deepcopy(persisted)
@@ -236,7 +243,7 @@ class RlBackend:
         return publication
 
     def require_session(self, session_id: str | None) -> RlSessionState:
-        session = self.runtime._require_session(session_id)
+        session = self.runtime.require_session(session_id)
         try:
             return self.runtime.rl_sessions[session.session_id]
         except KeyError as exc:

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
-from typing import Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
 
 from .common import atomic_json_write, torch_is_available, utc_now
 from .models import (
@@ -116,9 +118,13 @@ class TrainerWorkerRuntime:
                 raise ValueError("bootstrap startup request must include payload")
             response = self.handle_request(request)
             if not response["success"]:
-                error = response.get("error") or {}
+                error_payload = response.get("error")
+                error_message = "unknown error"
+                if isinstance(error_payload, dict) and "message" in error_payload:
+                    message_value = cast(object, error_payload["message"])
+                    error_message = f"{message_value}"
                 raise ValueError(
-                    f"bootstrap startup request failed: {error.get('message', 'unknown error')}"
+                    f"bootstrap startup request failed: {error_message}"
                 )
             return
         session_id = str(self.bootstrap.lease["session"]["session_id"])
@@ -150,7 +156,7 @@ class TrainerWorkerRuntime:
             started_at = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
             elapsed_ms = max(
                 0,
-                int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000.0),
+                int((datetime.now(UTC) - started_at).total_seconds() * 1000.0),
             )
         atomic_json_write(
             self.paths.metrics_path,
@@ -291,7 +297,7 @@ class TrainerWorkerRuntime:
         if trainer_kind == "rl":
             return self.rl.restore_checkpoint(session_id, payload)
 
-        session = self._require_session(session_id)
+        session = self.require_session(session_id)
         checkpoint_path = Path(str(payload.get("checkpoint_path") or "")).expanduser()
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"checkpoint_path does not exist: {checkpoint_path}")
@@ -325,7 +331,7 @@ class TrainerWorkerRuntime:
         if trainer_kind == "sft":
             return self.sft.finish_optimizer_step(session_id, payload)
 
-        session = self._require_session(session_id)
+        session = self.require_session(session_id)
         increment = int(payload.get("steps", 1))
         if increment <= 0:
             raise ValueError("steps must be positive")
@@ -345,7 +351,7 @@ class TrainerWorkerRuntime:
         if trainer_kind == "rl":
             return self.rl.write_checkpoint(session_id, payload)
 
-        session = self._require_session(session_id)
+        session = self.require_session(session_id)
         checkpoint_id = str(payload.get("checkpoint_id") or "").strip()
         if not checkpoint_id:
             raise ValueError("write_checkpoint requires checkpoint_id")
@@ -378,7 +384,7 @@ class TrainerWorkerRuntime:
         if trainer_kind == "preference":
             return self.preference.publish_metrics(session_id, payload)
         session = self._require_session(session_id)
-        metrics_payload = {
+        metrics_payload: JsonDict = {
             "session_id": session.session_id,
             "published_at": utc_now(),
             "metrics": payload.get("metrics") or {},
@@ -399,6 +405,9 @@ class TrainerWorkerRuntime:
             return self.sessions[session_id]
         except KeyError as exc:
             raise ValueError(f"unknown session_id {session_id}") from exc
+
+    def require_session(self, session_id: str | None) -> WorkerSession:
+        return self._require_session(session_id)
 
     @staticmethod
     def _ok(request_id: str, payload: JsonDict) -> WorkerRpcResponse:

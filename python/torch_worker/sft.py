@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 class SftBackend:
-    def __init__(self, runtime: "TrainerWorkerRuntime") -> None:
+    def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
         self.kernel = SftKernel()
 
@@ -30,7 +30,9 @@ class SftBackend:
 
         if job["model_version_id"] != assets["model"]["model_version_id"]:
             raise ValueError(
-                f"model asset {assets['model']['model_version_id']} does not match job model {job['model_version_id']}"
+                "model asset "
+                f"{assets['model']['model_version_id']} does not match job model "
+                f"{job['model_version_id']}"
             )
         if update_mode == "adapter":
             adapter_id = job.get("adapter_version_id")
@@ -41,7 +43,9 @@ class SftBackend:
                 raise ValueError("adapter asset not configured")
             if configured["adapter_version_id"] != adapter_id:
                 raise ValueError(
-                    f"adapter asset {configured['adapter_version_id']} does not match job adapter {adapter_id}"
+                    "adapter asset "
+                    f"{configured['adapter_version_id']} does not match job adapter "
+                    f"{adapter_id}"
                 )
 
         session = WorkerSession(
@@ -82,7 +86,7 @@ class SftBackend:
         state.trainer_state = self.kernel.tensorize_state(persisted["state"])
         state.gradients = self.kernel.empty_gradients(state.assets, state.trainer_state)
         state.session.checkpoint_path = str(checkpoint_path)
-        state.session.optimizer_step = int(state.trainer_state["optimizer"]["step"])
+        state.session.optimizer_step = state.trainer_state.optimizer.step
         return {
             "session_id": state.session.session_id,
             "checkpoint_path": str(checkpoint_path),
@@ -114,7 +118,7 @@ class SftBackend:
         state = self.require_session(session_id)
         self.kernel.apply_optimizer_step(state.config, state.trainer_state, state.gradients)
         state.gradients = self.kernel.empty_gradients(state.assets, state.trainer_state)
-        state.session.optimizer_step = int(state.trainer_state["optimizer"]["step"])
+        state.session.optimizer_step = state.trainer_state.optimizer.step
         durable_state_size_bytes = len(
             json.dumps(self.kernel.state_to_json(state.trainer_state), sort_keys=True).encode(
                 "utf-8"
@@ -209,7 +213,7 @@ class SftBackend:
         }
 
     def require_session(self, session_id: str | None) -> SftSessionState:
-        session = self.runtime._require_session(session_id)
+        session = self.runtime.require_session(session_id)
         try:
             return self.runtime.sft_sessions[session.session_id]
         except KeyError as exc:

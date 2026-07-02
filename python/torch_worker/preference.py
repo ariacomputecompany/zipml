@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class PreferenceBackend:
-    def __init__(self, runtime: "TrainerWorkerRuntime") -> None:
+    def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
         self.kernel = PreferenceKernel()
 
@@ -64,7 +64,9 @@ class PreferenceBackend:
             bundle = self._read_json(bundle_path)
             if bundle["backend_state_reference"] != state_ref:
                 raise ValueError(
-                    f"backend state reference {state_ref} does not match persisted {bundle['backend_state_reference']}"
+                    "backend state reference "
+                    f"{state_ref} does not match persisted "
+                    f"{bundle['backend_state_reference']}"
                 )
             restored = bundle["state"]
         state.method = restored["method"]
@@ -106,13 +108,15 @@ class PreferenceBackend:
             / checkpoint["checkpoint_record"]["checkpoint_id"]
         )
         directory.mkdir(parents=True, exist_ok=True)
+        state_payload: JsonDict = self.kernel.state_to_json(state)
         bundle = {
             "checkpoint_id": checkpoint["checkpoint_record"]["checkpoint_id"],
             "session_id": state.session.session_id,
             "backend_state_reference": state_ref,
-            "state": self.kernel.state_to_json(state),
+            "state": state_payload,
         }
-        state.checkpoint_registry[state_ref] = copy.deepcopy(bundle["state"])
+        bundle_state = copy.deepcopy(state_payload)
+        state.checkpoint_registry[state_ref] = bundle_state
         for name, content in [
             ("state.json", bundle),
             ("checkpoint.json", checkpoint["checkpoint_record"]),
@@ -142,7 +146,7 @@ class PreferenceBackend:
         return publication
 
     def require_session(self, session_id: str | None) -> PreferenceSessionState:
-        session = self.runtime._require_session(session_id)
+        session = self.runtime.require_session(session_id)
         try:
             return self.runtime.preference_sessions[session.session_id]
         except KeyError as exc:
