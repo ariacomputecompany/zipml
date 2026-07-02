@@ -1,6 +1,6 @@
 use zipml_control_plane::{
-    ArtifactRegistration, CheckpointCustodyRecord, CheckpointRegistration, ControlPlane,
-    ErrorCode, VersionPublicationKind, VersionPublicationRecord,
+    ArtifactRegistration, CheckpointCustodyRecord, CheckpointRegistration, ControlPlane, ErrorCode,
+    VersionPublicationKind, VersionPublicationRecord,
 };
 use zipml_shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord,
@@ -8,18 +8,18 @@ use zipml_shared::{
     ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
     ArtifactTransferSessionRecord, AuthorizationRequest, AuthorizationStatus,
     BackendContractDescriptor, CheckpointPublicationRecord, ConnectivityPath, ConnectivityStatus,
-    CreateNetworkRequest, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
-    DataCursorKind, DataLeaseState, DataRequeueReason, DeviceCapabilities, DeviceConnectivityState,
-    DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
-    ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest, IntegrityAlgorithm,
-    MemoryModel, ModelVersion, NetworkConnectivity, PeerConnectivityPolicyRecord,
-    PersistedCheckpointRecord, PersistedWorkSessionRecord, RecoveryEventRecord,
-    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
-    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
-    RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
-    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
-    TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
+    CreateNetworkRequest, DataCursorKind, DataLeaseState, DataRequeueReason,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DeviceCapabilities,
+    DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
+    DirectPeerCandidate, ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest,
+    IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedWorkSessionRecord,
+    RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest,
+    ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord,
+    RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
+    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportPolicy,
+    WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -674,11 +674,17 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
         .expect("load replay dedup");
 
     assert_eq!(leases.len(), 1);
-    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::WorkerLost));
+    assert_eq!(
+        leases[0].requeue_reason,
+        Some(DataRequeueReason::WorkerLost)
+    );
     assert_eq!(cursors.len(), 1);
     assert_eq!(cursors[0].next_sample_offset, 128);
     assert_eq!(ingestions.len(), 1);
-    assert_eq!(ingestions[0].integrity_status, ReplayIntegrityStatus::Verified);
+    assert_eq!(
+        ingestions[0].integrity_status,
+        ReplayIntegrityStatus::Verified
+    );
     assert_eq!(indexes.len(), 1);
     assert_eq!(indexes[0].dedup_key, "job-1:trace-hash");
     assert_eq!(dedup_records.len(), 1);
@@ -892,12 +898,18 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
         .expect("load corrupt replay indexes");
 
     assert_eq!(leases.len(), 1);
-    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::DuplicateDelivery));
+    assert_eq!(
+        leases[0].requeue_reason,
+        Some(DataRequeueReason::DuplicateDelivery)
+    );
     assert_eq!(leases[0].requeue_count, 2);
     assert_eq!(cursors.len(), 1);
     assert_eq!(cursors[0].next_sample_offset, 96);
     assert_eq!(ingestions.len(), 1);
-    assert_eq!(ingestions[0].integrity_status, ReplayIntegrityStatus::Corrupt);
+    assert_eq!(
+        ingestions[0].integrity_status,
+        ReplayIntegrityStatus::Corrupt
+    );
     assert_eq!(ingestions[0].state, ReplayTraceState::Quarantined);
     assert_eq!(indexes.len(), 1);
     assert_eq!(indexes[0].integrity_status, ReplayIntegrityStatus::Corrupt);
@@ -1184,7 +1196,12 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
         "device-2",
         &[RoleKind::Actor],
         &[WorkloadKind::Sft],
-        &["read_artifact", "read_dataset", "read_replay", "manage_peers"],
+        &[
+            "read_artifact",
+            "read_dataset",
+            "read_replay",
+            "manage_peers",
+        ],
     );
 
     control_plane
@@ -1435,7 +1452,10 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
     assert_eq!(replay_denied.reason, "resource_access_denied");
 
     let peer_denied = control_plane
-        .authorize_peer_connection(actor_request("peer-denied", SensitiveActionKind::ConnectPeer))
+        .authorize_peer_connection(actor_request(
+            "peer-denied",
+            SensitiveActionKind::ConnectPeer,
+        ))
         .expect_err("peer connect should deny")
         .as_detail();
     assert_eq!(peer_denied.reason, "peer_blocked");
@@ -1513,7 +1533,10 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
         .expect("dataset leases succeed");
     let cursors = control_plane
         .authorized_dataset_progress_cursors(
-            actor_request("dataset-cursor-allowed", SensitiveActionKind::ReadDatasetShard),
+            actor_request(
+                "dataset-cursor-allowed",
+                SensitiveActionKind::ReadDatasetShard,
+            ),
             "dataset-1",
         )
         .expect("dataset cursors succeed");
@@ -1525,7 +1548,10 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
         .expect("replay read succeeds")
         .expect("replay present");
     let peer_decision = control_plane
-        .authorize_peer_connection(actor_request("peer-allowed", SensitiveActionKind::ConnectPeer))
+        .authorize_peer_connection(actor_request(
+            "peer-allowed",
+            SensitiveActionKind::ConnectPeer,
+        ))
         .expect("peer allow succeeds");
 
     assert_eq!(inventory.manifest.artifact_id, "artifact-1");
@@ -1537,12 +1563,30 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
     let audits = control_plane
         .security_audit_events("net-auth")
         .expect("load security audits");
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "denied"));
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("dataset-1") && event.status == "denied"));
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("replay-1") && event.status == "denied"));
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("device-1") && event.status == "denied"));
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "allowed"));
-    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("replay-1") && event.status == "allowed"));
+    assert!(audits.iter().any(
+        |event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "denied"
+    ));
+    assert!(
+        audits
+            .iter()
+            .any(|event| event.resource_id.as_deref() == Some("dataset-1")
+                && event.status == "denied")
+    );
+    assert!(audits
+        .iter()
+        .any(|event| event.resource_id.as_deref() == Some("replay-1") && event.status == "denied"));
+    assert!(audits
+        .iter()
+        .any(|event| event.resource_id.as_deref() == Some("device-1") && event.status == "denied"));
+    assert!(audits.iter().any(
+        |event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "allowed"
+    ));
+    assert!(
+        audits
+            .iter()
+            .any(|event| event.resource_id.as_deref() == Some("replay-1")
+                && event.status == "allowed")
+    );
 }
 
 #[test]
@@ -2111,7 +2155,10 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
         decision.checkpoint_fallback.checkpoint_id.as_deref(),
         Some("ckpt-1")
     );
-    assert!(matches!(decision.strategy, zipml_shared::RegroupStrategy::Replace { .. }));
+    assert!(matches!(
+        decision.strategy,
+        zipml_shared::RegroupStrategy::Replace { .. }
+    ));
 
     let recovery = control_plane
         .recovery_status("job-1")
@@ -2141,7 +2188,10 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
         .expect("dataset leases after role loss");
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0].state, DataLeaseState::Requeued);
-    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::WorkerLost));
+    assert_eq!(
+        leases[0].requeue_reason,
+        Some(DataRequeueReason::WorkerLost)
+    );
     assert_eq!(leases[0].requeue_count, 1);
     assert_eq!(leases[0].updated_at, "2026-07-01T00:12:00Z");
 

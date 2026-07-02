@@ -179,9 +179,11 @@ pub fn derive_assignments_from_persisted_state(
         let shard = shards
             .iter()
             .find(|shard| &shard.dataset_shard_id == dataset_shard_id)
-            .ok_or_else(|| SftRuntimeError::Backend(format!(
-                "dataset shard {dataset_shard_id} is missing from persisted shard catalog"
-            )))?
+            .ok_or_else(|| {
+                SftRuntimeError::Backend(format!(
+                    "dataset shard {dataset_shard_id} is missing from persisted shard catalog"
+                ))
+            })?
             .clone();
 
         let lease = leases
@@ -206,7 +208,10 @@ pub fn derive_assignments_from_persisted_state(
                 actual_assignment_id: lease.assignment_id.clone(),
             });
         }
-        if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+        if !matches!(
+            lease.state,
+            DataLeaseState::Active | DataLeaseState::Released
+        ) {
             return Err(SftRuntimeError::InvalidDatasetLeaseState {
                 dataset_shard_id: dataset_shard_id.clone(),
                 state: lease.state,

@@ -388,7 +388,11 @@ pub fn authorize_runtime_request(
     }
 
     let role_label = enum_label(role);
-    if !trust.allowed_roles.iter().any(|allowed| allowed == &role_label) {
+    if !trust
+        .allowed_roles
+        .iter()
+        .any(|allowed| allowed == &role_label)
+    {
         return denied_decision(
             request,
             AuthorizationDeniedReason::RoleNotPermitted,
@@ -472,7 +476,10 @@ pub fn authorize_runtime_request(
                     && (!policy.require_same_network || policy.network_id == trust.network_id)
                     && (!policy.require_trusted_worker || trust.network_id == request.network_id)
                     && (policy.allowed_roles.is_empty()
-                        || policy.allowed_roles.iter().any(|allowed| allowed == &role_label))
+                        || policy
+                            .allowed_roles
+                            .iter()
+                            .any(|allowed| allowed == &role_label))
                     && (policy.allowed_device_ids.is_empty()
                         || policy
                             .allowed_device_ids

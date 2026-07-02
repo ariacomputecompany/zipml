@@ -6,12 +6,12 @@ use zipml_sft::{
 };
 use zipml_shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DatasetShardState,
-    DataCursorKind, DataLeaseState, DataRequeueReason, ExecutionGroupMember,
-    ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind,
-    ProviderCompatibilityClass, RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord,
-    RuntimeMode, RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier, WorkerTrustRecord,
-    WorkSegment, WorkloadKind,
+    DataCursorKind, DataLeaseState, DataRequeueReason, DatasetProgressCursorRecord, DatasetShard,
+    DatasetShardLeaseRecord, DatasetShardState, ExecutionGroupMember, ExecutionIslandClass,
+    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass,
+    RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord, RuntimeMode,
+    RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier, WorkSegment, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 #[derive(Default)]
@@ -198,8 +198,7 @@ fn max_samples_truncates_final_window_but_keeps_accumulation_explicit() {
 #[test]
 fn persisted_bindings_resume_from_cursor_offset() {
     let backend = RecordingBackend::default();
-    let (job, assignment, config) =
-        runtime_identity(WorkloadKind::AdapterSft, None, None);
+    let (job, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, None, None);
 
     let mut runtime = SftLearnerRuntime::from_persisted_state(
         job,
@@ -253,8 +252,7 @@ fn persisted_bindings_resume_from_cursor_offset() {
 #[test]
 fn persisted_bindings_reject_foreign_lease_owner() {
     let backend = RecordingBackend::default();
-    let (job, assignment, config) =
-        runtime_identity(WorkloadKind::AdapterSft, None, None);
+    let (job, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, None, None);
 
     let error = match SftLearnerRuntime::from_persisted_state(
         job,
@@ -295,8 +293,7 @@ fn persisted_bindings_reject_foreign_lease_owner() {
 #[test]
 fn persisted_bindings_reject_duplicate_delivery_requeue_state() {
     let backend = RecordingBackend::default();
-    let (job, assignment, config) =
-        runtime_identity(WorkloadKind::AdapterSft, None, None);
+    let (job, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, None, None);
 
     let error = match SftLearnerRuntime::from_persisted_state(
         job,

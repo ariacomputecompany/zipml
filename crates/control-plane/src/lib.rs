@@ -10,31 +10,29 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use zipml_shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
-    ArtifactAccessMode, ArtifactAccessPolicyRecord, AuthorizationDecision,
-    AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
-    ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
-    ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
+    ArtifactAccessMode, ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord,
+    ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
+    ArtifactTransferSessionRecord, AuthorizationDecision, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, CheckpointFallbackPlan, CheckpointFallbackReason,
     CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DataLeaseState,
-    DataRequeueReason, DatasetShardState, DatasetShard,
-    DatasetProgressCursorRecord, DatasetShardLeaseRecord, DeviceConnectivityState,
-    HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
+    DataRequeueReason, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
+    DatasetShardState, DeviceConnectivityState, DeviceStatusUpdate, FailoverConfig,
+    FailoverDecision, HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
     JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
-    NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PersistedCheckpointRecord,
-    PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
-    CheckpointFallbackPlan, CheckpointFallbackReason, DeviceStatusUpdate, FailoverConfig,
-    FailoverDecision, PausePlan, RecoveryEventRecord, RecoveryEventStatus,
+    NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PausePlan,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedWorkSessionRecord,
+    PlannerTelemetrySnapshot, ProviderTelemetrySnapshot, RecoveryEventRecord, RecoveryEventStatus,
     RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot, RegisterDeviceRequest,
-    PeerConnectivityPolicyRecord, RolePermissionPolicyRecord,
-    RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow, ReplayTrace,
-    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord, ResumeMode,
-    ResumePlan, RetentionPolicyRecord, RoleKind, SchedulerBatchMetrics, SchedulerEventRecord,
-    SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus, SecuredResourceKind,
-    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecurityCapability,
-    SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
-    StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest, SubmitWorkResponse,
-    TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse, WorkQueueEntryStatus,
-    WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot,
+    RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord,
+    ResumeMode, ResumePlan, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
+    SchedulerBatchMetrics, SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary,
+    SchedulerReadinessStatus, SchedulerReadinessThresholds, SchedulerTelemetrySnapshot,
+    SecuredResourceKind, SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
+    StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest,
+    SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse,
+    WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
 };
 
 pub use error::{ControlPlaneError, ErrorCode, ErrorDetail, Result};
@@ -394,7 +392,8 @@ impl ControlPlane {
                 lease.cursor_id,
                 lease.lease_expires_at,
                 lease.last_heartbeat_at,
-                lease.requeue_reason
+                lease
+                    .requeue_reason
                     .map(|value| serde_json::to_string(&value))
                     .transpose()?,
                 lease.requeue_count as i64,
@@ -653,7 +652,10 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub fn upsert_peer_connectivity_policy(&self, policy: PeerConnectivityPolicyRecord) -> Result<()> {
+    pub fn upsert_peer_connectivity_policy(
+        &self,
+        policy: PeerConnectivityPolicyRecord,
+    ) -> Result<()> {
         self.ensure_network_exists(&policy.network_id)?;
         self.ensure_device_exists(&policy.network_id, &policy.source_device_id)?;
         self.ensure_device_exists(&policy.network_id, &policy.target_device_id)?;
@@ -870,23 +872,28 @@ impl ControlPlane {
                 detail: "job admitted and queued for planning",
             },
         )?;
-        self.record_sensitive_action_audit_locked(&conn, SensitiveActionAuditEventRecord {
-            audit_id: format!("audit-submit-{}", request.request_id),
-            network_id: request.network_id.clone(),
-            action: "claim_role".to_string(),
-            status: "allowed".to_string(),
-            principal_device_id: Some(request.device_id.clone()),
-            principal_user_id: None,
-            resource_kind: None,
-            resource_id: Some(request.request_id.clone()),
-            policy_ids: request
-                .required_roles
-                .iter()
-                .map(|role| format!("submit:{}:{role:?}", request.request_id))
-                .collect(),
-            occurred_at: now.clone(),
-            detail: Some("job submission authorized by live role policy enforcement".to_string()),
-        })?;
+        self.record_sensitive_action_audit_locked(
+            &conn,
+            SensitiveActionAuditEventRecord {
+                audit_id: format!("audit-submit-{}", request.request_id),
+                network_id: request.network_id.clone(),
+                action: "claim_role".to_string(),
+                status: "allowed".to_string(),
+                principal_device_id: Some(request.device_id.clone()),
+                principal_user_id: None,
+                resource_kind: None,
+                resource_id: Some(request.request_id.clone()),
+                policy_ids: request
+                    .required_roles
+                    .iter()
+                    .map(|role| format!("submit:{}:{role:?}", request.request_id))
+                    .collect(),
+                occurred_at: now.clone(),
+                detail: Some(
+                    "job submission authorized by live role policy enforcement".to_string(),
+                ),
+            },
+        )?;
 
         Ok(SubmitWorkResponse {
             success: true,
@@ -2177,7 +2184,9 @@ impl ControlPlane {
                         resource_id: Some(request.request_id.clone()),
                         policy_ids: Vec::new(),
                         occurred_at: now().unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
-                        detail: Some("job submission denied because trust profile is missing".to_string()),
+                        detail: Some(
+                            "job submission denied because trust profile is missing".to_string(),
+                        ),
                     },
                 );
                 error
@@ -2197,7 +2206,10 @@ impl ControlPlane {
                     resource_id: Some(request.request_id.clone()),
                     policy_ids: Vec::new(),
                     occurred_at: now().unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
-                    detail: Some("job submission denied because trust profile targets another network".to_string()),
+                    detail: Some(
+                        "job submission denied because trust profile targets another network"
+                            .to_string(),
+                    ),
                 },
             )?;
             return Err(ControlPlaneError::rejected(
@@ -2219,13 +2231,19 @@ impl ControlPlane {
                 self.audit_submit_denial_locked(
                     &conn,
                     request,
-                    format!("role {:?} is not permitted for this worker trust profile", role),
+                    format!(
+                        "role {:?} is not permitted for this worker trust profile",
+                        role
+                    ),
                     AuthorizationDeniedReason::RoleNotPermitted,
                     vec![format!("trust:{}", request.device_id)],
                 )?;
                 return Err(ControlPlaneError::rejected(
                     "role_not_permitted",
-                    format!("device {} is not trusted for role {:?}", request.device_id, role),
+                    format!(
+                        "device {} is not trusted for role {:?}",
+                        request.device_id, role
+                    ),
                 ));
             }
             if !trust
@@ -2424,7 +2442,10 @@ impl ControlPlane {
             "policy_document" => Ok(()),
             other => Err(ControlPlaneError::rejected(
                 "unsupported_secured_resource",
-                format!("resource kind {} is not supported by control-plane security", other),
+                format!(
+                    "resource kind {} is not supported by control-plane security",
+                    other
+                ),
             )),
         }
     }
@@ -2723,35 +2744,36 @@ impl ControlPlane {
         conn: &Connection,
         manifest_id: &str,
     ) -> Result<Option<ArtifactManifestRecord>> {
-        let row = conn.query_row(
-            "SELECT manifest_id, artifact_id, artifact_kind, artifact_format, job_id,
+        let row = conn
+            .query_row(
+                "SELECT manifest_id, artifact_id, artifact_kind, artifact_format, job_id,
                     workload_kind, role, model_version_id, adapter_version_id,
                     created_by_device_id, size_bytes, chunk_size_bytes, checksum_algorithm,
                     checksum_value, components_json, created_at
              FROM artifact_manifests WHERE manifest_id = ?1",
-            [manifest_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                ))
-            },
-        )
-        .optional()?;
+                [manifest_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
+                        row.get::<_, String>(15)?,
+                    ))
+                },
+            )
+            .optional()?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -3073,17 +3095,21 @@ impl ControlPlane {
         conn: &Connection,
         event: &RecoveryEventRecord,
     ) -> Result<FailoverDecision> {
-        let _session = self.work_session_locked(conn, &event.session_id)?.ok_or_else(|| {
-            ControlPlaneError::not_found(
-                "session_missing",
-                format!("work session {} not found", event.session_id),
-            )
-        })?;
-        let retry_attempt = self.recovery_attempt_count_locked(conn, &event.session_id, event.role)?
-            + 1;
+        let _session = self
+            .work_session_locked(conn, &event.session_id)?
+            .ok_or_else(|| {
+                ControlPlaneError::not_found(
+                    "session_missing",
+                    format!("work session {} not found", event.session_id),
+                )
+            })?;
+        let retry_attempt =
+            self.recovery_attempt_count_locked(conn, &event.session_id, event.role)? + 1;
         let failover_config = FailoverConfig::default();
         let cooldown_until = OffsetDateTime::now_utc()
-            .checked_add(Duration::seconds(i64::from(failover_config.cooldown_seconds)))
+            .checked_add(Duration::seconds(i64::from(
+                failover_config.cooldown_seconds,
+            )))
             .unwrap_or_else(OffsetDateTime::now_utc)
             .format(&Rfc3339)?;
         let latest_checkpoint =
@@ -3155,16 +3181,20 @@ impl ControlPlane {
             },
             resume: ResumePlan {
                 mode: resume_mode,
-                session_status: Some(match recovery_state {
-                    RecoveryState::Healthy => "healthy",
-                    RecoveryState::ResumeReady => "resume_ready",
-                    RecoveryState::Paused => "resume_ready",
-                    RecoveryState::Failed => "failed",
-                }
-                .to_string()),
+                session_status: Some(
+                    match recovery_state {
+                        RecoveryState::Healthy => "healthy",
+                        RecoveryState::ResumeReady => "resume_ready",
+                        RecoveryState::Paused => "resume_ready",
+                        RecoveryState::Failed => "failed",
+                    }
+                    .to_string(),
+                ),
                 work_queue_status: Some(match resume_mode {
                     ResumeMode::RequiresPartialReplay => "requeued".to_string(),
-                    ResumeMode::RequiresCheckpointTransfer => "awaiting_checkpoint_restore".to_string(),
+                    ResumeMode::RequiresCheckpointTransfer => {
+                        "awaiting_checkpoint_restore".to_string()
+                    }
                     ResumeMode::Immediate => "resume_ready".to_string(),
                     ResumeMode::None => "unchanged".to_string(),
                     ResumeMode::RequiresLiveStateTransfer => "awaiting_live_state".to_string(),
@@ -3458,21 +3488,24 @@ impl ControlPlane {
              WHERE network_id = ?1 AND resource_kind = ?2 AND resource_id = ?3
              ORDER BY updated_at ASC",
         )?;
-        let rows = stmt.query_map(params![network_id, enum_label(resource_kind)?, resource_id], |row| {
-            Ok(ArtifactAccessPolicyRecord {
-                policy_id: row.get(0)?,
-                network_id: row.get(1)?,
-                resource_kind: row.get(2)?,
-                resource_id: row.get(3)?,
-                access_mode: row.get(4)?,
-                allowed_roles: parse_json_column(row.get(5)?)?,
-                allowed_device_ids: parse_json_column(row.get(6)?)?,
-                allowed_job_ids: parse_json_column(row.get(7)?)?,
-                require_same_network: row.get(8)?,
-                require_trusted_worker: row.get(9)?,
-                updated_at: row.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![network_id, enum_label(resource_kind)?, resource_id],
+            |row| {
+                Ok(ArtifactAccessPolicyRecord {
+                    policy_id: row.get(0)?,
+                    network_id: row.get(1)?,
+                    resource_kind: row.get(2)?,
+                    resource_id: row.get(3)?,
+                    access_mode: row.get(4)?,
+                    allowed_roles: parse_json_column(row.get(5)?)?,
+                    allowed_device_ids: parse_json_column(row.get(6)?)?,
+                    allowed_job_ids: parse_json_column(row.get(7)?)?,
+                    require_same_network: row.get(8)?,
+                    require_trusted_worker: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -3493,18 +3526,21 @@ impl ControlPlane {
                  OR (source_device_id = ?3 AND target_device_id = ?2))
              ORDER BY updated_at ASC",
         )?;
-        let rows = stmt.query_map(params![network_id, source_device_id, target_device_id], |row| {
-            Ok(PeerConnectivityPolicyRecord {
-                policy_id: row.get(0)?,
-                network_id: row.get(1)?,
-                source_device_id: row.get(2)?,
-                target_device_id: row.get(3)?,
-                direction: row.get(4)?,
-                disposition: row.get(5)?,
-                reason: row.get(6)?,
-                updated_at: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![network_id, source_device_id, target_device_id],
+            |row| {
+                Ok(PeerConnectivityPolicyRecord {
+                    policy_id: row.get(0)?,
+                    network_id: row.get(1)?,
+                    source_device_id: row.get(2)?,
+                    target_device_id: row.get(3)?,
+                    direction: row.get(4)?,
+                    disposition: row.get(5)?,
+                    reason: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            },
+        )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -3639,7 +3675,11 @@ impl ControlPlane {
 
         let capability = capability_for_action(action);
         let role_label = enum_label(role)?;
-        if !trust.allowed_roles.iter().any(|allowed| allowed == &role_label) {
+        if !trust
+            .allowed_roles
+            .iter()
+            .any(|allowed| allowed == &role_label)
+        {
             self.audit_security_denial_locked(
                 conn,
                 request,
@@ -3648,11 +3688,17 @@ impl ControlPlane {
                 resource_id,
                 AuthorizationDeniedReason::RoleNotPermitted,
                 vec![format!("trust:{}", principal_device_id)],
-                format!("role {:?} is not permitted for this worker trust profile", role),
+                format!(
+                    "role {:?} is not permitted for this worker trust profile",
+                    role
+                ),
             )?;
             return Err(ControlPlaneError::rejected(
                 "role_not_permitted",
-                format!("device {} is not trusted for role {:?}", principal_device_id, role),
+                format!(
+                    "device {} is not trusted for role {:?}",
+                    principal_device_id, role
+                ),
             ));
         }
 
@@ -3707,9 +3753,13 @@ impl ControlPlane {
                 let matched_policy = policies.iter().find(|policy| {
                     access_mode_allows(&policy.access_mode, requested_access_mode)
                         && (!policy.require_same_network || policy.network_id == trust.network_id)
-                        && (!policy.require_trusted_worker || trust.network_id == request.network_id)
+                        && (!policy.require_trusted_worker
+                            || trust.network_id == request.network_id)
                         && (policy.allowed_roles.is_empty()
-                            || policy.allowed_roles.iter().any(|allowed| allowed == &role_label))
+                            || policy
+                                .allowed_roles
+                                .iter()
+                                .any(|allowed| allowed == &role_label))
                         && (policy.allowed_device_ids.is_empty()
                             || policy
                                 .allowed_device_ids
@@ -3737,7 +3787,10 @@ impl ControlPlane {
                         resource_kind,
                         resource_id,
                         denied_reason,
-                        policies.iter().map(|policy| policy.policy_id.clone()).collect(),
+                        policies
+                            .iter()
+                            .map(|policy| policy.policy_id.clone())
+                            .collect(),
                         format!(
                             "resource {} is not readable by device {} with role {:?}",
                             resource_id, principal_device_id, role
@@ -3835,7 +3888,10 @@ impl ControlPlane {
                 resource_id: Some(resource_id.to_string()),
                 policy_ids: policy_ids.clone(),
                 occurred_at: now()?,
-                detail: Some(format!("{:?} authorized for resource {}", action, resource_id)),
+                detail: Some(format!(
+                    "{:?} authorized for resource {}",
+                    action, resource_id
+                )),
             },
         )?;
 
@@ -3887,15 +3943,15 @@ impl ControlPlane {
         observed_at: &str,
     ) -> Result<u32> {
         let conn = self.conn.lock().expect("control plane mutex poisoned");
-        let leases = self.dataset_shard_leases_for_session_device_locked(
-            &conn,
-            session_id,
-            device_id,
-        )?;
+        let leases =
+            self.dataset_shard_leases_for_session_device_locked(&conn, session_id, device_id)?;
         let mut requeued = 0_u32;
 
         for mut lease in leases {
-            if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+            if !matches!(
+                lease.state,
+                DataLeaseState::Active | DataLeaseState::Released
+            ) {
                 continue;
             }
 
@@ -4136,31 +4192,32 @@ fn recovery_mode_for(
     match (role, failure_kind) {
         (RoleKind::Actor, RecoveryFailureKind::HeartbeatLost)
         | (RoleKind::Actor, RecoveryFailureKind::ProcessExit)
-        | (RoleKind::Actor, RecoveryFailureKind::LeaseExpired) => {
-            (RecoveryRoleState::ReplayingPartialWork, ResumeMode::RequiresPartialReplay)
-        }
-        (RoleKind::Verifier, RecoveryFailureKind::VerifierUnavailable) => {
-            (RecoveryRoleState::AwaitingReplacement, ResumeMode::Immediate)
-        }
+        | (RoleKind::Actor, RecoveryFailureKind::LeaseExpired) => (
+            RecoveryRoleState::ReplayingPartialWork,
+            ResumeMode::RequiresPartialReplay,
+        ),
+        (RoleKind::Verifier, RecoveryFailureKind::VerifierUnavailable) => (
+            RecoveryRoleState::AwaitingReplacement,
+            ResumeMode::Immediate,
+        ),
         (RoleKind::Environment, RecoveryFailureKind::EnvironmentUnavailable) => {
             (RecoveryRoleState::CoolingDown, ResumeMode::Immediate)
         }
         (RoleKind::Learner, RecoveryFailureKind::RuntimeRestart)
         | (RoleKind::Learner, RecoveryFailureKind::CheckpointWriteFailed)
         | (RoleKind::Learner, RecoveryFailureKind::CheckpointRestoreFailed)
-        | (RoleKind::CheckpointStore, RecoveryFailureKind::CheckpointWriteFailed) => {
-            (
-                RecoveryRoleState::AwaitingCheckpoint,
-                ResumeMode::RequiresCheckpointTransfer,
-            )
-        }
-        (_, RecoveryFailureKind::StateTransferFailed) => {
-            (
-                RecoveryRoleState::AwaitingLiveState,
-                ResumeMode::RequiresLiveStateTransfer,
-            )
-        }
-        _ => (RecoveryRoleState::AwaitingReplacement, ResumeMode::Immediate),
+        | (RoleKind::CheckpointStore, RecoveryFailureKind::CheckpointWriteFailed) => (
+            RecoveryRoleState::AwaitingCheckpoint,
+            ResumeMode::RequiresCheckpointTransfer,
+        ),
+        (_, RecoveryFailureKind::StateTransferFailed) => (
+            RecoveryRoleState::AwaitingLiveState,
+            ResumeMode::RequiresLiveStateTransfer,
+        ),
+        _ => (
+            RecoveryRoleState::AwaitingReplacement,
+            ResumeMode::Immediate,
+        ),
     }
 }
 
@@ -4168,7 +4225,10 @@ fn stale_work_actions_for(
     role: RoleKind,
     failure_kind: RecoveryFailureKind,
 ) -> Vec<StaleWorkAction> {
-    let mut actions = vec![StaleWorkAction::ReleaseLease, StaleWorkAction::RequeueSegment];
+    let mut actions = vec![
+        StaleWorkAction::ReleaseLease,
+        StaleWorkAction::RequeueSegment,
+    ];
     match role {
         RoleKind::Actor => actions.push(StaleWorkAction::ReassignReplayShard),
         RoleKind::Learner => actions.push(StaleWorkAction::ResetBatchWindow),

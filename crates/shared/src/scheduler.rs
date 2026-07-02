@@ -733,7 +733,8 @@ pub fn reconcile_assignments(
 
         if let Some(device_id) = next.active_on_device_id.clone() {
             match worker_by_device.get(device_id.as_str()) {
-                Some(worker) if worker.online && next.lease_epoch == Some(worker.restart_epoch) => {}
+                Some(worker) if worker.online && next.lease_epoch == Some(worker.restart_epoch) => {
+                }
                 Some(worker) if worker.online => {
                     reclaim_assignment(
                         network_id,
@@ -923,12 +924,14 @@ fn hydrate_resource_state(
     assignments
         .iter()
         .cloned()
-        .map(|assignment| hydrate_assignment_resource_state(
-            assignment,
-            dataset_leases,
-            replay_ingestions,
-            replay_indexes,
-        ))
+        .map(|assignment| {
+            hydrate_assignment_resource_state(
+                assignment,
+                dataset_leases,
+                replay_ingestions,
+                replay_indexes,
+            )
+        })
         .collect()
 }
 
@@ -972,8 +975,12 @@ fn hydrate_assignment_resource_state(
                         .lease_owner_device_ids
                         .push(lease.owner_device_id.clone());
                 }
-                Some(_) => dataset_binding.stale_dataset_shard_ids.push(dataset_shard_id),
-                None => dataset_binding.missing_dataset_shard_ids.push(dataset_shard_id),
+                Some(_) => dataset_binding
+                    .stale_dataset_shard_ids
+                    .push(dataset_shard_id),
+                None => dataset_binding
+                    .missing_dataset_shard_ids
+                    .push(dataset_shard_id),
             }
         }
 
@@ -1016,7 +1023,9 @@ fn hydrate_assignment_resource_state(
                 {
                     replay_binding.ready_replay_trace_ids.push(replay_trace_id);
                 }
-                (None, _) | (_, None) => replay_binding.missing_replay_trace_ids.push(replay_trace_id),
+                (None, _) | (_, None) => replay_binding
+                    .missing_replay_trace_ids
+                    .push(replay_trace_id),
                 _ => replay_binding.stale_replay_trace_ids.push(replay_trace_id),
             }
         }
@@ -1189,8 +1198,10 @@ fn map_job_counts(map: BTreeMap<String, BTreeSet<String>>) -> Vec<(String, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::{DatasetShardLeaseRecord, ReplayTraceIndexRecord, ReplayTraceIngestionRecord};
     use crate::data::{DataLeaseState, ReplayIntegrityStatus, ReplayTraceState};
+    use crate::persistence::{
+        DatasetShardLeaseRecord, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    };
 
     fn worker(
         device_id: &str,

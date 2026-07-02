@@ -4,8 +4,8 @@ use zipml_shared::{
     authorize_runtime_request, ArtifactLineageRecord, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord, CheckpointRecord,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
-    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
-    SensitiveActionKind, TrainingJob, WorkloadKind,
+    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
+    TrainingJob, WorkloadKind,
 };
 
 use crate::backend::{
@@ -92,7 +92,14 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
     ) -> Result<Self, SftRuntimeError> {
         let dataset_assignments =
             derive_assignments_from_persisted_state(&assignment, &shards, &leases, &cursors)?;
-        Self::new(job, assignment, config, backend, dataset_assignments, security)
+        Self::new(
+            job,
+            assignment,
+            config,
+            backend,
+            dataset_assignments,
+            security,
+        )
     }
 
     pub fn run_to_completion(&mut self) -> Result<SftRunReport, SftRuntimeError> {
