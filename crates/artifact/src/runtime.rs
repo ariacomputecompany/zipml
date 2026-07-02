@@ -1,15 +1,15 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
-    authorize_runtime_request, ArtifactTier, AuthorizationDeniedReason, AuthorizationRequest,
-    AuthorizationStatus, FailoverDecision, RegroupStrategy, ResumeMode, RoleKind,
-    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
+    authorize_runtime_request, ArtifactCleanupRecord, ArtifactTier, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, FailoverDecision, RegroupStrategy, ResumeMode,
+    RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
 };
 
 use crate::backend::ArtifactBackend;
 use crate::types::{
-    ActiveFailoverState, ArtifactRunReport, ArtifactRuntimeError, ArtifactRuntimeInventory,
-    ArtifactRuntimeSeed, RestoreRunReport,
+    ActiveFailoverState, ArtifactCleanupRunReport, ArtifactRetentionReport, ArtifactRunReport,
+    ArtifactRuntimeError, ArtifactRuntimeInventory, ArtifactRuntimeSeed, RestoreRunReport,
 };
 
 pub struct ArtifactRuntime<B> {
@@ -70,6 +70,10 @@ impl<B: ArtifactBackend> ArtifactRuntime<B> {
             Some(resource_id),
             None,
         )?;
+        session.source_tier = session
+            .source_tier
+            .map(|preferred| resolve_available_source_tier(&self.inventory, preferred))
+            .transpose()?;
         let target_tier = session.target_tier;
         let chunks = self.inventory.manifest.chunks.clone();
         let start_index = session.next_chunk_index as usize;
@@ -137,6 +141,8 @@ impl<B: ArtifactBackend> ArtifactRuntime<B> {
             Some(operation.checkpoint_id.clone()),
             None,
         )?;
+        operation.source_tier =
+            resolve_available_source_tier(&self.inventory, operation.source_tier)?;
         let verified_chunk_count = operation.verified_chunk_count as usize;
         let chunks = self.inventory.manifest.chunks.clone();
         operation.status = "restoring".to_string();
@@ -168,6 +174,114 @@ impl<B: ArtifactBackend> ArtifactRuntime<B> {
 
         Ok(RestoreRunReport {
             restore_operation: operation,
+            security_audits: self.security_audits.clone(),
+        })
+    }
+
+    pub fn enforce_retention(
+        &mut self,
+        observed_at: &str,
+    ) -> Result<ArtifactRetentionReport, ArtifactRuntimeError> {
+        let mut retain_hot = false;
+        let mut retain_warm = false;
+        let mut delete_eligible = !self.inventory.retention_policies.is_empty();
+
+        for policy in &self.inventory.retention_policies {
+            retain_hot |=
+                policy.pinned || timestamp_active(policy.keep_hot_until.as_deref(), observed_at);
+            retain_warm |=
+                policy.pinned || timestamp_active(policy.keep_warm_until.as_deref(), observed_at);
+            if policy.pinned || !timestamp_expired(&policy.delete_after, observed_at) {
+                delete_eligible = false;
+            }
+        }
+        retain_warm |= retain_hot;
+
+        let mut demoted_tiers = Vec::new();
+        if !retain_hot && demote_tier_location(&mut self.inventory, ArtifactTier::Hot)? {
+            demoted_tiers.push(ArtifactTier::Hot);
+        }
+        if !retain_warm && demote_tier_location(&mut self.inventory, ArtifactTier::Warm)? {
+            demoted_tiers.push(ArtifactTier::Warm);
+        }
+
+        let retained_tiers = self
+            .inventory
+            .manifest
+            .tiers
+            .iter()
+            .filter(|tier| tier.available)
+            .map(|tier| tier.tier)
+            .collect();
+
+        Ok(ArtifactRetentionReport {
+            manifest: self.inventory.manifest.clone(),
+            demoted_tiers,
+            retained_tiers,
+            delete_eligible,
+            security_audits: self.security_audits.clone(),
+        })
+    }
+
+    pub fn execute_cleanup(
+        &mut self,
+        scope: &str,
+        observed_at: &str,
+    ) -> Result<ArtifactCleanupRunReport, ArtifactRuntimeError> {
+        let retention = self.enforce_retention(observed_at)?;
+        let artifact_inactive = self
+            .inventory
+            .transfer_sessions
+            .iter()
+            .all(|session| !session_is_active(session.status.as_str()))
+            && self
+                .inventory
+                .restore_operations
+                .iter()
+                .all(|operation| !restore_is_active(operation.status.as_str()));
+
+        let candidate_count = u32::from(retention.delete_eligible);
+        let deleted_artifact = retention.delete_eligible && artifact_inactive;
+        let deleted_lineage = deleted_artifact && self.inventory.lineage.is_some();
+        let reclaimed_bytes = if deleted_artifact {
+            self.inventory.manifest.size_bytes
+        } else {
+            0
+        };
+
+        let cleanup_run = ArtifactCleanupRecord {
+            cleanup_run_id: format!(
+                "{}-cleanup-{}",
+                self.inventory.manifest.artifact_id,
+                observed_at.replace(':', "-")
+            ),
+            scope: scope.to_string(),
+            status: if deleted_artifact {
+                "complete".to_string()
+            } else {
+                "skipped".to_string()
+            },
+            candidate_count,
+            deleted_count: u32::from(deleted_artifact),
+            reclaimed_bytes,
+            started_at: observed_at.to_string(),
+            completed_at: Some(observed_at.to_string()),
+            last_error: None,
+        };
+
+        if deleted_artifact {
+            for location in &mut self.inventory.tier_locations {
+                location.available = false;
+                location.updated_at = observed_at.to_string();
+            }
+            self.inventory.manifest.tiers.clear();
+            self.inventory.lineage = None;
+        }
+
+        Ok(ArtifactCleanupRunReport {
+            cleanup_run,
+            deleted_artifact,
+            deleted_lineage,
             security_audits: self.security_audits.clone(),
         })
     }
@@ -508,6 +622,95 @@ fn promote_tier_location(
     }
 
     Ok(())
+}
+
+fn demote_tier_location(
+    inventory: &mut ArtifactRuntimeInventory,
+    target_tier: ArtifactTier,
+) -> Result<bool, ArtifactRuntimeError> {
+    let mut changed = false;
+    if let Some(location) = inventory
+        .tier_locations
+        .iter_mut()
+        .find(|location| location.tier == target_tier)
+    {
+        if location.available {
+            location.available = false;
+            location.updated_at = now_rfc3339()?;
+            changed = true;
+        }
+    }
+
+    if let Some(tier) = inventory
+        .manifest
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.tier == target_tier)
+    {
+        if tier.available {
+            tier.available = false;
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
+fn resolve_available_source_tier(
+    inventory: &ArtifactRuntimeInventory,
+    preferred_tier: ArtifactTier,
+) -> Result<ArtifactTier, ArtifactRuntimeError> {
+    tier_fallback_order(preferred_tier)
+        .into_iter()
+        .find(|tier| tier_available(inventory, *tier))
+        .ok_or(ArtifactRuntimeError::NoAvailableTierFallback { preferred_tier })
+}
+
+fn tier_fallback_order(preferred_tier: ArtifactTier) -> [ArtifactTier; 3] {
+    match preferred_tier {
+        ArtifactTier::Hot => [ArtifactTier::Hot, ArtifactTier::Warm, ArtifactTier::Cold],
+        ArtifactTier::Warm => [ArtifactTier::Warm, ArtifactTier::Cold, ArtifactTier::Hot],
+        ArtifactTier::Cold => [ArtifactTier::Cold, ArtifactTier::Warm, ArtifactTier::Hot],
+    }
+}
+
+fn tier_available(inventory: &ArtifactRuntimeInventory, tier: ArtifactTier) -> bool {
+    inventory
+        .tier_locations
+        .iter()
+        .find(|location| location.tier == tier)
+        .map(|location| location.available)
+        .or_else(|| {
+            inventory
+                .manifest
+                .tiers
+                .iter()
+                .find(|location| location.tier == tier)
+                .map(|location| location.available)
+        })
+        .unwrap_or(false)
+}
+
+fn session_is_active(status: &str) -> bool {
+    matches!(
+        status,
+        "streaming" | "awaiting_checkpoint_restore" | "queued" | "running"
+    )
+}
+
+fn restore_is_active(status: &str) -> bool {
+    matches!(
+        status,
+        "verifying" | "restoring" | "awaiting_checkpoint_restore" | "queued" | "running"
+    )
+}
+
+fn timestamp_active(boundary: Option<&str>, observed_at: &str) -> bool {
+    boundary.is_some_and(|boundary| boundary >= observed_at)
+}
+
+fn timestamp_expired(boundary: &str, observed_at: &str) -> bool {
+    boundary < observed_at
 }
 
 fn now_rfc3339() -> Result<String, ArtifactRuntimeError> {

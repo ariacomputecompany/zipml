@@ -3,10 +3,10 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use zipml_shared::{
-    ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord,
-    ArtifactTransferSessionRecord, AuthorizationDeniedReason, FailoverDecision,
-    RestoreOperationRecord, ResumeMode, RetentionPolicyRecord, RoleKind, RuntimeSecuritySnapshot,
-    SensitiveActionAuditEvent, SensitiveActionKind,
+    ArtifactCleanupRecord, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
+    ArtifactTierLocationRecord, ArtifactTransferSessionRecord, AuthorizationDeniedReason,
+    FailoverDecision, RestoreOperationRecord, ResumeMode, RetentionPolicyRecord, RoleKind,
+    RuntimeSecuritySnapshot, SensitiveActionAuditEvent, SensitiveActionKind,
 };
 
 #[derive(Debug, Clone)]
@@ -40,6 +40,23 @@ pub struct RestoreRunReport {
     pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ArtifactRetentionReport {
+    pub manifest: ArtifactManifestRecord,
+    pub demoted_tiers: Vec<ArtifactTier>,
+    pub retained_tiers: Vec<ArtifactTier>,
+    pub delete_eligible: bool,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactCleanupRunReport {
+    pub cleanup_run: ArtifactCleanupRecord,
+    pub deleted_artifact: bool,
+    pub deleted_lineage: bool,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactRuntimeError {
     UnknownTransferSession(String),
@@ -63,6 +80,9 @@ pub enum ArtifactRuntimeError {
     },
     MissingTierLocation {
         tier: ArtifactTier,
+    },
+    NoAvailableTierFallback {
+        preferred_tier: ArtifactTier,
     },
     Backend(String),
 }
@@ -98,6 +118,10 @@ impl Display for ArtifactRuntimeError {
             Self::MissingTierLocation { tier } => {
                 write!(f, "missing artifact tier location for tier {tier:?}")
             }
+            Self::NoAvailableTierFallback { preferred_tier } => write!(
+                f,
+                "no available artifact tier fallback for preferred tier {preferred_tier:?}"
+            ),
             Self::Backend(message) => write!(f, "{message}"),
         }
     }

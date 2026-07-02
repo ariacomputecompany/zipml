@@ -21,6 +21,7 @@ use zipml_shared::{
 #[derive(Default)]
 struct RecordingBackend {
     fail_transfer_on_chunk: Option<u32>,
+    fail_restore_on_chunk: Option<u32>,
 }
 
 impl ArtifactBackend for RecordingBackend {
@@ -46,7 +47,7 @@ impl ArtifactBackend for RecordingBackend {
     ) -> Result<RestoreChunkResult, ArtifactRuntimeError> {
         Ok(RestoreChunkResult {
             bytes_restored: chunk.size_bytes,
-            verified: true,
+            verified: self.fail_restore_on_chunk != Some(chunk.chunk_index),
         })
     }
 }
@@ -84,6 +85,19 @@ fn restore_executor_verifies_all_chunks_and_completes_restore() {
     assert_eq!(report.restore_operation.bytes_restored, 16_384);
     assert_eq!(report.restore_operation.verified_chunk_count, 4);
     assert!(report.restore_operation.completed_at.is_some());
+}
+
+#[test]
+fn restore_operation_falls_back_to_cold_tier_when_warm_is_unavailable() {
+    let mut runtime = ArtifactRuntime::new(seed_with_cold_fallback(), RecordingBackend::default())
+        .expect("runtime should build");
+
+    let report = runtime
+        .execute_restore_operation("restore-1")
+        .expect("restore should fall back to cold tier");
+
+    assert_eq!(report.restore_operation.status, "complete");
+    assert_eq!(report.restore_operation.source_tier, ArtifactTier::Cold);
 }
 
 #[test]
@@ -160,6 +174,101 @@ fn artifact_failover_rejects_blocked_peer_recovery_path() {
             ..
         }
     ));
+}
+
+#[test]
+fn transfer_integrity_failure_preserves_partial_progress() {
+    let mut runtime = ArtifactRuntime::new(
+        seed(),
+        RecordingBackend {
+            fail_transfer_on_chunk: Some(2),
+            fail_restore_on_chunk: None,
+        },
+    )
+    .expect("runtime should build");
+
+    let error = runtime
+        .execute_transfer_session("transfer-1")
+        .expect_err("transfer should fail on corrupted chunk");
+
+    assert!(matches!(
+        error,
+        ArtifactRuntimeError::IntegrityVerificationFailed { chunk_id }
+        if chunk_id == "chunk-2"
+    ));
+    let session = &runtime.inventory().transfer_sessions[0];
+    assert_eq!(session.status, "failed");
+    assert_eq!(session.bytes_transferred, 8_192);
+    assert_eq!(session.next_chunk_index, 2);
+}
+
+#[test]
+fn restore_integrity_failure_preserves_verified_offset() {
+    let mut runtime = ArtifactRuntime::new(
+        seed(),
+        RecordingBackend {
+            fail_transfer_on_chunk: None,
+            fail_restore_on_chunk: Some(2),
+        },
+    )
+    .expect("runtime should build");
+
+    let error = runtime
+        .execute_restore_operation("restore-1")
+        .expect_err("restore should fail on corrupted chunk");
+
+    assert!(matches!(
+        error,
+        ArtifactRuntimeError::IntegrityVerificationFailed { chunk_id }
+        if chunk_id == "chunk-2"
+    ));
+    let operation = &runtime.inventory().restore_operations[0];
+    assert_eq!(operation.status, "failed");
+    assert_eq!(operation.bytes_restored, 8_192);
+    assert_eq!(operation.verified_chunk_count, 2);
+}
+
+#[test]
+fn retention_enforcement_demotes_hot_then_warm_after_windows() {
+    let mut runtime = ArtifactRuntime::new(seed_retention_candidate(), RecordingBackend::default())
+        .expect("runtime should build");
+
+    let hot_expired = runtime
+        .enforce_retention("2026-07-03T00:00:00Z")
+        .expect("retention should demote hot");
+    assert_eq!(hot_expired.demoted_tiers, vec![ArtifactTier::Hot]);
+    assert!(hot_expired.retained_tiers.contains(&ArtifactTier::Warm));
+
+    let warm_expired = runtime
+        .enforce_retention("2026-07-10T00:00:00Z")
+        .expect("retention should demote warm");
+    assert_eq!(warm_expired.demoted_tiers, vec![ArtifactTier::Warm]);
+    assert!(!warm_expired.retained_tiers.contains(&ArtifactTier::Warm));
+}
+
+#[test]
+fn cleanup_deletes_expired_unpinned_artifact_and_lineage() {
+    let mut runtime = ArtifactRuntime::new(
+        seed_expired_cleanup_candidate(),
+        RecordingBackend::default(),
+    )
+    .expect("runtime should build");
+
+    let report = runtime
+        .execute_cleanup("checkpoint-tiering", "2026-08-02T00:00:00Z")
+        .expect("cleanup should succeed");
+
+    assert_eq!(report.cleanup_run.status, "complete");
+    assert_eq!(report.cleanup_run.deleted_count, 1);
+    assert!(report.deleted_artifact);
+    assert!(report.deleted_lineage);
+    assert!(runtime.inventory().manifest.tiers.is_empty());
+    assert!(runtime.inventory().lineage.is_none());
+    assert!(runtime
+        .inventory()
+        .tier_locations
+        .iter()
+        .all(|location| !location.available));
 }
 
 fn seed() -> ArtifactRuntimeSeed {
@@ -410,6 +519,87 @@ fn runtime_security() -> BTreeMap<String, RuntimeSecuritySnapshot> {
             worker_security("device-writer-b"),
         ),
     ])
+}
+
+fn seed_with_cold_fallback() -> ArtifactRuntimeSeed {
+    let mut seed = seed();
+    if let Some(warm) = seed
+        .inventory
+        .tier_locations
+        .iter_mut()
+        .find(|location| location.tier == ArtifactTier::Warm)
+    {
+        warm.available = false;
+    }
+    if let Some(warm) = seed
+        .inventory
+        .manifest
+        .tiers
+        .iter_mut()
+        .find(|location| location.tier == ArtifactTier::Warm)
+    {
+        warm.available = false;
+    }
+    seed.inventory
+        .tier_locations
+        .push(ArtifactTierLocationRecord {
+            tier_location_id: "tier-cold-1".to_string(),
+            manifest_id: "manifest-1".to_string(),
+            tier: ArtifactTier::Cold,
+            storage_uri: "s3://zipml-archive/checkpoints/ckpt-1".to_string(),
+            content_hash: "sha256:artifact-1".to_string(),
+            size_bytes: 16_384,
+            available: true,
+            updated_at: "2026-07-01T00:11:30Z".to_string(),
+        });
+    seed.inventory
+        .manifest
+        .tiers
+        .push(zipml_shared::ArtifactTierLocation {
+            tier: ArtifactTier::Cold,
+            storage_uri: "s3://zipml-archive/checkpoints/ckpt-1".to_string(),
+            content_hash: "sha256:artifact-1".to_string(),
+            size_bytes: 16_384,
+            available: true,
+        });
+    seed
+}
+
+fn seed_retention_candidate() -> ArtifactRuntimeSeed {
+    let mut seed = seed();
+    if let Some(policy) = seed.inventory.retention_policies.first_mut() {
+        policy.pinned = false;
+    }
+    if let Some(hot) = seed
+        .inventory
+        .tier_locations
+        .iter_mut()
+        .find(|location| location.tier == ArtifactTier::Hot)
+    {
+        hot.available = true;
+    }
+    if let Some(hot) = seed
+        .inventory
+        .manifest
+        .tiers
+        .iter_mut()
+        .find(|location| location.tier == ArtifactTier::Hot)
+    {
+        hot.available = true;
+    }
+    seed
+}
+
+fn seed_expired_cleanup_candidate() -> ArtifactRuntimeSeed {
+    let mut seed = seed_retention_candidate();
+    seed.inventory.transfer_sessions[0].status = "complete".to_string();
+    seed.inventory.restore_operations[0].status = "complete".to_string();
+    if let Some(policy) = seed.inventory.retention_policies.first_mut() {
+        policy.keep_hot_until = Some("2026-07-02T00:00:00Z".to_string());
+        policy.keep_warm_until = Some("2026-07-09T00:00:00Z".to_string());
+        policy.delete_after = "2026-08-01T00:00:00Z".to_string();
+    }
+    seed
 }
 
 fn peer_blocked_security() -> BTreeMap<String, RuntimeSecuritySnapshot> {
