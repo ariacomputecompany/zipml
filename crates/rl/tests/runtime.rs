@@ -431,6 +431,76 @@ fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
     ));
 }
 
+#[test]
+fn rl_runtime_rejects_corrupt_persisted_replay_state() {
+    let backend = RecordingBackend::default();
+    let (job, contract, assignment) = persisted_identity(
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+    );
+    let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
+    let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+
+    let error = match RlLearnerRuntime::from_persisted_replay_state(
+        RlPersistedReplaySeed {
+            job,
+            assignment,
+            contract,
+            replay_traces: vec![replay_a.clone(), replay_b.clone()],
+            replay_ingestions: vec![
+                sample_replay_ingestion(&replay_a),
+                sample_replay_ingestion(&replay_b),
+            ],
+            replay_indexes: vec![
+                sample_replay_index(&replay_a),
+                ReplayTraceIndexRecord {
+                    integrity_status: ReplayIntegrityStatus::Corrupt,
+                    state: ReplayTraceState::Quarantined,
+                    ..sample_replay_index(&replay_b)
+                },
+            ],
+            replay_actor_bindings: BTreeMap::from([
+                (
+                    "replay-a".to_string(),
+                    RlActorVersionState {
+                        device_id: "device-actor-1".to_string(),
+                        status: RlActorStatus::Healthy,
+                        policy: sample_policy_version(11),
+                    },
+                ),
+                (
+                    "replay-b".to_string(),
+                    RlActorVersionState {
+                        device_id: "device-actor-2".to_string(),
+                        status: RlActorStatus::Healthy,
+                        policy: sample_policy_version(11),
+                    },
+                ),
+            ]),
+            actor_states: vec![
+                RlActorVersionState {
+                    device_id: "device-actor-1".to_string(),
+                    status: RlActorStatus::Healthy,
+                    policy: sample_policy_version(11),
+                },
+                RlActorVersionState {
+                    device_id: "device-actor-2".to_string(),
+                    status: RlActorStatus::Healthy,
+                    policy: sample_policy_version(11),
+                },
+            ],
+            observed_at: "2026-07-01T00:04:00Z".to_string(),
+        },
+        RlRuntimeConfig::default(),
+        backend,
+    ) {
+        Ok(_) => panic!("corrupt replay should fail"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(error, RlRuntimeError::ReplayIndexNotReady { .. }));
+}
+
 fn build_runtime(
     backend: RecordingBackend,
     provider: ExecutionProviderKind,

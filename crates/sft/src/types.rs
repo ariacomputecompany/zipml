@@ -2,8 +2,8 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use zipml_shared::{
-    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord, RoleAssignment,
-    TrainingJob, WorkloadKind,
+    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord, DataLeaseState,
+    RoleAssignment, TrainingJob, WorkloadKind,
 };
 
 use crate::dataset::DatasetCursorSnapshot;
@@ -150,6 +150,10 @@ pub enum SftRuntimeError {
         expected_assignment_id: String,
         actual_assignment_id: String,
     },
+    InvalidDatasetLeaseState {
+        dataset_shard_id: String,
+        state: DataLeaseState,
+    },
     DatasetCursorOwnerMismatch {
         cursor_id: String,
         expected_device_id: String,
@@ -218,6 +222,14 @@ impl Display for SftRuntimeError {
             } => write!(
                 f,
                 "dataset shard {dataset_shard_id} lease belongs to assignment {actual_assignment_id}, expected {expected_assignment_id}"
+            ),
+            Self::InvalidDatasetLeaseState {
+                dataset_shard_id,
+                state,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} is in invalid lease state {:?}",
+                state
             ),
             Self::DatasetCursorOwnerMismatch {
                 cursor_id,

@@ -16,10 +16,6 @@
 
 - add host-backed runtime tests for large fanout, vectorized throughput, and environment crash handling
 
-## Engineer 14
-
-- add runtime and control-plane tests for partial consumption, duplication, and replay corruption
-
 ## Engineer 15
 
 - wire role permission and capability verification into real runtime admission paths

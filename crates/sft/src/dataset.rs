@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
 use zipml_shared::{
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, RoleAssignment,
+    DataLeaseState, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
+    RoleAssignment,
 };
 
 use crate::types::{BatchWindow, SftRuntimeError};
@@ -203,6 +204,12 @@ pub fn derive_assignments_from_persisted_state(
                 dataset_shard_id: dataset_shard_id.clone(),
                 expected_assignment_id: assignment.assignment_id.clone(),
                 actual_assignment_id: lease.assignment_id.clone(),
+            });
+        }
+        if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+            return Err(SftRuntimeError::InvalidDatasetLeaseState {
+                dataset_shard_id: dataset_shard_id.clone(),
+                state: lease.state,
             });
         }
 

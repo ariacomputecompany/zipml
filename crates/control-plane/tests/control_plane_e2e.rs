@@ -590,6 +590,217 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
 }
 
 #[test]
+fn duplicate_delivery_and_replay_corruption_records_round_trip() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-corrupt".to_string(),
+            name: "zipml-corrupt".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-corrupt".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::Actor],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-dup".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-dup".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-dup".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-corrupt".to_string(),
+            workload_kind: WorkloadKind::Sft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: vec!["dataset-dup".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect("submit job");
+
+    control_plane
+        .register_replay_trace(ReplayTrace {
+            replay_trace_id: "trace-bad".to_string(),
+            job_id: "job-dup".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 512,
+            token_count: 65_536,
+            storage_uri: "s3://zipml/replay/trace-bad".to_string(),
+            content_hash: "trace-bad-hash".to_string(),
+            created_at: "2026-07-01T00:10:00Z".to_string(),
+        })
+        .expect("register replay trace");
+
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-dup".to_string(),
+            job_id: "job-dup".to_string(),
+            network_id: "net-corrupt".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "ready".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(3),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    control_plane
+        .upsert_dataset_shard_lease(DatasetShardLeaseRecord {
+            lease_id: "lease-dup".to_string(),
+            dataset_shard_id: "dataset-dup".to_string(),
+            job_id: "job-dup".to_string(),
+            session_id: "session-dup".to_string(),
+            assignment_id: "assignment-dup".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Requeued,
+            lease_epoch: 3,
+            cursor_id: Some("cursor-dup".to_string()),
+            lease_expires_at: Some("2026-07-01T00:20:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:15:00Z".to_string()),
+            requeue_reason: Some(DataRequeueReason::DuplicateDelivery),
+            requeue_count: 2,
+            updated_at: "2026-07-01T00:15:00Z".to_string(),
+        })
+        .expect("upsert duplicate-delivery lease");
+
+    control_plane
+        .upsert_dataset_progress_cursor(DatasetProgressCursorRecord {
+            cursor_id: "cursor-dup".to_string(),
+            dataset_shard_id: "dataset-dup".to_string(),
+            job_id: "job-dup".to_string(),
+            session_id: "session-dup".to_string(),
+            assignment_id: "assignment-dup".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: zipml_shared::DatasetShardState::Requeued,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 96,
+            consumed_samples: 96,
+            consumed_bytes: 3072,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-96".to_string()),
+            updated_at: "2026-07-01T00:15:10Z".to_string(),
+            completed_at: None,
+        })
+        .expect("upsert duplicate cursor");
+
+    control_plane
+        .upsert_replay_trace_ingestion(ReplayTraceIngestionRecord {
+            ingestion_id: "ingest-bad".to_string(),
+            replay_trace_id: "trace-bad".to_string(),
+            job_id: "job-dup".to_string(),
+            state: ReplayTraceState::Quarantined,
+            integrity_status: ReplayIntegrityStatus::Corrupt,
+            sample_count: 512,
+            token_count: 65_536,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            content_hash: "trace-bad-hash".to_string(),
+            storage_uri: "s3://zipml/replay/trace-bad".to_string(),
+            indexed_at: None,
+            created_at: "2026-07-01T00:15:30Z".to_string(),
+            updated_at: "2026-07-01T00:16:00Z".to_string(),
+        })
+        .expect("upsert corrupt replay ingestion");
+
+    control_plane
+        .upsert_replay_trace_index(ReplayTraceIndexRecord {
+            index_id: "index-bad".to_string(),
+            replay_trace_id: "trace-bad".to_string(),
+            job_id: "job-dup".to_string(),
+            state: ReplayTraceState::Quarantined,
+            integrity_status: ReplayIntegrityStatus::Corrupt,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            sample_count: 512,
+            token_count: 65_536,
+            content_hash: "trace-bad-hash".to_string(),
+            dedup_key: "job-dup:trace-bad-hash".to_string(),
+            created_at: "2026-07-01T00:16:00Z".to_string(),
+        })
+        .expect("upsert corrupt replay index");
+
+    let leases = control_plane
+        .dataset_shard_leases("dataset-dup")
+        .expect("load duplicate-delivery leases");
+    let cursors = control_plane
+        .dataset_progress_cursors("dataset-dup")
+        .expect("load duplicate-delivery cursors");
+    let ingestions = control_plane
+        .replay_trace_ingestions("trace-bad")
+        .expect("load corrupt replay ingestions");
+    let indexes = control_plane
+        .replay_trace_indexes("trace-bad")
+        .expect("load corrupt replay indexes");
+
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::DuplicateDelivery));
+    assert_eq!(leases[0].requeue_count, 2);
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(cursors[0].next_sample_offset, 96);
+    assert_eq!(ingestions.len(), 1);
+    assert_eq!(ingestions[0].integrity_status, ReplayIntegrityStatus::Corrupt);
+    assert_eq!(ingestions[0].state, ReplayTraceState::Quarantined);
+    assert_eq!(indexes.len(), 1);
+    assert_eq!(indexes[0].integrity_status, ReplayIntegrityStatus::Corrupt);
+    assert_eq!(indexes[0].state, ReplayTraceState::Quarantined);
+}
+
+#[test]
 fn false_or_incomplete_submissions_are_rejected() {
     let control_plane = ControlPlane::open_in_memory().expect("open control plane");
     control_plane

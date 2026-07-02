@@ -288,6 +288,63 @@ fn persisted_bindings_reject_foreign_lease_owner() {
     ));
 }
 
+#[test]
+fn persisted_bindings_reject_duplicate_delivery_requeue_state() {
+    let backend = RecordingBackend::default();
+    let (job, assignment, config) =
+        runtime_identity(WorkloadKind::AdapterSft, None, None);
+
+    let error = match SftLearnerRuntime::from_persisted_state(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![dataset_shard("dataset-a", 12)],
+        vec![DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-a".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Requeued,
+            lease_epoch: 2,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T00:20:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:10:00Z".to_string()),
+            requeue_reason: Some(DataRequeueReason::DuplicateDelivery),
+            requeue_count: 2,
+            updated_at: "2026-07-01T00:10:00Z".to_string(),
+        }],
+        vec![DatasetProgressCursorRecord {
+            cursor_id: "cursor-1".to_string(),
+            dataset_shard_id: "dataset-a".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: DatasetShardState::Requeued,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 4,
+            consumed_samples: 4,
+            consumed_bytes: 512,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-4".to_string()),
+            updated_at: "2026-07-01T00:10:05Z".to_string(),
+            completed_at: None,
+        }],
+    ) {
+        Ok(_) => panic!("duplicate-delivery requeue state should fail"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        SftRuntimeError::InvalidDatasetLeaseState { .. }
+    ));
+}
+
 fn build_runtime(
     backend: RecordingBackend,
     workload_kind: WorkloadKind,
