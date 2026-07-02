@@ -3,8 +3,8 @@ use environment::{
 };
 use shared::{
     AgentEnvironmentMode, AgentFaultInjectionKind, AgentGoalState, AgentGoalStatus, AgentTaskClass,
-    AgentTaskTemplate, AgentToolInvocation, AgentToolKind, AgentToolResult, AgentToolUseContract,
-    AgentVerifierPolicy, JsonOnlyPolicy, RoleKind, WorkloadKind,
+    AgentTaskScope, AgentTaskTemplate, AgentToolInvocation, AgentToolKind, AgentToolResult,
+    AgentToolUseContract, AgentVerifierPolicy, JsonOnlyPolicy, RoleKind, WorkloadKind,
 };
 
 #[derive(Default)]
@@ -127,6 +127,28 @@ fn agent_runtime_detects_false_finish_wrong_tool_and_schema_violations() {
     assert!(outcome.reward.total_score_micros < 0);
 }
 
+#[test]
+fn agent_runtime_rejects_cross_repo_template_without_multiple_roots() {
+    let mut invalid = template();
+    invalid.scope = AgentTaskScope::CrossRepo;
+    invalid.workspace_roots = vec!["primary".to_string()];
+
+    let error = AgentEnvironmentRuntime::new(
+        contract(),
+        invalid,
+        verifier_policy(),
+        RecordingAgentBackend::default(),
+    )
+    .err()
+    .expect("template should be rejected");
+
+    assert!(matches!(
+        error,
+        AgentEnvironmentError::InvalidContract(message)
+        if message.contains("cross-repo")
+    ));
+}
+
 fn contract() -> AgentToolUseContract {
     AgentToolUseContract {
         contract_id: "agent-contract-1".to_string(),
@@ -158,8 +180,10 @@ fn template() -> AgentTaskTemplate {
     AgentTaskTemplate {
         template_id: "fix-template".to_string(),
         task_class: AgentTaskClass::BugFix,
+        scope: AgentTaskScope::RepoLocal,
         prompt: "Fix the bug and report JSON.".to_string(),
         requires_completion_claim: true,
+        workspace_roots: vec!["primary".to_string()],
         preferred_tool_kinds: vec![AgentToolKind::Patch],
         required_artifacts: vec!["src/lib.rs".to_string()],
         required_completion_markers: vec!["tests_green".to_string()],

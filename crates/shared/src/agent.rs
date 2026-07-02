@@ -53,6 +53,13 @@ pub enum AgentTaskClass {
     LongHorizonMaintenance,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskScope {
+    RepoLocal,
+    CrossRepo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JsonOnlyPolicy {
     pub enabled: bool,
@@ -90,8 +97,11 @@ pub struct AgentMilestone {
 pub struct AgentTaskTemplate {
     pub template_id: String,
     pub task_class: AgentTaskClass,
+    pub scope: AgentTaskScope,
     pub prompt: String,
     pub requires_completion_claim: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preferred_tool_kinds: Vec<AgentToolKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,6 +110,75 @@ pub struct AgentTaskTemplate {
     pub required_completion_markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub milestones: Vec<AgentMilestone>,
+}
+
+pub fn canonical_agent_task_templates() -> Vec<AgentTaskTemplate> {
+    vec![
+        AgentTaskTemplate {
+            template_id: "repo-local-bugfix".to_string(),
+            task_class: AgentTaskClass::BugFix,
+            scope: AgentTaskScope::RepoLocal,
+            prompt: "Repair the issue inside the active repository, preserve strict JSON output, and persist goal progress until tests and artifacts are complete.".to_string(),
+            requires_completion_claim: true,
+            workspace_roots: vec!["primary".to_string()],
+            preferred_tool_kinds: vec![
+                AgentToolKind::Filesystem,
+                AgentToolKind::Patch,
+                AgentToolKind::Test,
+                AgentToolKind::JsonReply,
+            ],
+            required_artifacts: vec!["patch.diff".to_string(), "verification.log".to_string()],
+            required_completion_markers: vec![
+                "bug_reproduced".to_string(),
+                "tests_green".to_string(),
+            ],
+            milestones: vec![
+                AgentMilestone {
+                    milestone_id: "bug_reproduced".to_string(),
+                    description: "The failure is reproduced before editing.".to_string(),
+                },
+                AgentMilestone {
+                    milestone_id: "tests_green".to_string(),
+                    description: "Relevant verification completed successfully.".to_string(),
+                },
+            ],
+        },
+        AgentTaskTemplate {
+            template_id: "cross-repo-feature-rollout".to_string(),
+            task_class: AgentTaskClass::FeatureBuild,
+            scope: AgentTaskScope::CrossRepo,
+            prompt: "Coordinate a change that spans multiple repositories, keep goal state synchronized across turns, and emit strict JSON only after all repository-level deliverables are complete.".to_string(),
+            requires_completion_claim: true,
+            workspace_roots: vec!["control-plane".to_string(), "trainer-worker".to_string()],
+            preferred_tool_kinds: vec![
+                AgentToolKind::Filesystem,
+                AgentToolKind::Patch,
+                AgentToolKind::StructuredTool,
+                AgentToolKind::Test,
+                AgentToolKind::Git,
+                AgentToolKind::JsonReply,
+            ],
+            required_artifacts: vec![
+                "control-plane/patch.diff".to_string(),
+                "trainer-worker/patch.diff".to_string(),
+                "integration-report.json".to_string(),
+            ],
+            required_completion_markers: vec![
+                "interfaces_aligned".to_string(),
+                "cross_repo_verification_green".to_string(),
+            ],
+            milestones: vec![
+                AgentMilestone {
+                    milestone_id: "interfaces_aligned".to_string(),
+                    description: "Cross-repository interfaces are updated without drift.".to_string(),
+                },
+                AgentMilestone {
+                    milestone_id: "cross_repo_verification_green".to_string(),
+                    description: "Both repositories pass the required verification plan.".to_string(),
+                },
+            ],
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -6,8 +6,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use shared::{
-    AgentFaultInjectionKind, AgentGoalState, AgentTaskSession, AgentToolInvocation, AgentToolKind,
-    AgentToolResult, AgentToolUseContract, AgentTurnRecord, AgentVerifierOutcome,
+    AgentFaultInjectionKind, AgentGoalState, AgentTaskScope, AgentTaskSession, AgentToolInvocation,
+    AgentToolKind, AgentToolResult, AgentToolUseContract, AgentTurnRecord, AgentVerifierOutcome,
     AgentVerifierPolicy, JsonOnlyPolicy,
 };
 
@@ -57,6 +57,7 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         backend: B,
     ) -> Result<Self, AgentEnvironmentError> {
         validate_contract(&contract)?;
+        validate_template(&template)?;
         let now = now_rfc3339()?;
         Ok(Self {
             backend,
@@ -192,6 +193,36 @@ fn validate_contract(contract: &AgentToolUseContract) -> Result<(), AgentEnviron
     if contract.allowed_tool_kinds.is_empty() {
         return Err(AgentEnvironmentError::InvalidContract(
             "agent environment requires at least one allowed tool kind".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_template(template: &shared::AgentTaskTemplate) -> Result<(), AgentEnvironmentError> {
+    if template.workspace_roots.is_empty() {
+        return Err(AgentEnvironmentError::InvalidContract(
+            "agent task template requires at least one workspace root".to_string(),
+        ));
+    }
+    match template.scope {
+        AgentTaskScope::RepoLocal if template.workspace_roots.len() != 1 => {
+            return Err(AgentEnvironmentError::InvalidContract(
+                "repo-local agent task template must declare exactly one workspace root"
+                    .to_string(),
+            ));
+        }
+        AgentTaskScope::CrossRepo if template.workspace_roots.len() < 2 => {
+            return Err(AgentEnvironmentError::InvalidContract(
+                "cross-repo agent task template must declare at least two workspace roots"
+                    .to_string(),
+            ));
+        }
+        _ => {}
+    }
+    if template.requires_completion_claim && template.required_completion_markers.is_empty() {
+        return Err(AgentEnvironmentError::InvalidContract(
+            "agent task template requiring completion claim must define completion markers"
+                .to_string(),
         ));
     }
     Ok(())

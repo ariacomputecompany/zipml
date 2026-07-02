@@ -1,8 +1,8 @@
 use shared::{
-    canonical_scenario_matrix, AgentEnvironmentMode, AgentGoalState, AgentGoalStatus,
-    AgentMilestone, AgentTaskClass, AgentTaskTemplate, AgentToolInvocation, AgentToolKind,
-    AgentToolResult, AgentToolUseContract, AgentTurnRecord, AgentVerifierPolicy, JsonOnlyPolicy,
-    RoleKind, WorkloadKind,
+    canonical_agent_task_templates, canonical_scenario_matrix, AgentEnvironmentMode,
+    AgentGoalState, AgentGoalStatus, AgentMilestone, AgentTaskClass, AgentTaskScope,
+    AgentTaskTemplate, AgentToolInvocation, AgentToolKind, AgentToolResult, AgentToolUseContract,
+    AgentTurnRecord, AgentVerifierPolicy, JsonOnlyPolicy, RoleKind, WorkloadKind,
 };
 
 #[test]
@@ -34,8 +34,10 @@ fn agent_environment_contracts_round_trip() {
     let template = AgentTaskTemplate {
         template_id: "long-horizon-fix".to_string(),
         task_class: AgentTaskClass::LongHorizonMaintenance,
+        scope: AgentTaskScope::RepoLocal,
         prompt: "Repair the bug and keep a persisted goal state.".to_string(),
         requires_completion_claim: true,
+        workspace_roots: vec!["primary".to_string()],
         preferred_tool_kinds: vec![AgentToolKind::Patch, AgentToolKind::StructuredTool],
         required_artifacts: vec!["src/lib.rs".to_string()],
         required_completion_markers: vec!["bug_reproduced".to_string(), "tests_green".to_string()],
@@ -106,11 +108,36 @@ fn agent_environment_contracts_round_trip() {
         .expect("serialize agent contracts");
     assert_eq!(json[0]["environment_mode"], "json_only");
     assert_eq!(json[1]["task_class"], "long_horizon_maintenance");
+    assert_eq!(json[1]["scope"], "repo_local");
+    assert_eq!(json[1]["workspace_roots"][0], "primary");
     assert_eq!(
         json[2]["tool_invocations"][0]["tool_kind"],
         "structured_tool"
     );
     assert_eq!(json[3]["strict_schema_checks"], true);
+}
+
+#[test]
+fn canonical_agent_task_templates_cover_repo_local_and_cross_repo_work() {
+    let templates = canonical_agent_task_templates();
+
+    assert_eq!(templates.len(), 2);
+    assert!(templates.iter().any(|template| {
+        template.template_id == "repo-local-bugfix"
+            && template.scope == AgentTaskScope::RepoLocal
+            && template.workspace_roots == vec!["primary".to_string()]
+            && template
+                .required_completion_markers
+                .contains(&"tests_green".to_string())
+    }));
+    assert!(templates.iter().any(|template| {
+        template.template_id == "cross-repo-feature-rollout"
+            && template.scope == AgentTaskScope::CrossRepo
+            && template.workspace_roots.len() >= 2
+            && template
+                .required_completion_markers
+                .contains(&"cross_repo_verification_green".to_string())
+    }));
 }
 
 #[test]
