@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
-    EnvironmentFailureKind, EnvironmentResetReason, EnvironmentWorker,
+    authorize_runtime_request, AuthorizationDeniedReason, AuthorizationRequest,
+    AuthorizationStatus, EnvironmentFailureKind, EnvironmentResetReason, EnvironmentWorker,
     EnvironmentWorkerState, FailoverDecision, ObservationActionTraceBinding, RegroupStrategy,
-    ResumeMode, RoleKind, SimulationThroughputTelemetry, TraceBindingState,
+    ResumeMode, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
+    SimulationThroughputTelemetry, TraceBindingState,
 };
 
 use crate::backend::{EnvironmentBackend, WorkerRestoreRequest, WorkerSession, WorkerStartRequest};
@@ -23,6 +25,7 @@ pub struct EnvironmentRuntime<B> {
     bindings: Vec<ObservationActionTraceBinding>,
     telemetry: SimulationThroughputTelemetry,
     crash_count: u32,
+    security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
@@ -35,6 +38,8 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
         config.validate()?;
         validate_identity(&identity)?;
         validate_workers(&identity, &workers)?;
+        let mut security_audits = Vec::new();
+        validate_runtime_security(&identity, &workers, &mut security_audits)?;
 
         Ok(Self {
             telemetry: initial_telemetry(&identity)?,
@@ -45,6 +50,7 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
             sessions: BTreeMap::new(),
             bindings: Vec::new(),
             crash_count: 0,
+            security_audits,
         })
     }
 
@@ -89,7 +95,9 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
             total_reset_latency_ms += tick.p95_reset_latency_ms;
             latency_samples += 1;
             if was_recovering {
-                resumed_episode_count += tick.active_episode_count.min(worker_snapshot.vector_slot_count);
+                resumed_episode_count += tick
+                    .active_episode_count
+                    .min(worker_snapshot.vector_slot_count);
             }
 
             self.append_bindings(&worker_snapshot, tick.binding_count)?;
@@ -140,6 +148,7 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
                 .workers
                 .iter()
                 .any(|worker| worker.status != EnvironmentWorkerState::Active),
+            security_audits: self.security_audits.clone(),
         })
     }
 
@@ -153,7 +162,9 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
             .workers
             .iter_mut()
             .find(|worker| worker.environment_worker_id == environment_worker_id)
-            .ok_or_else(|| EnvironmentRuntimeError::UnknownWorker(environment_worker_id.to_string()))?;
+            .ok_or_else(|| {
+                EnvironmentRuntimeError::UnknownWorker(environment_worker_id.to_string())
+            })?;
         worker.status = EnvironmentWorkerState::Failed;
         worker.last_failure_kind = Some(failure_kind);
         worker.last_error = Some(error.to_string());
@@ -169,7 +180,9 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
         decision: &FailoverDecision,
     ) -> Result<(), EnvironmentRuntimeError> {
         if decision.role != RoleKind::Environment {
-            return Err(EnvironmentRuntimeError::UnsupportedFailoverRole { role: decision.role });
+            return Err(EnvironmentRuntimeError::UnsupportedFailoverRole {
+                role: decision.role,
+            });
         }
         if decision.resume.mode != ResumeMode::Immediate {
             return Err(EnvironmentRuntimeError::UnsupportedResumeMode {
@@ -194,6 +207,19 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
                     .ok_or(EnvironmentRuntimeError::MissingReplacementDevice {
                         role: decision.role,
                     })?;
+                if let Some(source_device_id) = decision
+                    .transfer_source_device_id
+                    .clone()
+                    .or_else(|| decision.recovery.lost_device_id.clone())
+                {
+                    self.authorize_worker(
+                        &replacement_device_id,
+                        SensitiveActionKind::ConnectPeer,
+                        None,
+                        None,
+                        Some(source_device_id),
+                    )?;
+                }
                 let worker = self
                     .workers
                     .iter_mut()
@@ -247,6 +273,14 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
             return Ok(session.clone());
         }
 
+        self.authorize_worker(
+            &worker.device_id,
+            SensitiveActionKind::ClaimRole,
+            None,
+            None,
+            None,
+        )?;
+
         let session = self.backend.start_worker(&WorkerStartRequest {
             identity: self.identity.clone(),
             worker: worker.clone(),
@@ -270,10 +304,22 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
         worker: &EnvironmentWorker,
         requested_binding_count: u32,
     ) -> Result<(), EnvironmentRuntimeError> {
-        let binding_count = requested_binding_count.min(self.config.max_bindings_per_tick_per_worker);
+        let binding_count =
+            requested_binding_count.min(self.config.max_bindings_per_tick_per_worker);
+        self.authorize_worker(
+            &worker.device_id,
+            SensitiveActionKind::WriteArtifact,
+            Some(SecuredResourceKind::ReplayTrace),
+            Some(format!("replay-{}", self.identity.contract.job_id)),
+            None,
+        )?;
         for idx in 0..binding_count {
             self.bindings.push(ObservationActionTraceBinding {
-                binding_id: format!("{}-binding-{:06}", worker.environment_worker_id, self.bindings.len() + 1),
+                binding_id: format!(
+                    "{}-binding-{:06}",
+                    worker.environment_worker_id,
+                    self.bindings.len() + 1
+                ),
                 replay_trace_id: format!("replay-{}", self.identity.contract.job_id),
                 session_id: format!("env-session-{}", self.identity.contract.job_id),
                 segment_id: format!("segment-{}", self.identity.contract.job_id),
@@ -288,7 +334,10 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
                     .unwrap_or_else(|| "policy-unbound".to_string()),
                 observation_ref: format!("obs://{}/{}", worker.environment_worker_id, idx),
                 action_ref: format!("act://{}/{}", worker.environment_worker_id, idx),
-                next_observation_ref: format!("obs://{}/{}:next", worker.environment_worker_id, idx),
+                next_observation_ref: format!(
+                    "obs://{}/{}:next",
+                    worker.environment_worker_id, idx
+                ),
                 reward_micros: Some(1_000),
                 done: false,
                 truncated: false,
@@ -298,11 +347,74 @@ impl<B: EnvironmentBackend> EnvironmentRuntime<B> {
         }
         Ok(())
     }
+
+    fn authorize_worker(
+        &mut self,
+        principal_device_id: &str,
+        action: SensitiveActionKind,
+        resource_kind: Option<SecuredResourceKind>,
+        resource_id: Option<String>,
+        target_device_id: Option<String>,
+    ) -> Result<(), EnvironmentRuntimeError> {
+        let request = AuthorizationRequest {
+            request_id: format!(
+                "{}-{:?}-{}",
+                self.identity.contract.job_id,
+                action,
+                resource_id
+                    .clone()
+                    .or_else(|| target_device_id.clone())
+                    .unwrap_or_else(|| principal_device_id.to_string())
+            ),
+            network_id: self.identity.network_id.clone(),
+            principal_device_id: Some(principal_device_id.to_string()),
+            principal_user_id: None,
+            action,
+            role: Some(RoleKind::Environment),
+            workload_kind: Some(self.identity.contract.workload_kind),
+            resource_kind,
+            resource_id,
+            target_device_id,
+        };
+        let snapshot = self.identity.security.get(principal_device_id).ok_or(
+            EnvironmentRuntimeError::SecurityDenied {
+                action,
+                reason: AuthorizationDeniedReason::AttestationExpired,
+            },
+        )?;
+        let decision = authorize_runtime_request(snapshot, &request);
+        self.security_audits.push(SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action,
+            status: decision.status,
+            principal_device_id: request.principal_device_id.clone(),
+            principal_user_id: None,
+            role: request.role,
+            workload_kind: request.workload_kind,
+            resource_kind: request.resource_kind,
+            resource_id: request.resource_id.clone(),
+            target_device_id: request.target_device_id.clone(),
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339()?,
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
+        });
+        match decision.status {
+            AuthorizationStatus::Allowed => Ok(()),
+            AuthorizationStatus::Denied => Err(EnvironmentRuntimeError::SecurityDenied {
+                action,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+            }),
+        }
+    }
 }
 
-fn validate_identity(
-    identity: &EnvironmentRuntimeIdentity,
-) -> Result<(), EnvironmentRuntimeError> {
+fn validate_identity(identity: &EnvironmentRuntimeIdentity) -> Result<(), EnvironmentRuntimeError> {
     if identity.contract.role != RoleKind::Environment {
         return Err(EnvironmentRuntimeError::InvalidContractRole(
             identity.contract.role,
@@ -324,6 +436,100 @@ fn validate_workers(
                 worker.environment_worker_id.clone(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_runtime_security(
+    identity: &EnvironmentRuntimeIdentity,
+    workers: &[EnvironmentWorker],
+    security_audits: &mut Vec<SensitiveActionAuditEvent>,
+) -> Result<(), EnvironmentRuntimeError> {
+    for worker in workers {
+        authorize_worker_request(
+            identity,
+            security_audits,
+            &worker.device_id,
+            SensitiveActionKind::ClaimRole,
+            None,
+            None,
+            None,
+        )?;
+        authorize_worker_request(
+            identity,
+            security_audits,
+            &worker.device_id,
+            SensitiveActionKind::WriteArtifact,
+            Some(SecuredResourceKind::ReplayTrace),
+            Some(format!("replay-{}", identity.contract.job_id)),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn authorize_worker_request(
+    identity: &EnvironmentRuntimeIdentity,
+    security_audits: &mut Vec<SensitiveActionAuditEvent>,
+    principal_device_id: &str,
+    action: SensitiveActionKind,
+    resource_kind: Option<SecuredResourceKind>,
+    resource_id: Option<String>,
+    target_device_id: Option<String>,
+) -> Result<(), EnvironmentRuntimeError> {
+    let request = AuthorizationRequest {
+        request_id: format!(
+            "{}-{:?}-{}",
+            identity.contract.job_id,
+            action,
+            resource_id
+                .clone()
+                .or_else(|| target_device_id.clone())
+                .unwrap_or_else(|| principal_device_id.to_string())
+        ),
+        network_id: identity.network_id.clone(),
+        principal_device_id: Some(principal_device_id.to_string()),
+        principal_user_id: None,
+        action,
+        role: Some(RoleKind::Environment),
+        workload_kind: Some(identity.contract.workload_kind),
+        resource_kind,
+        resource_id,
+        target_device_id,
+    };
+    let snapshot = identity.security.get(principal_device_id).ok_or(
+        EnvironmentRuntimeError::SecurityDenied {
+            action,
+            reason: AuthorizationDeniedReason::AttestationExpired,
+        },
+    )?;
+    let decision = authorize_runtime_request(snapshot, &request);
+    security_audits.push(SensitiveActionAuditEvent {
+        audit_id: format!("audit-{}", request.request_id),
+        network_id: request.network_id.clone(),
+        action,
+        status: decision.status,
+        principal_device_id: request.principal_device_id.clone(),
+        principal_user_id: None,
+        role: request.role,
+        workload_kind: request.workload_kind,
+        resource_kind: request.resource_kind,
+        resource_id: request.resource_id.clone(),
+        target_device_id: request.target_device_id.clone(),
+        policy_ids: decision.policy_ids.clone(),
+        occurred_at: now_rfc3339()?,
+        detail: decision
+            .denied_reason
+            .map(|reason| format!("{reason:?}"))
+            .or_else(|| Some("allowed".to_string())),
+    });
+    if decision.status == AuthorizationStatus::Denied {
+        return Err(EnvironmentRuntimeError::SecurityDenied {
+            action,
+            reason: decision
+                .denied_reason
+                .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+        });
     }
     Ok(())
 }
