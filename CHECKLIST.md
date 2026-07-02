@@ -18,6 +18,5 @@
 
 ## Engineer 15
 
-- extend artifact access policy enforcement into artifact transfer and non-learner runtime artifact paths
 - extend peer allow/block enforcement into transport admission and remaining runtime connectivity orchestration
 - extend sensitive action audit logging across artifact and remaining connectivity flows

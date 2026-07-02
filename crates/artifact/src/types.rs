@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use zipml_shared::{
     ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord,
-    ArtifactTransferSessionRecord, FailoverDecision, RestoreOperationRecord, ResumeMode,
-    RetentionPolicyRecord, RoleKind,
+    ArtifactTransferSessionRecord, AuthorizationDeniedReason, FailoverDecision,
+    RestoreOperationRecord, ResumeMode, RetentionPolicyRecord, RoleKind, RuntimeSecuritySnapshot,
+    SensitiveActionAuditEvent, SensitiveActionKind,
 };
 
 #[derive(Debug, Clone)]
 pub struct ArtifactRuntimeSeed {
+    pub network_id: String,
+    pub security: BTreeMap<String, RuntimeSecuritySnapshot>,
     pub inventory: ArtifactRuntimeInventory,
 }
 
@@ -27,22 +31,39 @@ pub struct ArtifactRunReport {
     pub manifest: ArtifactManifestRecord,
     pub transfer_session: ArtifactTransferSessionRecord,
     pub promoted_tier: Option<ArtifactTier>,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RestoreRunReport {
     pub restore_operation: RestoreOperationRecord,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactRuntimeError {
     UnknownTransferSession(String),
     UnknownRestoreOperation(String),
-    UnsupportedFailoverRole { role: RoleKind },
-    MissingReplacementDevice { role: RoleKind },
-    UnsupportedResumeMode { role: RoleKind, resume_mode: ResumeMode },
-    IntegrityVerificationFailed { chunk_id: String },
-    MissingTierLocation { tier: ArtifactTier },
+    SecurityDenied {
+        action: SensitiveActionKind,
+        reason: AuthorizationDeniedReason,
+    },
+    UnsupportedFailoverRole {
+        role: RoleKind,
+    },
+    MissingReplacementDevice {
+        role: RoleKind,
+    },
+    UnsupportedResumeMode {
+        role: RoleKind,
+        resume_mode: ResumeMode,
+    },
+    IntegrityVerificationFailed {
+        chunk_id: String,
+    },
+    MissingTierLocation {
+        tier: ArtifactTier,
+    },
     Backend(String),
 }
 
@@ -55,8 +76,14 @@ impl Display for ArtifactRuntimeError {
             Self::UnknownRestoreOperation(restore_operation_id) => {
                 write!(f, "unknown restore operation {restore_operation_id}")
             }
+            Self::SecurityDenied { action, reason } => {
+                write!(f, "artifact security denied {action:?}: {reason:?}")
+            }
             Self::UnsupportedFailoverRole { role } => {
-                write!(f, "artifact runtime does not support failover role {role:?}")
+                write!(
+                    f,
+                    "artifact runtime does not support failover role {role:?}"
+                )
             }
             Self::MissingReplacementDevice { role } => {
                 write!(f, "missing replacement device for failover role {role:?}")

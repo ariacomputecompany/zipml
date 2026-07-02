@@ -1,16 +1,21 @@
+use std::collections::BTreeMap;
+
 use zipml_artifact::{
     ArtifactBackend, ArtifactRuntime, ArtifactRuntimeError, ArtifactRuntimeInventory,
     ArtifactRuntimeSeed, RestoreChunkResult, TransferChunkResult,
 };
 use zipml_shared::{
-    ArtifactChecksum, ArtifactChunkRecord, ArtifactFormat, ArtifactKind, ArtifactLineageRecord,
-    ArtifactManifestRecord, ArtifactProvenanceKind, ArtifactTier, ArtifactTierLocationRecord,
-    ArtifactTransferDirection, ArtifactTransferSessionRecord, CheckpointFallbackPlan,
-    CheckpointFallbackReason, DeviceStatusUpdate, FailoverDecision, IntegrityAlgorithm,
-    PausePlan, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
-    RestoreOperationRecord, RestoreTargetKind, ResumeMode, ResumePlan, RetentionClass,
-    RetentionPolicyRecord, RoleKind, StaleWorkAction, StaleWorkReclamationPlan, WorkloadKind,
+    ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord, ArtifactFormat,
+    ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactProvenanceKind,
+    ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
+    ArtifactTransferSessionRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
+    DeviceStatusUpdate, FailoverDecision, IntegrityAlgorithm, PausePlan,
+    PeerConnectivityPolicyRecord, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
+    RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
+    RegroupStrategy, RestoreOperationRecord, RestoreTargetKind, ResumeMode, ResumePlan,
+    RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
+    RuntimeSecuritySnapshot, StaleWorkAction, StaleWorkReclamationPlan, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 #[derive(Default)]
@@ -48,7 +53,8 @@ impl ArtifactBackend for RecordingBackend {
 
 #[test]
 fn resumable_download_session_completes_and_promotes_target_tier() {
-    let mut runtime = ArtifactRuntime::new(seed(), RecordingBackend::default());
+    let mut runtime =
+        ArtifactRuntime::new(seed(), RecordingBackend::default()).expect("runtime should build");
 
     let report = runtime
         .execute_transfer_session("transfer-1")
@@ -67,7 +73,8 @@ fn resumable_download_session_completes_and_promotes_target_tier() {
 
 #[test]
 fn restore_executor_verifies_all_chunks_and_completes_restore() {
-    let mut runtime = ArtifactRuntime::new(seed(), RecordingBackend::default());
+    let mut runtime =
+        ArtifactRuntime::new(seed(), RecordingBackend::default()).expect("runtime should build");
 
     let report = runtime
         .execute_restore_operation("restore-1")
@@ -81,7 +88,8 @@ fn restore_executor_verifies_all_chunks_and_completes_restore() {
 
 #[test]
 fn checkpoint_writer_failover_retargets_restore_and_resumes_transfer() {
-    let mut runtime = ArtifactRuntime::new(seed(), RecordingBackend::default());
+    let mut runtime =
+        ArtifactRuntime::new(seed(), RecordingBackend::default()).expect("runtime should build");
 
     runtime
         .apply_failover_decision(&checkpoint_store_failover(
@@ -98,11 +106,70 @@ fn checkpoint_writer_failover_retargets_restore_and_resumes_transfer() {
 
     assert_eq!(transfer.transfer_session.status, "complete");
     assert_eq!(restore.restore_operation.status, "complete");
-    assert_eq!(restore.restore_operation.target_device_id, "device-writer-b");
+    assert_eq!(
+        restore.restore_operation.target_device_id,
+        "device-writer-b"
+    );
+}
+
+#[test]
+fn transfer_runtime_rejects_artifact_without_security_grant() {
+    let mut seed = seed();
+    for snapshot in seed.security.values_mut() {
+        snapshot.artifact_policies.clear();
+        snapshot
+            .worker_trust
+            .as_mut()
+            .expect("trust")
+            .allow_untrusted_artifact_write = false;
+    }
+
+    let error = match ArtifactRuntime::new(seed, RecordingBackend::default()) {
+        Ok(_) => panic!("artifact transfer should be denied without grant"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        ArtifactRuntimeError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::ReadArtifact,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn artifact_failover_rejects_blocked_peer_recovery_path() {
+    let mut runtime = ArtifactRuntime::new(
+        seed_with_security(peer_blocked_security()),
+        RecordingBackend::default(),
+    )
+    .expect("runtime should build");
+
+    let error = runtime
+        .apply_failover_decision(&checkpoint_store_failover(
+            "device-writer-a",
+            "device-writer-b",
+        ))
+        .expect_err("peer-blocked failover should be denied");
+
+    assert!(matches!(
+        error,
+        ArtifactRuntimeError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::ConnectPeer,
+            ..
+        }
+    ));
 }
 
 fn seed() -> ArtifactRuntimeSeed {
+    seed_with_security(runtime_security())
+}
+
+fn seed_with_security(security: BTreeMap<String, RuntimeSecuritySnapshot>) -> ArtifactRuntimeSeed {
     ArtifactRuntimeSeed {
+        network_id: "net-1".to_string(),
+        security,
         inventory: ArtifactRuntimeInventory {
             manifest: ArtifactManifestRecord {
                 manifest_id: "manifest-1".to_string(),
@@ -329,5 +396,82 @@ fn checkpoint_store_failover(
             last_error: None,
         }],
         reason: "checkpoint writer loss failover".to_string(),
+    }
+}
+
+fn runtime_security() -> BTreeMap<String, RuntimeSecuritySnapshot> {
+    BTreeMap::from([
+        (
+            "device-writer-a".to_string(),
+            worker_security("device-writer-a"),
+        ),
+        (
+            "device-writer-b".to_string(),
+            worker_security("device-writer-b"),
+        ),
+    ])
+}
+
+fn peer_blocked_security() -> BTreeMap<String, RuntimeSecuritySnapshot> {
+    let mut security = runtime_security();
+    if let Some(snapshot) = security.get_mut("device-writer-b") {
+        snapshot.peer_policies.clear();
+    }
+    security
+}
+
+fn worker_security(device_id: &str) -> RuntimeSecuritySnapshot {
+    RuntimeSecuritySnapshot {
+        worker_trust: Some(WorkerTrustRecord {
+            device_id: device_id.to_string(),
+            network_id: "net-1".to_string(),
+            pool_id: Some("pool-artifact".to_string()),
+            trust_tier: "privileged".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: false,
+            allowed_roles: vec!["checkpoint_store".to_string()],
+            allowed_workloads: vec!["rl_learn".to_string()],
+            verified_at: "2026-07-01T00:00:00Z".to_string(),
+            expires_at: None,
+        }),
+        role_policies: vec![RolePermissionPolicyRecord {
+            rule_id: format!("{device_id}-checkpoint-store"),
+            network_id: "net-1".to_string(),
+            role: "checkpoint_store".to_string(),
+            allowed_capabilities: vec![
+                "claim_role".to_string(),
+                "read_artifact".to_string(),
+                "write_artifact".to_string(),
+                "manage_peers".to_string(),
+            ],
+            required_trust_tier: "standard".to_string(),
+            allowed_workloads: vec!["rl_learn".to_string()],
+            allow_cross_pool_claims: false,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        }],
+        artifact_policies: vec![ArtifactAccessPolicyRecord {
+            policy_id: format!("{device_id}-ckpt-1"),
+            network_id: "net-1".to_string(),
+            resource_kind: "checkpoint".to_string(),
+            resource_id: "ckpt-1".to_string(),
+            access_mode: "read_write".to_string(),
+            allowed_roles: vec!["checkpoint_store".to_string()],
+            allowed_device_ids: vec![device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        }],
+        peer_policies: vec![PeerConnectivityPolicyRecord {
+            policy_id: format!("{device_id}-to-device-writer-a"),
+            network_id: "net-1".to_string(),
+            source_device_id: device_id.to_string(),
+            target_device_id: "device-writer-a".to_string(),
+            direction: "one_way".to_string(),
+            disposition: "allow".to_string(),
+            reason: "checkpoint failover".to_string(),
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        }],
     }
 }
