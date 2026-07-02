@@ -316,6 +316,27 @@ pub enum TrainerWorkerRpcMethod {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainerWorkerKind {
+    Sft,
+    Preference,
+    Rl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerPayload<T> {
+    pub trainer_kind: TrainerWorkerKind,
+    #[serde(flatten)]
+    pub body: T,
+}
+
+impl<T> TrainerWorkerPayload<T> {
+    pub fn new(trainer_kind: TrainerWorkerKind, body: T) -> Self {
+        Self { trainer_kind, body }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrainerWorkerRpcRequest {
     pub request_id: String,

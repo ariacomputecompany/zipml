@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use shared::{
-    ExternalTrainerBackend, RoleAssignment, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, TrainingJob,
+    ExternalTrainerBackend, RoleAssignment, TrainerWorkerKind, TrainerWorkerPayload,
+    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob,
 };
 
 use crate::types::{
@@ -286,7 +286,6 @@ pub struct NativeSftTrainerBackend {
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftStartPayload {
-    trainer_kind: String,
     request: BackendStartRequest,
     assets: NativeTrainerAssets,
     config: NativeTrainerConfig,
@@ -294,32 +293,27 @@ struct PytorchSftStartPayload {
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftRestorePayload {
-    trainer_kind: String,
     checkpoint: LearnerCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftMicroBatchPayload {
-    trainer_kind: String,
     slice: MicroBatchSlice,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftFinishPayload {
-    trainer_kind: String,
     window_id: String,
     optimizer_step: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftCheckpointPayload {
-    trainer_kind: String,
     checkpoint: LearnerCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchSftExportPayload {
-    trainer_kind: String,
     export: ExportArtifact,
 }
 
@@ -966,12 +960,14 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
-            &PytorchSftStartPayload {
-                trainer_kind: "sft".to_string(),
-                request: request.clone(),
-                assets: self.assets.clone(),
-                config: self.config.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftStartPayload {
+                    request: request.clone(),
+                    assets: self.assets.clone(),
+                    config: self.config.clone(),
+                },
+            ),
         )
     }
 
@@ -983,10 +979,12 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::RestoreCheckpoint,
             Some(&session.session_id),
-            &PytorchSftRestorePayload {
-                trainer_kind: "sft".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftRestorePayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -999,10 +997,12 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         self.rpc(
             TrainerWorkerRpcMethod::RunMicroBatch,
             Some(&session.session_id),
-            &PytorchSftMicroBatchPayload {
-                trainer_kind: "sft".to_string(),
-                slice: slice.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftMicroBatchPayload {
+                    slice: slice.clone(),
+                },
+            ),
         )
     }
 
@@ -1015,11 +1015,13 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         self.rpc(
             TrainerWorkerRpcMethod::FinishOptimizerStep,
             Some(&session.session_id),
-            &PytorchSftFinishPayload {
-                trainer_kind: "sft".to_string(),
-                window_id: window_id.to_string(),
-                optimizer_step,
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftFinishPayload {
+                    window_id: window_id.to_string(),
+                    optimizer_step,
+                },
+            ),
         )
     }
 
@@ -1031,10 +1033,12 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::WriteCheckpoint,
             Some(&session.session_id),
-            &PytorchSftCheckpointPayload {
-                trainer_kind: "sft".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftCheckpointPayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -1047,10 +1051,12 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::PublishExport,
             Some(&session.session_id),
-            &PytorchSftExportPayload {
-                trainer_kind: "sft".to_string(),
-                export: export.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Sft,
+                PytorchSftExportPayload {
+                    export: export.clone(),
+                },
+            ),
         )?;
         Ok(())
     }

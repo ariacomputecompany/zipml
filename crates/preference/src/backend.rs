@@ -10,8 +10,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use shared::{
-    ExternalTrainerBackend, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse,
+    ExternalTrainerBackend, TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,32 +113,27 @@ pub enum SelectedPreferenceBackend {
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchPreferenceStartPayload {
-    trainer_kind: String,
     request: BackendStartRequest,
     artifact_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchPreferenceRestorePayload {
-    trainer_kind: String,
     checkpoint: RuntimeCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchPreferenceWindowPayload {
-    trainer_kind: String,
     request: BackendWindowRequest,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchPreferenceCheckpointPayload {
-    trainer_kind: String,
     checkpoint: RuntimeCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchPreferenceMetricsPayload {
-    trainer_kind: String,
     publication: PreferenceMetricPublication,
 }
 
@@ -664,11 +659,13 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
-            &PytorchPreferenceStartPayload {
-                trainer_kind: "preference".to_string(),
-                request: request.clone(),
-                artifact_root: self.artifact_root.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Preference,
+                PytorchPreferenceStartPayload {
+                    request: request.clone(),
+                    artifact_root: self.artifact_root.clone(),
+                },
+            ),
         )
     }
 
@@ -680,10 +677,12 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::RestoreCheckpoint,
             Some(&session.session_id),
-            &PytorchPreferenceRestorePayload {
-                trainer_kind: "preference".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Preference,
+                PytorchPreferenceRestorePayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -696,10 +695,12 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         self.rpc(
             TrainerWorkerRpcMethod::RunPreferenceWindow,
             Some(&session.session_id),
-            &PytorchPreferenceWindowPayload {
-                trainer_kind: "preference".to_string(),
-                request: request.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Preference,
+                PytorchPreferenceWindowPayload {
+                    request: request.clone(),
+                },
+            ),
         )
     }
 
@@ -711,10 +712,12 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::WriteCheckpoint,
             Some(&session.session_id),
-            &PytorchPreferenceCheckpointPayload {
-                trainer_kind: "preference".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Preference,
+                PytorchPreferenceCheckpointPayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -727,10 +730,12 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::PublishMetrics,
             Some(&session.session_id),
-            &PytorchPreferenceMetricsPayload {
-                trainer_kind: "preference".to_string(),
-                publication: publication.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Preference,
+                PytorchPreferenceMetricsPayload {
+                    publication: publication.clone(),
+                },
+            ),
         )?;
         Ok(())
     }

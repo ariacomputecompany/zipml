@@ -2,8 +2,8 @@ use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRunti
 use serde::{Deserialize, Serialize};
 use shared::{
     ExternalTrainerBackend, ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace,
-    RolloutTraceEnvelope, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, TrainingJob,
+    RolloutTraceEnvelope, TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -109,7 +109,6 @@ pub enum SelectedRlTrainerBackend {
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchRlStartPayload {
-    trainer_kind: String,
     request: BackendStartRequest,
     assets: NativeRlTrainerAssets,
     config: NativeRlConfig,
@@ -117,25 +116,21 @@ struct PytorchRlStartPayload {
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchRlRestorePayload {
-    trainer_kind: String,
     checkpoint: RlLearnerCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchRlUpdatePayload {
-    trainer_kind: String,
     request: BackendUpdateRequest,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchRlCheckpointPayload {
-    trainer_kind: String,
     checkpoint: RlLearnerCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct PytorchRlPublicationPayload {
-    trainer_kind: String,
     publication: RlPolicyPublicationRecord,
 }
 
@@ -999,12 +994,14 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
-            &PytorchRlStartPayload {
-                trainer_kind: "rl".to_string(),
-                request: request.clone(),
-                assets: self.assets.clone(),
-                config: self.config.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rl,
+                PytorchRlStartPayload {
+                    request: request.clone(),
+                    assets: self.assets.clone(),
+                    config: self.config.clone(),
+                },
+            ),
         )
     }
 
@@ -1016,10 +1013,12 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::RestoreCheckpoint,
             Some(&session.session_id),
-            &PytorchRlRestorePayload {
-                trainer_kind: "rl".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rl,
+                PytorchRlRestorePayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -1032,10 +1031,12 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         self.rpc(
             TrainerWorkerRpcMethod::RunRlUpdate,
             Some(&session.session_id),
-            &PytorchRlUpdatePayload {
-                trainer_kind: "rl".to_string(),
-                request: request.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rl,
+                PytorchRlUpdatePayload {
+                    request: request.clone(),
+                },
+            ),
         )
     }
 
@@ -1047,10 +1048,12 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::WriteCheckpoint,
             Some(&session.session_id),
-            &PytorchRlCheckpointPayload {
-                trainer_kind: "rl".to_string(),
-                checkpoint: checkpoint.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rl,
+                PytorchRlCheckpointPayload {
+                    checkpoint: checkpoint.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
@@ -1063,10 +1066,12 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         let _: serde_json::Value = self.rpc(
             TrainerWorkerRpcMethod::PublishPolicy,
             Some(&session.session_id),
-            &PytorchRlPublicationPayload {
-                trainer_kind: "rl".to_string(),
-                publication: publication.clone(),
-            },
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rl,
+                PytorchRlPublicationPayload {
+                    publication: publication.clone(),
+                },
+            ),
         )?;
         Ok(())
     }
