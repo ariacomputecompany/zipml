@@ -106,7 +106,6 @@ Own environment execution interfaces and simulation surfaces for RL workloads.
 
 Checklist:
 
-- implement local and remote environment worker modes
 - add host-backed runtime tests for large fanout, vectorized throughput, and
   environment crash handling
 
@@ -126,10 +125,9 @@ Own runtime recovery and failover semantics across all workload families. Define
 
 Checklist:
 
-- wire environment worker loss handling into the live environment/runtime control path
 - wire checkpoint writer loss handling into the live artifact/runtime control path
 - wire stale work reclamation and reassignment into scheduler execution paths
-- add role-loss end-to-end tests for environment worker and checkpoint writer loss across live runtime paths
+- add role-loss end-to-end tests for checkpoint writer loss across live runtime paths
 
 Boundary:
 

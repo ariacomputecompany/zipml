@@ -2,6 +2,7 @@
 members = [
     "crates/zipml-cli",
     "crates/zipml-control-plane",
+    "crates/zipml-environment",
     "crates/zipml-preference",
     "crates/zipml-rl",
     "crates/zipml-rollout",
