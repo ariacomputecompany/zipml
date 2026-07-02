@@ -102,7 +102,7 @@ class TrainerWorkerRuntime:
             resolved_cuda_available = cuda_available()
         else:
             status = "degraded_missing_torch"
-        payload = {
+        payload: JsonDict = {
             "worker_id": self.worker_id,
             "backend": "pytorch_worker",
             "runtime_family": self.runtime_family,
@@ -115,6 +115,11 @@ class TrainerWorkerRuntime:
             "torch_version": resolved_torch_version,
             "cuda_available": resolved_cuda_available,
         }
+        if self.runtime_family == "rollout":
+            session_id = self.current_session_id()
+            if session_id is not None and session_id in self.rollout_sessions:
+                rollout_state = self.rollout.inspect_runtime(session_id)
+                payload["rollout_runtime"] = rollout_state
         atomic_json_write(self.paths.health_path, payload)
         return payload
 
@@ -237,6 +242,14 @@ class TrainerWorkerRuntime:
                 },
             },
         )
+        if session.runtime_family == "rollout" and session.session_id in self.rollout_sessions:
+            metrics_payload = cast(
+                JsonDict, json.loads(self.paths.metrics_path.read_text(encoding="utf-8"))
+            )
+            metrics_payload["metrics"]["output"]["rollout_runtime"] = (
+                self.rollout.inspect_runtime(session.session_id)
+            )
+            atomic_json_write(self.paths.metrics_path, metrics_payload)
 
     def persist_rollout_state(self, session_id: str) -> None:
         if self.runtime_family != "rollout":
@@ -348,7 +361,10 @@ class TrainerWorkerRuntime:
             "health_check": self._health_request,
             "start_session": self._start_session,
             "activate_rollout_policy": self._activate_rollout_policy,
+            "inspect_rollout_runtime": self._inspect_rollout_runtime,
+            "release_rollout_memory": self._release_rollout_memory,
             "restore_checkpoint": self._restore_checkpoint,
+            "resume_rollout_memory": self._resume_rollout_memory,
             "refresh_rollout_weights": self._refresh_rollout_weights,
             "run_micro_batch": self._run_micro_batch,
             "generate_rollout_batch": self._generate_rollout_batch,
@@ -452,6 +468,24 @@ class TrainerWorkerRuntime:
             session_id,
             RolloutActivatePolicyPayload.from_json(trainer_payload),
         )
+
+    def _inspect_rollout_runtime(
+        self, session_id: str | None, payload: JsonDict
+    ) -> JsonDict:
+        _ = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.inspect_runtime(session_id)
+
+    def _release_rollout_memory(
+        self, session_id: str | None, payload: JsonDict
+    ) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.release_memory(session_id, trainer_payload)
+
+    def _resume_rollout_memory(
+        self, session_id: str | None, payload: JsonDict
+    ) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.resume_memory(session_id, trainer_payload)
 
     def _refresh_rollout_weights(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._require_trainer_payload(payload, "rollout")

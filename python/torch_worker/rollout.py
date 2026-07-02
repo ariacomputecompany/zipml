@@ -42,6 +42,51 @@ class RolloutBackend:
     def _framework_name(assets: JsonDict) -> str:
         return str(assets.get("framework", "pytorch")).strip().lower()
 
+    @staticmethod
+    def _set_region_resident(
+        state: RolloutSessionState, region: str, resident: bool
+    ) -> None:
+        region_state = dict(state.memory_regions.get(region) or {})
+        region_state["resident"] = resident
+        region_state.setdefault("bytes_reserved", None)
+        state.memory_regions[region] = region_state
+
+    def inspect_runtime(self, session_id: str | None) -> JsonDict:
+        state = self.require_session(session_id)
+        return {
+            "binding": dict(state.binding),
+            "lifecycle_state": state.lifecycle_state,
+            "active_weight_version_label": state.active_weight_version_label,
+            "active_routing_artifact_id": state.active_routing.get("routing_artifact_id"),
+            "active_batch_count": state.active_batch_count,
+            "pending_prompt_count": state.pending_prompt_count,
+            "draining": state.draining,
+            "memory_regions": [
+                {
+                    "region": region,
+                    "resident": bool(region_state.get("resident", False)),
+                    "bytes_reserved": region_state.get("bytes_reserved"),
+                }
+                for region, region_state in state.memory_regions.items()
+            ],
+        }
+
+    def release_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        state = self.require_session(session_id)
+        regions = cast(list[object], payload.get("regions") or [])
+        for region in regions:
+            self._set_region_resident(state, str(region), False)
+        self.runtime.persist_rollout_state(state.session.session_id)
+        return self.inspect_runtime(state.session.session_id)
+
+    def resume_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        state = self.require_session(session_id)
+        regions = cast(list[object], payload.get("regions") or [])
+        for region in regions:
+            self._set_region_resident(state, str(region), True)
+        self.runtime.persist_rollout_state(state.session.session_id)
+        return self.inspect_runtime(state.session.session_id)
+
     def start_session(self, payload: RolloutStartSessionPayload) -> JsonDict:
         request = payload.request
         identity = dict(request["identity"])
@@ -96,6 +141,7 @@ class RolloutBackend:
             config=config,
             binding=binding,
         )
+        self._set_region_resident(state, "weights", False)
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
         self.runtime.persist_rollout_state(session.session_id)
@@ -114,6 +160,9 @@ class RolloutBackend:
         state.active_routing = dict(payload.routing)
         state.active_weight_version_label = publication.get("weight_version_label")
         state.session.model_ref = publication.get("model_version_id")
+        state.lifecycle_state = "ready"
+        self._set_region_resident(state, "weights", True)
+        self._set_region_resident(state, "routing_cache", False)
         self.runtime.persist_rollout_state(state.session.session_id)
         return {
             "binding": dict(state.binding),
@@ -126,6 +175,14 @@ class RolloutBackend:
         state = self.require_session(session_id)
         request = dict(payload.request)
         state.active_weight_version_label = str(request["target_weight_version_label"])
+        flush_cache = bool(request.get("policy", {}).get("flush_cache", False))
+        recapture_execution_graph = bool(
+            request.get("policy", {}).get("recapture_execution_graph", False)
+        )
+        if flush_cache:
+            self._set_region_resident(state, "kv_cache", False)
+            self._set_region_resident(state, "activations", False)
+            self._set_region_resident(state, "routing_cache", False)
         # Preserve the refit result contract so the real backend can later replace this
         # fixture bookkeeping with actual weight materialization without changing the RPC shape.
         result = {
@@ -134,6 +191,15 @@ class RolloutBackend:
             "routing_cache_resident": request.get("source", {}).get("source_kind")
             == "from_distributed",
         }
+        self._set_region_resident(state, "weights", True)
+        self._set_region_resident(
+            state, "routing_cache", bool(result["routing_cache_resident"])
+        )
+        self._set_region_resident(state, "activations", recapture_execution_graph)
+        state.lifecycle_state = "ready"
+        state.active_batch_count = 0
+        state.pending_prompt_count = 0
+        state.draining = False
         state.refresh_history.append(
             {
                 "refit_id": request["refit_id"],
@@ -154,6 +220,18 @@ class RolloutBackend:
         token_count = 0
         routing = cast(JsonDict, shard.get("routing_provenance") or {})
         expert_count = _coerce_int(routing, "expert_count", 1)
+        state.lifecycle_state = "executing_rollout"
+        state.active_batch_count = 1
+        state.pending_prompt_count = len(prompts)
+        state.draining = False
+        self._set_region_resident(state, "kv_cache", True)
+        self._set_region_resident(state, "activations", True)
+        self._set_region_resident(state, "weights", True)
+        self._set_region_resident(
+            state,
+            "routing_cache",
+            bool(routing.get("routing_artifact_id")) or expert_count > 1,
+        )
         for index, prompt in enumerate(prompts):
             input_token_count = int(prompt["input_token_count"])
             output_token_count = int(prompt["max_output_tokens"])
@@ -186,6 +264,12 @@ class RolloutBackend:
             )
         actor_compute_ms = math.ceil((token_count * 1000) / 1500) + expert_count
         state.session.processed_items += len(prompts)
+        state.lifecycle_state = "ready"
+        state.active_batch_count = 0
+        state.pending_prompt_count = 0
+        state.draining = False
+        self._set_region_resident(state, "kv_cache", False)
+        self._set_region_resident(state, "activations", False)
         self.runtime.persist_rollout_state(state.session.session_id)
         resolved_torch_version: str | None = None
         resolved_cuda_available = False

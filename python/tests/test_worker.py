@@ -749,6 +749,21 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     },
                 }
             )
+            inspect_after_activate = runtime.handle_request(
+                {
+                    "request_id": "rollout-inspect",
+                    "session_id": session_id,
+                    "method": "inspect_rollout_runtime",
+                    "payload": {"trainer_kind": "rollout"},
+                }
+            )
+            self.assertTrue(inspect_after_activate["success"])
+            weights_region = next(
+                region
+                for region in inspect_after_activate["payload"]["memory_regions"]
+                if region["region"] == "weights"
+            )
+            self.assertTrue(weights_region["resident"])
             runtime.handle_request(
                 {
                     "request_id": "rollout-generate",
@@ -895,6 +910,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 metrics["metrics"]["output"]["recovered_from_persisted_state"]
             )
+            self.assertIn("rollout_runtime", metrics["metrics"]["output"])
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
     def test_sft_session_runs_micro_batch_and_writes_checkpoint(self) -> None:
@@ -1104,6 +1120,16 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(activate["success"])
+            inspect = runtime.handle_request(
+                {
+                    "request_id": "req-inspect-activate",
+                    "session_id": session_id,
+                    "method": "inspect_rollout_runtime",
+                    "payload": {"trainer_kind": "rollout"},
+                }
+            )
+            self.assertTrue(inspect["success"])
+            self.assertEqual(inspect["payload"]["lifecycle_state"], "ready")
 
             generate = runtime.handle_request(
                 {
@@ -1190,6 +1216,44 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertIn(
                 "pytorch-rollout-test-fixture",
                 generate["payload"]["prompts"][0]["completion_text"],
+            )
+            release = runtime.handle_request(
+                {
+                    "request_id": "req-release",
+                    "session_id": session_id,
+                    "method": "release_rollout_memory",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "regions": ["weights", "routing_cache"],
+                    },
+                }
+            )
+            self.assertTrue(release["success"])
+            self.assertFalse(
+                next(
+                    region["resident"]
+                    for region in release["payload"]["memory_regions"]
+                    if region["region"] == "weights"
+                )
+            )
+            resume = runtime.handle_request(
+                {
+                    "request_id": "req-resume",
+                    "session_id": session_id,
+                    "method": "resume_rollout_memory",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "regions": ["weights"],
+                    },
+                }
+            )
+            self.assertTrue(resume["success"])
+            self.assertTrue(
+                next(
+                    region["resident"]
+                    for region in resume["payload"]["memory_regions"]
+                    if region["region"] == "weights"
+                )
             )
 
             reward = runtime.handle_request(

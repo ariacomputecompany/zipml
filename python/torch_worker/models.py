@@ -33,6 +33,15 @@ def _empty_json_dict_list() -> list[JsonDict]:
     return []
 
 
+def _default_rollout_memory_regions() -> JsonDict:
+    return {
+        "kv_cache": {"resident": False, "bytes_reserved": None},
+        "weights": {"resident": False, "bytes_reserved": None},
+        "activations": {"resident": False, "bytes_reserved": None},
+        "routing_cache": {"resident": False, "bytes_reserved": None},
+    }
+
+
 def _default_preference_params() -> list[float]:
     return [1.0, 0.0, 0.0]
 
@@ -502,6 +511,11 @@ class RolloutSessionState:
     active_routing: JsonDict = field(default_factory=_empty_json_dict)
     active_weight_version_label: str | None = None
     refresh_history: list[JsonDict] = field(default_factory=_empty_json_dict_list)
+    lifecycle_state: str = "waiting_for_policy"
+    memory_regions: JsonDict = field(default_factory=_default_rollout_memory_regions)
+    active_batch_count: int = 0
+    pending_prompt_count: int = 0
+    draining: bool = False
 
     def to_json(self) -> JsonDict:
         return {
@@ -515,6 +529,14 @@ class RolloutSessionState:
             "active_routing": dict(self.active_routing),
             "active_weight_version_label": self.active_weight_version_label,
             "refresh_history": [dict(item) for item in self.refresh_history],
+            "lifecycle_state": self.lifecycle_state,
+            "memory_regions": {
+                region: dict(value)
+                for region, value in self.memory_regions.items()
+            },
+            "active_batch_count": self.active_batch_count,
+            "pending_prompt_count": self.pending_prompt_count,
+            "draining": self.draining,
             "recovery_contract": {
                 "inflight_generation_resumable": False,
                 "preserved_state": [
@@ -554,6 +576,17 @@ class RolloutSessionState:
             refresh_history=[
                 dict(cast(JsonDict, item)) for item in payload.get("refresh_history", [])
             ],
+            lifecycle_state=str(payload.get("lifecycle_state") or "waiting_for_policy"),
+            memory_regions={
+                str(region): dict(cast(JsonDict, value))
+                for region, value in cast(
+                    JsonDict,
+                    payload.get("memory_regions") or _default_rollout_memory_regions(),
+                ).items()
+            },
+            active_batch_count=int(payload.get("active_batch_count", 0)),
+            pending_prompt_count=int(payload.get("pending_prompt_count", 0)),
+            draining=bool(payload.get("draining", False)),
         )
 
 

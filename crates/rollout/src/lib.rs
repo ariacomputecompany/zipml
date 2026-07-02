@@ -420,6 +420,24 @@ pub struct WeightRefreshResult {
     pub routing_cache_resident: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRuntimeStateRequest {
+    pub regions: Vec<RolloutMemoryRegion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackendRuntimeState {
+    pub lifecycle_state: ActorLifecycleState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_routing_artifact_id: Option<String>,
+    pub active_batch_count: u32,
+    pub pending_prompt_count: u32,
+    pub draining: bool,
+    pub memory_regions: Vec<RolloutEngineMemoryRegionStatus>,
+}
+
 pub trait RolloutGenerationBackend {
     fn backend_name(&self) -> &'static str;
 
@@ -472,6 +490,29 @@ pub trait RolloutGenerationBackend {
         shard: &RolloutShardSpec,
         prompts: &[RolloutPrompt],
     ) -> Result<(Vec<BackendVerifierResult>, u64), RolloutError>;
+
+    fn inspect_runtime_state(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        Ok(None)
+    }
+
+    fn release_memory(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        _regions: &[RolloutMemoryRegion],
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        Ok(None)
+    }
+
+    fn resume_memory(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        _regions: &[RolloutMemoryRegion],
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -767,6 +808,20 @@ pub struct WorkerGeneratedBatch {
     pub actor_compute_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRuntimeStateResponse {
+    pub binding: GenerationBackendBinding,
+    pub lifecycle_state: ActorLifecycleState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_routing_artifact_id: Option<String>,
+    pub active_batch_count: u32,
+    pub pending_prompt_count: u32,
+    pub draining: bool,
+    pub memory_regions: Vec<RolloutEngineMemoryRegionStatus>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PytorchRolloutBackend {
     assets: PytorchRolloutAssets,
@@ -882,6 +937,23 @@ impl PytorchRolloutBackend {
     fn require_session_id(&self) -> Result<&str, RolloutError> {
         self.session_id.as_deref().ok_or_else(|| {
             RolloutError::Backend("rollout worker session has not been started".to_string())
+        })
+    }
+
+    fn fetch_runtime_state(&self) -> Result<BackendRuntimeState, RolloutError> {
+        let response: RolloutRuntimeStateResponse = self.rpc(
+            TrainerWorkerRpcMethod::InspectRolloutRuntime,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(TrainerWorkerKind::Rollout, serde_json::json!({})),
+        )?;
+        Ok(BackendRuntimeState {
+            lifecycle_state: response.lifecycle_state,
+            active_weight_version_label: response.active_weight_version_label,
+            active_routing_artifact_id: response.active_routing_artifact_id,
+            active_batch_count: response.active_batch_count,
+            pending_prompt_count: response.pending_prompt_count,
+            draining: response.draining,
+            memory_regions: response.memory_regions,
         })
     }
 }
@@ -1064,6 +1136,65 @@ impl RolloutGenerationBackend for PytorchRolloutBackend {
             ),
         )?;
         Ok((response.results, response.latency_ms))
+    }
+
+    fn inspect_runtime_state(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        Ok(Some(self.fetch_runtime_state()?))
+    }
+
+    fn release_memory(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        regions: &[RolloutMemoryRegion],
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        let response: RolloutRuntimeStateResponse = self.rpc(
+            TrainerWorkerRpcMethod::ReleaseRolloutMemory,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                RolloutRuntimeStateRequest {
+                    regions: regions.to_vec(),
+                },
+            ),
+        )?;
+        Ok(Some(BackendRuntimeState {
+            lifecycle_state: response.lifecycle_state,
+            active_weight_version_label: response.active_weight_version_label,
+            active_routing_artifact_id: response.active_routing_artifact_id,
+            active_batch_count: response.active_batch_count,
+            pending_prompt_count: response.pending_prompt_count,
+            draining: response.draining,
+            memory_regions: response.memory_regions,
+        }))
+    }
+
+    fn resume_memory(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        regions: &[RolloutMemoryRegion],
+    ) -> Result<Option<BackendRuntimeState>, RolloutError> {
+        let response: RolloutRuntimeStateResponse = self.rpc(
+            TrainerWorkerRpcMethod::ResumeRolloutMemory,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                RolloutRuntimeStateRequest {
+                    regions: regions.to_vec(),
+                },
+            ),
+        )?;
+        Ok(Some(BackendRuntimeState {
+            lifecycle_state: response.lifecycle_state,
+            active_weight_version_label: response.active_weight_version_label,
+            active_routing_artifact_id: response.active_routing_artifact_id,
+            active_batch_count: response.active_batch_count,
+            pending_prompt_count: response.pending_prompt_count,
+            draining: response.draining,
+            memory_regions: response.memory_regions,
+        }))
     }
 }
 
@@ -1259,6 +1390,9 @@ impl ActorRuntime {
         self.pending_prompt_count = 0;
         self.draining = false;
         self.lifecycle_state = ActorLifecycleState::Ready;
+        if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
+            self.apply_backend_runtime_state(state);
+        }
     }
 
     pub fn mark_failed(&mut self, error: impl Into<String>) {
@@ -1371,6 +1505,12 @@ impl ActorRuntime {
         for region in regions {
             self.set_memory_region_resident(*region, false);
         }
+        if let Some(state) = self
+            .backend
+            .release_memory(&self.backend_binding, regions)?
+        {
+            self.apply_backend_runtime_state(state);
+        }
         Ok(())
     }
 
@@ -1387,6 +1527,9 @@ impl ActorRuntime {
         }
         for region in regions {
             self.set_memory_region_resident(*region, true);
+        }
+        if let Some(state) = self.backend.resume_memory(&self.backend_binding, regions)? {
+            self.apply_backend_runtime_state(state);
         }
         Ok(())
     }
@@ -1618,6 +1761,9 @@ impl ActorRuntime {
 
         if !request.policy.keep_paused {
             self.lifecycle_state = ActorLifecycleState::Ready;
+        }
+        if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
+            self.apply_backend_runtime_state(state);
         }
         self.refit_in_progress = false;
         self.publish_refit_step(
@@ -2061,6 +2207,9 @@ impl ActorRuntime {
             }
             self.active_batch_count = 0;
             self.pending_prompt_count = prompts.len() as u32;
+            if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
+                self.apply_backend_runtime_state(state);
+            }
         }
 
         let wall_time_ms =
@@ -2161,6 +2310,9 @@ impl ActorRuntime {
         self.active_batch_count = 0;
         self.pending_prompt_count = 0;
         self.draining = false;
+        if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
+            self.apply_backend_runtime_state(state);
+        }
 
         let outcome = RolloutExecutionOutcome {
             disposition: ExecutionDisposition::Completed,
@@ -2236,6 +2388,24 @@ impl ActorRuntime {
         if let Some(status) = self.memory_regions.get_mut(&region) {
             status.resident = resident;
         }
+    }
+
+    fn apply_backend_runtime_state(&mut self, state: BackendRuntimeState) {
+        self.lifecycle_state = state.lifecycle_state;
+        self.active_batch_count = state.active_batch_count;
+        self.pending_prompt_count = state.pending_prompt_count;
+        self.draining = state.draining;
+        if let Some(active_weight_version_label) = state.active_weight_version_label {
+            if let Some(active_policy) = self.active_policy.as_mut() {
+                active_policy.weight_version_label = Some(active_weight_version_label);
+            }
+        }
+        self.active_routing_artifact_id = state.active_routing_artifact_id;
+        self.memory_regions = state
+            .memory_regions
+            .into_iter()
+            .map(|status| (status.region, status))
+            .collect();
     }
 
     fn authorize(

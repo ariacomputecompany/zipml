@@ -2091,6 +2091,11 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         Box::new(backend),
     );
     actor.activate_policy(publication(17));
+    let activated_status = actor.rollout_engine_status();
+    assert!(activated_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
 
     let shard = rollout_shard("actor-live", 4, 17);
     let outcome = actor
@@ -2118,6 +2123,35 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         assert!(sample.reward.is_some());
         assert!(sample.verifier.is_some());
     }
+    let completed_status = actor.rollout_engine_status();
+    assert!(completed_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::KvCache && !region.resident));
+
+    actor
+        .release_memory(
+            &shard,
+            &[
+                RolloutMemoryRegion::Weights,
+                RolloutMemoryRegion::RoutingCache,
+            ],
+        )
+        .expect("release memory");
+    let released_status = actor.rollout_engine_status();
+    assert!(released_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && !region.resident));
+
+    actor
+        .resume_memory(&shard, &[RolloutMemoryRegion::Weights])
+        .expect("resume memory");
+    let resumed_status = actor.rollout_engine_status();
+    assert!(resumed_status
+        .memory_regions
+        .iter()
+        .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
 
     let mut refit_request = refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live");
     refit_request.policy.update_group_backend = Some("pytorch_rollout".to_string());
@@ -2125,6 +2159,8 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .apply_weight_refit(&shard, &refit_request, 14)
         .expect("apply weight refit");
     assert_eq!(refit.weight_version_label, "live");
+    let refit_status = actor.rollout_engine_status();
+    assert!(refit_status.active_weight_version_label.as_deref() == Some("live"));
 
     let _ = child.kill();
     let _ = child.wait();
