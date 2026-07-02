@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -35,6 +36,145 @@ def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerW
         worker_version="0.1.0",
         paths=make_paths(root),
     )
+
+
+def write_rollout_asset(path: Path, revision_identity: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = f"revision_identity={revision_identity}\nasset={path.name}\n"
+    path.write_text(payload, encoding="utf-8")
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def rollout_asset_manifest(root: Path, revision_identity: str) -> dict[str, object]:
+    assets_dir = root / "artifacts"
+    write_rollout_asset(assets_dir / "tokenizer.json", revision_identity)
+    write_rollout_asset(assets_dir / "policy-model.safetensors", revision_identity)
+    write_rollout_asset(assets_dir / "reference-model.safetensors", revision_identity)
+    write_rollout_asset(assets_dir / "reward-model.safetensors", revision_identity)
+    write_rollout_asset(assets_dir / "verifier-model.safetensors", revision_identity)
+    return {
+        "framework": "pytorch_test_fixture",
+        "manifest": {
+            "revision_identity": revision_identity,
+            "tokenizer": {
+                "path": "tokenizer.json",
+                "revision_identity": revision_identity,
+            },
+            "policy_model": {
+                "path": "policy-model.safetensors",
+                "revision_identity": revision_identity,
+            },
+            "reference_model": {
+                "path": "reference-model.safetensors",
+                "revision_identity": revision_identity,
+            },
+            "reward_model": {
+                "path": "reward-model.safetensors",
+                "revision_identity": revision_identity,
+            },
+            "verifier_model": {
+                "path": "verifier-model.safetensors",
+                "revision_identity": revision_identity,
+            },
+        },
+    }
+
+
+def rollout_start_payload(root: Path, revision_identity: str) -> dict[str, object]:
+    return {
+        "trainer_kind": "rollout",
+        "request": {
+            "identity": {
+                "network_id": "net-1",
+                "actor_device_id": "actor-1",
+                "role": "actor",
+                "workload_kind": "rl_rollout",
+            },
+            "config": {
+                "actor_device_id": "actor-1",
+                "actor_mode": "training",
+                "precision_recipe": "bf16",
+                "tokens_per_second": 1500,
+                "fixed_overhead_ms_per_batch": 15,
+                "max_batch_size": 2,
+                "max_concurrent_batches": 2,
+                "decode_step_token_budget": 16,
+                "overlap_factor_micros": 200000,
+            },
+            "started_at": "2026-07-02T00:00:00Z",
+        },
+        "assets": rollout_asset_manifest(root, revision_identity),
+        "config": {"artifact_root": str(root / "artifacts")},
+    }
+
+
+def rollout_activate_payload() -> dict[str, object]:
+    return {
+        "trainer_kind": "rollout",
+        "publication": {
+            "publication_id": "pub-1",
+            "job_id": "job-1",
+            "model_version_id": "model-v1",
+            "adapter_version_id": None,
+            "policy_sequence": 7,
+            "created_at": "2026-07-02T00:00:00Z",
+            "activated_at": "2026-07-02T00:00:01Z",
+            "evaluation_only": False,
+            "weight_version_label": "weights-7",
+            "parity_policy": {
+                "determinism_mode": "deterministic",
+                "precision_recipe": "bf16",
+                "max_logprob_drift_micros": 0,
+                "mitigation": "reject",
+            },
+        },
+        "routing": {"expert_count": 2},
+    }
+
+
+def rollout_shard_payload(
+    *, reference: bool = True, reward: bool = True, verifier: bool = True
+) -> dict[str, object]:
+    return {
+        "rollout_shard_id": "shard-1",
+        "job_id": "job-1",
+        "rollout_session_id": "session-1",
+        "segment_id": "segment-1",
+        "actor_device_id": "actor-1",
+        "policy": rollout_activate_payload()["publication"],
+        "reference_model_version_id": "ref-v1" if reference else None,
+        "reward_model_version_id": "reward-v1" if reward else None,
+        "verifier_model_version_id": "verifier-v1" if verifier else None,
+        "actor_mode": "training",
+        "engine_control": {
+            "pause_generation_supported": True,
+            "continue_generation_supported": True,
+            "release_memory_supported": True,
+            "resume_memory_supported": True,
+            "requires_idle_for_release": True,
+            "requires_idle_for_refit": True,
+        },
+        "weight_refit": {
+            "method": "from_disk",
+            "flush_cache": True,
+            "abort_all_requests": False,
+            "keep_paused": False,
+            "recapture_execution_graph": False,
+            "update_group_backend": None,
+        },
+        "parity_policy": {
+            "determinism_mode": "deterministic",
+            "precision_recipe": "bf16",
+            "max_logprob_drift_micros": 0,
+            "mitigation": "reject",
+        },
+        "routing_provenance": {"expert_count": 2},
+        "long_tail": {
+            "recycle_partial_rollouts": False,
+            "max_recycle_count": 0,
+        },
+        "prompts": [],
+    }
 
 
 class TrainerWorkerRuntimeTests(unittest.TestCase):
@@ -718,10 +858,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {
-                            "framework": "pytorch_test_fixture",
-                            "manifest": {"revision_identity": "manifest-rollout-v1"},
-                        },
+                        "assets": rollout_asset_manifest(root, "manifest-rollout-v1"),
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
@@ -729,6 +866,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(start["success"])
             session_id = start["payload"]["session_id"]
 
+            refit_weights_path = root / "artifacts" / "weights-refit.safetensors"
+            write_rollout_asset(refit_weights_path, "manifest-rollout-v1")
             runtime.handle_request(
                 {
                     "request_id": "rollout-activate",
@@ -868,7 +1007,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "source": {
                                 "source_kind": "from_disk",
-                                "storage_uri": "file:///tmp/weights.safetensors",
+                                "storage_uri": refit_weights_path.as_uri(),
                                 "content_hash": "hash-1",
                             },
                             "requested_at": "2026-07-02T00:00:02Z",
@@ -1088,7 +1227,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {"framework": "pytorch_test_fixture"},
+                        "assets": rollout_asset_manifest(root, "manifest-rollout-v3"),
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
@@ -1359,6 +1498,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(verify["payload"]["results"][0]["verdict"], "reject")
 
+            refit_weights_path = root / "artifacts" / "weights-refit.safetensors"
+            write_rollout_asset(refit_weights_path, "manifest-rollout-v3")
             refit = runtime.handle_request(
                 {
                     "request_id": "req-refit",
@@ -1381,7 +1522,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "source": {
                                 "source_kind": "from_disk",
-                                "storage_uri": "file:///tmp/weights.safetensors",
+                                "storage_uri": refit_weights_path.as_uri(),
                                 "content_hash": "hash-1",
                             },
                             "requested_at": "2026-07-02T00:00:02Z",
@@ -1423,10 +1564,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
-                        "assets": {
-                            "framework": "pytorch_test_fixture",
-                            "manifest": {"revision_identity": "manifest-rollout-v2"},
-                        },
+                        "assets": rollout_asset_manifest(root, "manifest-rollout-v2"),
                         "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
@@ -1568,6 +1706,227 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(scheduler["scheduled_batch_sizes"], [2, 2, 1])
             self.assertEqual(scheduler["peak_active_batches"], 2)
             self.assertGreaterEqual(scheduler["decode_steps"], 5)
+
+    def test_rollout_worker_rejects_missing_asset_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = rollout_start_payload(root, "manifest-rollout-missing")
+            missing_path = root / "artifacts" / "policy-model.safetensors"
+            missing_path.unlink()
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "rollout-start-missing-asset",
+                    "method": "start_session",
+                    "payload": payload,
+                }
+            )
+
+            self.assertFalse(response["success"])
+            self.assertIn("policy_model", response["error"]["message"])
+            self.assertIn("missing", response["error"]["message"])
+
+    def test_rollout_worker_rejects_asset_revision_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = rollout_start_payload(root, "manifest-rollout-mismatch")
+            write_rollout_asset(
+                root / "artifacts" / "reference-model.safetensors",
+                "wrong-revision",
+            )
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "rollout-start-mismatch-asset",
+                    "method": "start_session",
+                    "payload": payload,
+                }
+            )
+
+            self.assertFalse(response["success"])
+            self.assertIn("reference_model", response["error"]["message"])
+            self.assertIn("revision mismatch", response["error"]["message"])
+
+    def test_rollout_worker_fails_logprob_capture_without_reference_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = rollout_start_payload(root, "manifest-rollout-logprob")
+            del payload["assets"]["manifest"]["reference_model"]  # type: ignore[index]
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "rollout-start-logprob",
+                    "method": "start_session",
+                    "payload": payload,
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+            runtime.handle_request(
+                {
+                    "request_id": "rollout-activate-logprob",
+                    "session_id": session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": rollout_activate_payload(),
+                }
+            )
+
+            generate = runtime.handle_request(
+                {
+                    "request_id": "rollout-generate-logprob",
+                    "session_id": session_id,
+                    "method": "generate_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": rollout_shard_payload(
+                            reference=True, reward=False, verifier=False
+                        ),
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello world",
+                                "input_token_count": 24,
+                                "max_output_tokens": 32,
+                            }
+                        ],
+                    },
+                }
+            )
+
+            self.assertFalse(generate["success"])
+            self.assertIn("reference_model", generate["error"]["message"])
+
+    def test_rollout_worker_refit_failure_preserves_active_weight_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = rollout_start_payload(root, "manifest-rollout-refit")
+            bad_weights_path = root / "artifacts" / "weights-bad.safetensors"
+            write_rollout_asset(bad_weights_path, "manifest-rollout-refit")
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "rollout-start-refit",
+                    "method": "start_session",
+                    "payload": payload,
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+            runtime.handle_request(
+                {
+                    "request_id": "rollout-activate-refit",
+                    "session_id": session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": rollout_activate_payload(),
+                }
+            )
+
+            refit = runtime.handle_request(
+                {
+                    "request_id": "rollout-refit-bad-hash",
+                    "session_id": session_id,
+                    "method": "refresh_rollout_weights",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "refit_id": "refit-1",
+                            "rollout_session_id": "session-1",
+                            "policy_sequence": 7,
+                            "target_weight_version_label": "weights-8",
+                            "policy": {
+                                "method": "from_disk",
+                                "flush_cache": True,
+                                "abort_all_requests": True,
+                                "keep_paused": False,
+                                "recapture_execution_graph": True,
+                                "update_group_backend": None,
+                            },
+                            "source": {
+                                "source_kind": "from_disk",
+                                "storage_uri": bad_weights_path.as_uri(),
+                                "content_hash": "0" * 64,
+                            },
+                            "requested_at": "2026-07-02T00:00:02Z",
+                        },
+                    },
+                }
+            )
+
+            self.assertFalse(refit["success"])
+            inspect = runtime.handle_request(
+                {
+                    "request_id": "rollout-inspect-refit-preserve",
+                    "session_id": session_id,
+                    "method": "inspect_rollout_runtime",
+                    "payload": {"trainer_kind": "rollout"},
+                }
+            )
+            self.assertEqual(
+                inspect["payload"]["active_weight_version_label"],
+                "weights-7",
+            )
+            self.assertEqual(
+                inspect["payload"]["execution_surface"]["active_weight_version_label"],
+                "weights-7",
+            )
+
+    def test_rollout_worker_recovery_preserves_asset_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = rollout_start_payload(root, "manifest-rollout-recovery")
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "rollout-start-recovery-assets",
+                    "method": "start_session",
+                    "payload": payload,
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+            runtime.handle_request(
+                {
+                    "request_id": "rollout-activate-recovery-assets",
+                    "session_id": session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": rollout_activate_payload(),
+                }
+            )
+
+            recovered = make_runtime(
+                root, worker_id="worker-rollout", runtime_family="rollout"
+            )
+            recovered.paths.ensure()
+            recovered.recover_persisted_rollout_state()
+
+            inspect = recovered.handle_request(
+                {
+                    "request_id": "rollout-inspect-recovery-assets",
+                    "session_id": session_id,
+                    "method": "inspect_rollout_runtime",
+                    "payload": {"trainer_kind": "rollout"},
+                }
+            )
+            self.assertEqual(
+                inspect["payload"]["asset_inventory"]["manifest_identity"],
+                "manifest-rollout-recovery",
+            )
+            self.assertEqual(
+                inspect["payload"]["execution_surface"]["asset_validation"][
+                    "manifest_identity"
+                ],
+                "manifest-rollout-recovery",
+            )
 
 
 if __name__ == "__main__":

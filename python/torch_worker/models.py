@@ -72,6 +72,10 @@ def _default_rollout_execution_surface() -> JsonDict:
     }
 
 
+def _default_rollout_asset_inventory() -> JsonDict:
+    return {}
+
+
 def _default_preference_params() -> list[float]:
     return [1.0, 0.0, 0.0]
 
@@ -549,6 +553,7 @@ class RolloutSessionState:
     scheduler: JsonDict = field(default_factory=_default_rollout_scheduler)
     last_schedule: JsonDict = field(default_factory=_empty_json_dict)
     execution_surface: JsonDict = field(default_factory=_default_rollout_execution_surface)
+    asset_inventory: JsonDict = field(default_factory=_default_rollout_asset_inventory)
 
     def to_json(self) -> JsonDict:
         return {
@@ -573,6 +578,7 @@ class RolloutSessionState:
             "scheduler": dict(self.scheduler),
             "last_schedule": dict(self.last_schedule),
             "execution_surface": dict(self.execution_surface),
+            "asset_inventory": dict(self.asset_inventory),
             "recovery_contract": {
                 "inflight_generation_resumable": False,
                 "preserved_state": [
@@ -627,6 +633,9 @@ class RolloutSessionState:
             last_schedule=dict(payload.get("last_schedule") or {}),
             execution_surface=dict(
                 payload.get("execution_surface") or _default_rollout_execution_surface()
+            ),
+            asset_inventory=dict(
+                payload.get("asset_inventory") or _default_rollout_asset_inventory()
             ),
         )
 

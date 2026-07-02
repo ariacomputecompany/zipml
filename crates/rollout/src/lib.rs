@@ -700,14 +700,38 @@ impl RolloutGenerationBackend for RolloutTestFixtureBackend {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutAssetFileSpec {
+    pub path: String,
+    pub revision_identity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutAssetManifest {
+    pub revision_identity: String,
+    pub tokenizer: RolloutAssetFileSpec,
+    pub policy_model: RolloutAssetFileSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<RolloutAssetFileSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_model: Option<RolloutAssetFileSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward_model: Option<RolloutAssetFileSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier_model: Option<RolloutAssetFileSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PytorchRolloutAssets {
     pub framework: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<RolloutAssetManifest>,
 }
 
 impl Default for PytorchRolloutAssets {
     fn default() -> Self {
         Self {
             framework: "pytorch".to_string(),
+            manifest: None,
         }
     }
 }
@@ -856,6 +880,42 @@ impl PytorchRolloutBackend {
         Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
     }
 
+    pub fn start_worker_session(
+        &mut self,
+        identity: &RolloutRuntimeIdentity,
+        config: &ActorRuntimeConfig,
+    ) -> Result<GenerationBackendBinding, RolloutError> {
+        let response: Value = self.rpc(
+            TrainerWorkerRpcMethod::StartSession,
+            None,
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                TrainerWorkerStartPayload {
+                    request: RolloutBackendStartRequest {
+                        identity: identity.clone(),
+                        config: config.clone(),
+                        started_at: now_rfc3339(),
+                    },
+                    assets: self.assets.clone(),
+                    config: self.config.clone(),
+                },
+            ),
+        )?;
+        let session_id = response
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RolloutError::Backend("rollout worker session_id should be present".to_string())
+            })?
+            .to_string();
+        let binding = response.get("binding").cloned().ok_or_else(|| {
+            RolloutError::Backend("rollout worker binding should be present".to_string())
+        })?;
+        let binding: GenerationBackendBinding = serde_json::from_value(binding).map_err(json_error)?;
+        self.session_id = Some(session_id);
+        Ok(binding)
+    }
+
     fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
         &self,
         method: TrainerWorkerRpcMethod,
@@ -972,37 +1032,8 @@ impl RolloutGenerationBackend for PytorchRolloutBackend {
         identity: &RolloutRuntimeIdentity,
         config: &ActorRuntimeConfig,
     ) -> GenerationBackendBinding {
-        let response: Value = self
-            .rpc(
-                TrainerWorkerRpcMethod::StartSession,
-                None,
-                &TrainerWorkerPayload::new(
-                    TrainerWorkerKind::Rollout,
-                    TrainerWorkerStartPayload {
-                        request: RolloutBackendStartRequest {
-                            identity: identity.clone(),
-                            config: config.clone(),
-                            started_at: now_rfc3339(),
-                        },
-                        assets: self.assets.clone(),
-                        config: self.config.clone(),
-                    },
-                ),
-            )
-            .expect("rollout worker start_session should succeed");
-        let session_id = response
-            .get("session_id")
-            .and_then(Value::as_str)
-            .expect("rollout worker session_id should be present")
-            .to_string();
-        let binding = response
-            .get("binding")
-            .cloned()
-            .expect("rollout worker binding should be present");
-        let binding: GenerationBackendBinding =
-            serde_json::from_value(binding).expect("rollout worker binding should decode");
-        self.session_id = Some(session_id);
-        binding
+        self.start_worker_session(identity, config)
+            .expect("rollout worker start_session should succeed")
     }
 
     fn activate_policy(

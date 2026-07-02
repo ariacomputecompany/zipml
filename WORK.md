@@ -1,8 +1,4 @@
-1. Production-grade rollout tests against real assets. Add end-to-end tests that boot a real rollout worker with real tokenizer/model assets, run generation, reward, verifier, policy activation, and refit flows, and assert on actual output structure and lineage rather than synthetic invariants. These tests must cover success, asset mismatch, missing asset, logprob failure, refit rollback, and restart recovery behavior.
-
-2. Fozzy coverage for the real rollout stack. Replace the current worker scenario’s reliance on synthetic worker internals with a real rollout scenario that exercises actual worker-backed execution, records a real trace, and verifies replay/CI outcomes. The Fozzy scenario must correspond to the production-selected rollout path and should fail if the system reintroduces fake execution, fake scoring, or unverifiable timing behavior.
-
-3. Deferred until after the first real v0 baseline: source import and surgical internalization of PyTorch for platform-specific performance work. Once the live rollout path is operating against real models and we have baseline throughput, latency, memory, and refit measurements, bring the required PyTorch source surface in-tree and perform the narrower surgery needed for ZipML’s worker model, build ergonomics, batching, memory behavior, and hot-update path. Do not do this before baseline validation, but do not lose track of it.
+1. Deferred until after the first real v0 baseline: source import and surgical internalization of PyTorch for platform-specific performance work. Once the live rollout path is operating against real models and we have baseline throughput, latency, memory, and refit measurements, bring the required PyTorch source surface in-tree and perform the narrower surgery needed for ZipML’s worker model, build ergonomics, batching, memory behavior, and hot-update path. Do not do this before baseline validation, but do not lose track of it.
 
 ## Linux Torch Handoff
 

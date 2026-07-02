@@ -4,7 +4,7 @@
   "steps": [
     {
       "type": "trace_event",
-      "name": "rollout-worker-start",
+      "name": "rollout-worker-asset-runtime",
       "fields": {}
     },
     {
@@ -16,9 +16,8 @@
         "rollout",
         "--test",
         "e2e",
-        "pytorch_rollout_backend_runs_against_live_torch_worker",
+        "pytorch_rollout_backend",
         "--",
-        "--exact",
         "--nocapture"
       ],
       "exit_code": 0,
@@ -35,9 +34,8 @@
         "rollout",
         "--test",
         "e2e",
-        "pytorch_rollout_backend_runs_against_live_torch_worker",
+        "pytorch_rollout_backend",
         "--",
-        "--exact",
         "--nocapture"
       ],
       "expect_exit": 0
@@ -51,7 +49,12 @@
         "-m",
         "unittest",
         "python.tests.test_worker",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit"
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -67,7 +70,41 @@
         "-m",
         "unittest",
         "python.tests.test_worker",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit"
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "cli",
+        "rollout_live_gate",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "cli",
+        "rollout_live_gate",
+        "--",
+        "--nocapture"
       ],
       "expect_exit": 0
     }

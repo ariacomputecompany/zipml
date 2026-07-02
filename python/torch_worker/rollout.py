@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlparse
 
 from .common import torch_is_available
 from .models import (
@@ -42,6 +45,13 @@ def _optional_string(payload: JsonDict, key: str) -> str | None:
     return resolved or None
 
 
+def _require_json_dict(payload: JsonDict, key: str) -> JsonDict:
+    value = payload.get(key)
+    if not isinstance(value, dict):
+        raise ValueError(f"rollout assets must include object field {key}")
+    return cast(JsonDict, value)
+
+
 class RolloutBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
@@ -72,6 +82,7 @@ class RolloutBackend:
             "scheduler": dict(state.scheduler),
             "last_schedule": dict(state.last_schedule),
             "execution_surface": dict(state.execution_surface),
+            "asset_inventory": dict(state.asset_inventory),
             "memory_regions": [
                 {
                     "region": region,
@@ -99,20 +110,116 @@ class RolloutBackend:
                 return value
         return None
 
+    @staticmethod
+    def _resolve_asset_path(asset_root: Path, location: str) -> Path:
+        parsed = urlparse(location)
+        if parsed.scheme == "file":
+            return Path(parsed.path)
+        candidate = Path(location)
+        if candidate.is_absolute():
+            return candidate
+        return asset_root / candidate
+
+    @staticmethod
+    def _read_asset_revision_identity(path: Path) -> str | None:
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("revision_identity="):
+                    value = line.partition("=")[2].strip()
+                    return value or None
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"asset {path} is not UTF-8 readable for rollout fixture validation"
+            ) from exc
+        return None
+
     @classmethod
-    def _validate_assets(cls, assets: JsonDict) -> JsonDict:
-        manifest_identity = cls._manifest_identity(assets)
+    def _resolve_asset_spec(
+        cls, asset_root: Path, asset_name: str, spec: JsonDict
+    ) -> JsonDict:
+        location = _optional_string(spec, "path")
+        if location is None:
+            raise ValueError(f"rollout asset spec {asset_name} is missing path")
+        revision_identity = _optional_string(spec, "revision_identity")
+        if revision_identity is None:
+            raise ValueError(
+                f"rollout asset spec {asset_name} is missing revision_identity"
+            )
+        path = cls._resolve_asset_path(asset_root, location)
+        if not path.exists():
+            raise ValueError(f"rollout asset {asset_name} missing at {path}")
+        observed_revision_identity = cls._read_asset_revision_identity(path)
+        if observed_revision_identity != revision_identity:
+            raise ValueError(
+                "rollout asset "
+                f"{asset_name} revision mismatch: expected {revision_identity}, "
+                f"found {observed_revision_identity or 'missing'}"
+            )
+        return {
+            "path": str(path),
+            "revision_identity": revision_identity,
+        }
+
+    @classmethod
+    def _resolve_asset_inventory(cls, assets: JsonDict, asset_root: Path) -> JsonDict:
+        manifest = _require_json_dict(assets, "manifest")
+        manifest_identity = _optional_string(manifest, "revision_identity")
         if manifest_identity is None:
-            return {
-                "validated": False,
-                "manifest_identity": None,
-                "failure_mode": "asset_manifest_missing",
-            }
+            raise ValueError("rollout asset manifest missing revision_identity")
+        inventory: JsonDict = {
+            "manifest_identity": manifest_identity,
+            "tokenizer": cls._resolve_asset_spec(
+                asset_root, "tokenizer", _require_json_dict(manifest, "tokenizer")
+            ),
+            "policy_model": cls._resolve_asset_spec(
+                asset_root, "policy_model", _require_json_dict(manifest, "policy_model")
+            ),
+        }
+        for optional_name in (
+            "adapter",
+            "reference_model",
+            "reward_model",
+            "verifier_model",
+        ):
+            optional_spec = manifest.get(optional_name)
+            if optional_spec is None:
+                continue
+            if not isinstance(optional_spec, dict):
+                raise ValueError(
+                    f"rollout asset manifest field {optional_name} must be an object"
+                )
+            inventory[optional_name] = cls._resolve_asset_spec(
+                asset_root, optional_name, cast(JsonDict, optional_spec)
+            )
+        return inventory
+
+    @staticmethod
+    def _asset_validation_from_inventory(inventory: JsonDict) -> JsonDict:
         return {
             "validated": True,
-            "manifest_identity": manifest_identity,
+            "manifest_identity": inventory["manifest_identity"],
             "failure_mode": None,
         }
+
+    @staticmethod
+    def _require_inventory_asset(state: RolloutSessionState, asset_name: str) -> JsonDict:
+        asset = state.asset_inventory.get(asset_name)
+        if not isinstance(asset, dict):
+            raise ValueError(f"rollout asset {asset_name} is required but not available")
+        return cast(JsonDict, asset)
+
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @classmethod
+    def _validate_assets(cls, assets: JsonDict, asset_root: Path) -> tuple[JsonDict, JsonDict]:
+        inventory = cls._resolve_asset_inventory(assets, asset_root)
+        return cls._asset_validation_from_inventory(inventory), inventory
 
     def release_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         state = self.require_session(session_id)
@@ -183,7 +290,8 @@ class RolloutBackend:
             or _optional_string(config, "precision_recipe")
             or _optional_string(payload.assets, "precision")
         )
-        asset_validation = self._validate_assets(payload.assets)
+        asset_root = Path(str(payload.config["artifact_root"]))
+        asset_validation, asset_inventory = self._validate_assets(payload.assets, asset_root)
         device_kind = "cuda" if torch_is_available() and cuda_available() else "cpu"
         execution_surface = {
             "mode": "test_fixture",
@@ -214,6 +322,7 @@ class RolloutBackend:
             ),
         }
         state.execution_surface = execution_surface
+        state.asset_inventory = asset_inventory
         self._set_region_resident(state, "weights", False)
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
@@ -251,6 +360,25 @@ class RolloutBackend:
     ) -> JsonDict:
         state = self.require_session(session_id)
         request = dict(payload.request)
+        source = cast(JsonDict, request.get("source") or {})
+        source_kind = _optional_string(source, "source_kind")
+        if source_kind == "from_disk":
+            storage_uri = _optional_string(source, "storage_uri")
+            if storage_uri is None:
+                raise ValueError("rollout weight refresh from_disk source is missing storage_uri")
+            source_path = self._resolve_asset_path(Path("/"), storage_uri)
+            if not source_path.exists():
+                raise ValueError(f"rollout weight refresh source missing at {source_path}")
+            expected_hash = _optional_string(source, "content_hash")
+            if expected_hash is not None and len(expected_hash) == 64 and all(
+                char in "0123456789abcdef" for char in expected_hash.lower()
+            ):
+                observed_hash = self._sha256(source_path)
+                if observed_hash != expected_hash:
+                    raise ValueError(
+                        "rollout weight refresh content hash mismatch: "
+                        f"expected {expected_hash}, found {observed_hash}"
+                    )
         state.active_weight_version_label = str(request["target_weight_version_label"])
         state.execution_surface["active_weight_version_label"] = (
             state.active_weight_version_label
@@ -295,6 +423,8 @@ class RolloutBackend:
     ) -> JsonDict:
         state = self.require_session(session_id)
         shard = payload.shard
+        if shard.get("reference_model_version_id") is not None:
+            self._require_inventory_asset(state, "reference_model")
         prompts = payload.prompts
         generated_prompts: list[JsonDict] = []
         token_count = 0
@@ -426,8 +556,10 @@ class RolloutBackend:
     def score_reward_batch(
         self, session_id: str | None, payload: RolloutRewardBatchPayload
     ) -> JsonDict:
-        self.require_session(session_id)
+        state = self.require_session(session_id)
         shard = payload.shard
+        if shard.get("reward_model_version_id") is not None:
+            self._require_inventory_asset(state, "reward_model")
         routing = cast(JsonDict, shard.get("routing_provenance") or {})
         expert_count = _coerce_int(routing, "expert_count", 1)
         # Preserve the reward RPC shape for the future reward-model execution path.
@@ -447,7 +579,9 @@ class RolloutBackend:
     def verify_batch(
         self, session_id: str | None, payload: RolloutVerifyBatchPayload
     ) -> JsonDict:
-        self.require_session(session_id)
+        state = self.require_session(session_id)
+        if payload.shard.get("verifier_model_version_id") is not None:
+            self._require_inventory_asset(state, "verifier_model")
         # Preserve the verifier RPC shape for the future verifier-model execution path.
         return {
             "results": [

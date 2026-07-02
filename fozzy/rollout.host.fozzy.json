@@ -11,10 +11,109 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
+        "--test",
+        "e2e",
+        "pytorch_rollout_backend",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rollout",
+        "--test",
+        "e2e",
+        "pytorch_rollout_backend",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "env",
+      "args": [
+        "PYTHONPATH=python",
+        "python3",
+        "-m",
+        "unittest",
+        "python.tests.test_worker",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "env",
+      "args": [
+        "PYTHONPATH=python",
+        "python3",
+        "-m",
+        "unittest",
+        "python.tests.test_worker",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "cli",
+        "rollout_live_gate",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "cli",
+        "rollout_live_gate",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "rollout_coordinator_scales_large_fanout_throughput",
@@ -31,10 +130,8 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "rollout_coordinator_scales_large_fanout_throughput",
@@ -48,121 +145,8 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "rollout_engine_controls_pause_resume_memory_and_continue_generation",
-        "--",
-        "--exact"
-      ],
-      "exit_code": 0,
-      "stdout": "",
-      "stderr": "",
-      "times": 1
-    },
-    {
-      "type": "proc_spawn",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "rollout_engine_controls_pause_resume_memory_and_continue_generation",
-        "--",
-        "--exact"
-      ],
-      "expect_exit": 0
-    },
-    {
-      "type": "proc_when",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "parity_drift_recycles_prompts_when_policy_allows_mitigation",
-        "--",
-        "--exact"
-      ],
-      "exit_code": 0,
-      "stdout": "",
-      "stderr": "",
-      "times": 1
-    },
-    {
-      "type": "proc_spawn",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "parity_drift_recycles_prompts_when_policy_allows_mitigation",
-        "--",
-        "--exact"
-      ],
-      "expect_exit": 0
-    },
-    {
-      "type": "proc_when",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "distributed_rollout_pipeline_applies_parity_probe_across_assignments",
-        "--",
-        "--exact"
-      ],
-      "exit_code": 0,
-      "stdout": "",
-      "stderr": "",
-      "times": 1
-    },
-    {
-      "type": "proc_spawn",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
-        "--test",
-        "e2e",
-        "distributed_rollout_pipeline_applies_parity_probe_across_assignments",
-        "--",
-        "--exact"
-      ],
-      "expect_exit": 0
-    },
-    {
-      "type": "proc_when",
-      "cmd": "cargo",
-      "args": [
-        "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work",
@@ -179,10 +163,8 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work",
@@ -196,10 +178,8 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "actor_loss_recovery_continues_unfinished_rollout",
@@ -216,10 +196,8 @@
       "cmd": "cargo",
       "args": [
         "test",
-        "--manifest-path",
-        "crates/rollout/Cargo.toml",
-        "--target-dir",
-        "/tmp/rollout-fozzy-host-target",
+        "-p",
+        "rollout",
         "--test",
         "e2e",
         "actor_loss_recovery_continues_unfinished_rollout",

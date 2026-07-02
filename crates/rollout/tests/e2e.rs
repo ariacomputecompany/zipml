@@ -8,7 +8,8 @@ use rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
     ParityProbeClient, PytorchRolloutAssets, PytorchRolloutBackend, PytorchRolloutConfig,
-    RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
+    RewardModelClient, RewardResult, RolloutAssetFileSpec, RolloutAssetManifest, RolloutError,
+    RolloutGenerationBackend, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
     TrainerWorkerControlPlane, VerifierClient, VerifierResult,
 };
 use shared::{
@@ -2017,55 +2018,22 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     fs::create_dir_all(&requests_dir).expect("requests dir");
     fs::create_dir_all(&responses_dir).expect("responses dir");
     fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+    let manifest = rollout_asset_manifest(&root, "manifest-rollout-live");
 
-    let worker_log = fs::File::create(root.join("torch-worker.log")).expect("log");
-    let worker_err = worker_log.try_clone().expect("log clone");
-    let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../python")
-        .canonicalize()
-        .expect("python root");
     let runtime_generation = "runtime-gen-rollout-live-test";
-    let mut child = Command::new("python3")
-        .arg("-m")
-        .arg("torch_worker")
-        .arg("--poll-interval-ms")
-        .arg("20")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .env("PYTHONPATH", &python_root)
-        .env("ZIPML_HOME", &root)
-        .env("ZIPML_NODE_ID", "node-test")
-        .env("ZIPML_INSTALL_ID", "install-test")
-        .env("ZIPML_WORKER_ID", "worker-rollout-live")
-        .env("ZIPML_RUNTIME_FAMILY", "rollout")
-        .env("ZIPML_TRAINER_PROTOCOL", "zipml_trainer_worker_v1")
-        .env("ZIPML_RUNTIME_GENERATION", runtime_generation)
-        .env("ZIPML_RUNTIME_VERSION", "0.1.0")
-        .env("ZIPML_WORKER_CONTROL_DIR", &control_dir)
-        .env("ZIPML_WORKER_REQUESTS_DIR", &requests_dir)
-        .env("ZIPML_WORKER_RESPONSES_DIR", &responses_dir)
-        .env(
-            "ZIPML_WORKER_HEARTBEAT_PATH",
-            control_dir.join("heartbeat.json"),
-        )
-        .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
-        .env(
-            "ZIPML_WORKER_METRICS_PATH",
-            control_dir.join("metrics.json"),
-        )
-        .env(
-            "ZIPML_WORKER_TERMINAL_STATE_PATH",
-            control_dir.join("terminal-state.json"),
-        )
-        .env("ZIPML_WORKER_CHECKPOINTS_DIR", &checkpoints_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(worker_log))
-        .stderr(Stdio::from(worker_err))
-        .spawn()
-        .expect("spawn torch worker");
+    let mut child = spawn_rollout_worker(
+        &root,
+        &requests_dir,
+        &responses_dir,
+        &control_dir,
+        &checkpoints_dir,
+        runtime_generation,
+    );
 
     let backend = PytorchRolloutBackend::new(
         PytorchRolloutAssets {
             framework: "pytorch_test_fixture".to_string(),
+            manifest: Some(manifest),
         },
         PytorchRolloutConfig {
             artifact_root: root.clone(),
@@ -2153,14 +2121,146 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .iter()
         .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
 
+    let live_weights = root.join("weights-live.safetensors");
+    write_rollout_asset(&live_weights, "manifest-rollout-live");
     let mut refit_request = refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live");
     refit_request.policy.update_group_backend = Some("pytorch_rollout".to_string());
+    if let shared::RolloutWeightRefitSource::FromDisk {
+        storage_uri,
+        content_hash,
+    } = &mut refit_request.source
+    {
+        *storage_uri = format!("file://{}", live_weights.display());
+        *content_hash = "hash-live".to_string();
+    }
     let refit = actor
         .apply_weight_refit(&shard, &refit_request, 14)
         .expect("apply weight refit");
     assert_eq!(refit.weight_version_label, "live");
     let refit_status = actor.rollout_engine_status();
     assert!(refit_status.active_weight_version_label.as_deref() == Some("live"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn pytorch_rollout_backend_rejects_missing_asset_manifest_file() {
+    let root = artifact_root("pytorch-live-missing-asset");
+    let requests_dir = root.join("requests");
+    let responses_dir = root.join("responses");
+    let control_dir = root.join("control");
+    let checkpoints_dir = control_dir.join("checkpoints");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+    fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+    let mut manifest = rollout_asset_manifest(&root, "manifest-rollout-missing");
+    fs::remove_file(root.join("policy-model.safetensors")).expect("remove policy asset");
+    manifest.policy_model.path = "policy-model.safetensors".to_string();
+
+    let runtime_generation = "runtime-gen-rollout-missing-asset";
+    let mut child = spawn_rollout_worker(
+        &root,
+        &requests_dir,
+        &responses_dir,
+        &control_dir,
+        &checkpoints_dir,
+        runtime_generation,
+    );
+
+    let mut backend = PytorchRolloutBackend::new(
+        PytorchRolloutAssets {
+            framework: "pytorch_test_fixture".to_string(),
+            manifest: Some(manifest),
+        },
+        PytorchRolloutConfig {
+            artifact_root: root.clone(),
+        },
+        TrainerWorkerControlPlane::new(
+            requests_dir,
+            responses_dir,
+            Duration::from_secs(5),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation,
+        ),
+    )
+    .expect("backend");
+    let error = backend
+        .start_worker_session(
+            &actor_identity("actor-live"),
+            &ActorRuntimeConfig {
+                actor_device_id: "actor-live".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_500,
+                fixed_overhead_ms_per_batch: 15,
+            },
+        )
+        .expect_err("missing asset should fail session start");
+    assert!(error.to_string().contains("policy_model"));
+    assert!(error.to_string().contains("missing"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn pytorch_rollout_backend_fails_logprob_capture_without_reference_asset() {
+    let root = artifact_root("pytorch-live-missing-reference");
+    let requests_dir = root.join("requests");
+    let responses_dir = root.join("responses");
+    let control_dir = root.join("control");
+    let checkpoints_dir = control_dir.join("checkpoints");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+    fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+    let mut manifest = rollout_asset_manifest(&root, "manifest-rollout-reference");
+    manifest.reference_model = None;
+
+    let runtime_generation = "runtime-gen-rollout-reference";
+    let mut child = spawn_rollout_worker(
+        &root,
+        &requests_dir,
+        &responses_dir,
+        &control_dir,
+        &checkpoints_dir,
+        runtime_generation,
+    );
+
+    let mut backend = PytorchRolloutBackend::new(
+        PytorchRolloutAssets {
+            framework: "pytorch_test_fixture".to_string(),
+            manifest: Some(manifest),
+        },
+        PytorchRolloutConfig {
+            artifact_root: root.clone(),
+        },
+        TrainerWorkerControlPlane::new(
+            requests_dir,
+            responses_dir,
+            Duration::from_secs(5),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation,
+        ),
+    )
+    .expect("backend");
+    let binding = backend
+        .start_worker_session(
+            &actor_identity("actor-live"),
+            &ActorRuntimeConfig {
+                actor_device_id: "actor-live".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_500,
+                fixed_overhead_ms_per_batch: 15,
+            },
+        )
+        .expect("session start");
+    backend.activate_policy(&binding, &publication(17), &RolloutRoutingProvenance::default());
+    let shard = rollout_shard("actor-live", 1, 17);
+
+    let error = backend
+        .generate_batch(&binding, &shard, &shard.prompts)
+        .expect_err("missing reference asset should fail generation");
+    assert!(error.to_string().contains("reference_model"));
 
     let _ = child.kill();
     let _ = child.wait();
@@ -2184,4 +2284,94 @@ fn artifact_root(scope: &str) -> PathBuf {
         "zipml-rollout-tests-{scope}-{}",
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ))
+}
+
+fn write_rollout_asset(path: &Path, revision_identity: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("asset parent dir");
+    }
+    fs::write(
+        path,
+        format!("revision_identity={revision_identity}\nasset={}\n", path.display()),
+    )
+    .expect("write rollout asset");
+}
+
+fn rollout_asset_manifest(root: &Path, revision_identity: &str) -> RolloutAssetManifest {
+    write_rollout_asset(&root.join("tokenizer.json"), revision_identity);
+    write_rollout_asset(&root.join("policy-model.safetensors"), revision_identity);
+    write_rollout_asset(&root.join("reference-model.safetensors"), revision_identity);
+    write_rollout_asset(&root.join("reward-model.safetensors"), revision_identity);
+    write_rollout_asset(&root.join("verifier-model.safetensors"), revision_identity);
+    RolloutAssetManifest {
+        revision_identity: revision_identity.to_string(),
+        tokenizer: RolloutAssetFileSpec {
+            path: "tokenizer.json".to_string(),
+            revision_identity: revision_identity.to_string(),
+        },
+        policy_model: RolloutAssetFileSpec {
+            path: "policy-model.safetensors".to_string(),
+            revision_identity: revision_identity.to_string(),
+        },
+        adapter: None,
+        reference_model: Some(RolloutAssetFileSpec {
+            path: "reference-model.safetensors".to_string(),
+            revision_identity: revision_identity.to_string(),
+        }),
+        reward_model: Some(RolloutAssetFileSpec {
+            path: "reward-model.safetensors".to_string(),
+            revision_identity: revision_identity.to_string(),
+        }),
+        verifier_model: Some(RolloutAssetFileSpec {
+            path: "verifier-model.safetensors".to_string(),
+            revision_identity: revision_identity.to_string(),
+        }),
+    }
+}
+
+fn spawn_rollout_worker(
+    root: &Path,
+    requests_dir: &Path,
+    responses_dir: &Path,
+    control_dir: &Path,
+    checkpoints_dir: &Path,
+    runtime_generation: &str,
+) -> std::process::Child {
+    let worker_log = fs::File::create(root.join("torch-worker.log")).expect("log");
+    let worker_err = worker_log.try_clone().expect("log clone");
+    let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python")
+        .canonicalize()
+        .expect("python root");
+    Command::new("python3")
+        .arg("-m")
+        .arg("torch_worker")
+        .arg("--poll-interval-ms")
+        .arg("20")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env("PYTHONPATH", &python_root)
+        .env("ZIPML_HOME", root)
+        .env("ZIPML_NODE_ID", "node-test")
+        .env("ZIPML_INSTALL_ID", "install-test")
+        .env("ZIPML_WORKER_ID", "worker-rollout-live")
+        .env("ZIPML_RUNTIME_FAMILY", "rollout")
+        .env("ZIPML_TRAINER_PROTOCOL", "zipml_trainer_worker_v1")
+        .env("ZIPML_RUNTIME_GENERATION", runtime_generation)
+        .env("ZIPML_RUNTIME_VERSION", "0.1.0")
+        .env("ZIPML_WORKER_CONTROL_DIR", control_dir)
+        .env("ZIPML_WORKER_REQUESTS_DIR", requests_dir)
+        .env("ZIPML_WORKER_RESPONSES_DIR", responses_dir)
+        .env("ZIPML_WORKER_HEARTBEAT_PATH", control_dir.join("heartbeat.json"))
+        .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
+        .env("ZIPML_WORKER_METRICS_PATH", control_dir.join("metrics.json"))
+        .env(
+            "ZIPML_WORKER_TERMINAL_STATE_PATH",
+            control_dir.join("terminal-state.json"),
+        )
+        .env("ZIPML_WORKER_CHECKPOINTS_DIR", checkpoints_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(worker_log))
+        .stderr(Stdio::from(worker_err))
+        .spawn()
+        .expect("spawn torch worker")
 }
