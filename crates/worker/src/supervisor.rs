@@ -202,6 +202,20 @@ impl WorkerSupervisor {
         .map_err(WorkerRuntimeError::from)
     }
 
+    pub fn shutdown_trainer_worker(
+        &self,
+        worker_id: &str,
+        timeout: Duration,
+    ) -> Result<(), WorkerRuntimeError> {
+        self.trainer_rpc(
+            worker_id,
+            TrainerWorkerRpcMethod::Shutdown,
+            serde_json::json!({}),
+            timeout,
+        )?;
+        Ok(())
+    }
+
     pub fn read_logs(
         &self,
         worker_id: &str,

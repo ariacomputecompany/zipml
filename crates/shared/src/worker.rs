@@ -269,6 +269,7 @@ impl TrainerWorkerLaunchSpec {
             "run".to_string(),
             "--project".to_string(),
             self.project_root.display().to_string(),
+            "--no-sync".to_string(),
         ];
         if self.frozen_lockfile {
             command.push("--frozen".to_string());

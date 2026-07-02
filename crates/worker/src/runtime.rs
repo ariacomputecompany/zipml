@@ -165,6 +165,14 @@ impl WorkerRuntimeHost {
         self.supervisor.trainer_health(worker_id, timeout)
     }
 
+    pub fn shutdown_trainer_worker(
+        &self,
+        worker_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), WorkerRuntimeError> {
+        self.supervisor.shutdown_trainer_worker(worker_id, timeout)
+    }
+
     pub fn worker_record(&self, worker_id: &str) -> Option<&WorkerProcessRecord> {
         self.supervisor.worker_record(worker_id)
     }

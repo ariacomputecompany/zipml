@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from zipml_torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
@@ -25,6 +27,55 @@ def make_paths(root: Path) -> WorkerPaths:
 
 
 class TrainerWorkerRuntimeTests(unittest.TestCase):
+    def test_bootstrap_initialization_starts_session_and_publishes_runtime_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bootstrap_path = root / "bootstrap.json"
+            bootstrap_path.write_text(
+                json.dumps(
+                    {
+                        "worker_id": "trainer-1",
+                        "job": {
+                            "job_id": "job-1",
+                            "network_id": "net-1",
+                            "workload_kind": "adapter_sft",
+                            "model_version_id": "model-v1",
+                        },
+                        "lease": {
+                            "lease_id": "lease-1",
+                            "session": {"session_id": "session-1"},
+                            "active_segment": {"role": "learner"},
+                        },
+                        "artifact_root": str(root / "artifacts"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"ZIPML_TRAINER_BOOTSTRAP_PATH": str(bootstrap_path)},
+                clear=False,
+            ):
+                runtime = TrainerWorkerRuntime(
+                    worker_id="trainer-1",
+                    runtime_family="sft",
+                    protocol="zipml_trainer_worker_v1",
+                    paths=make_paths(root),
+                )
+
+            runtime.paths.ensure()
+            runtime.initialize_from_bootstrap()
+            runtime.publish_runtime_metrics()
+
+            self.assertIn("session-1", runtime.sessions)
+            session = runtime.sessions["session-1"]
+            self.assertEqual(session.model_ref, "model-v1")
+            self.assertEqual(session.metadata["job_id"], "job-1")
+            metrics = json.loads(runtime.paths.metrics_path.read_text(encoding="utf-8"))
+            self.assertEqual(metrics["session_id"], "session-1")
+            self.assertEqual(metrics["metrics"]["processed_items"], 0)
+            self.assertEqual(metrics["metrics"]["output"]["worker_id"], "trainer-1")
+
     def test_start_session_checkpoint_and_metrics_are_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

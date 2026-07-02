@@ -146,6 +146,14 @@ pub struct TrainingAssignmentRuntimeReconcileReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingAssignmentShutdownReport {
+    pub assignment_id: String,
+    pub lease_id: String,
+    pub worker_id: String,
+    pub reconcile: TrainingAssignmentRuntimeReconcileReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemList<T> {
     Items(Vec<T>),
@@ -356,6 +364,55 @@ pub fn reconcile_training_assignment_runtime(
         metrics,
         terminal_state,
     })
+}
+
+pub fn shutdown_training_assignment_runtime(
+    control_plane: &control_plane::ControlPlane,
+    host: &mut WorkerRuntimeHost,
+    assignment_id: &str,
+    lease_id: &str,
+    worker_id: &str,
+    timeout: std::time::Duration,
+) -> Result<TrainingAssignmentShutdownReport> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match host.trainer_health(worker_id, std::time::Duration::from_millis(250)) {
+            Ok(_) => break,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(error)
+                    .context("trainer worker did not become rpc-ready before shutdown");
+            }
+        }
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    host.shutdown_trainer_worker(worker_id, remaining)
+        .context("failed to send trainer shutdown rpc")?;
+    loop {
+        let reconcile = reconcile_training_assignment_runtime(
+            control_plane,
+            host,
+            assignment_id,
+            lease_id,
+            worker_id,
+        )?;
+        if reconcile.terminal_state.is_some() {
+            return Ok(TrainingAssignmentShutdownReport {
+                assignment_id: assignment_id.to_string(),
+                lease_id: lease_id.to_string(),
+                worker_id: worker_id.to_string(),
+                reconcile,
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "trainer worker {worker_id} did not publish terminal state before timeout"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn extend_timestamp(timestamp: &str, ttl_ms: u64) -> Result<String> {

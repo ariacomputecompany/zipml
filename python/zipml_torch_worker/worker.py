@@ -32,6 +32,14 @@ def required_env(name: str) -> str:
     return value
 
 
+def optional_env(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
 def torch_is_available() -> bool:
     return importlib.util.find_spec("torch") is not None
 
@@ -84,7 +92,30 @@ class WorkerSession:
     model_ref: str | None = None
     checkpoint_path: str | None = None
     optimizer_step: int = 0
+    processed_items: int = 0
+    started_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class TrainingAssignmentBootstrap:
+    worker_id: str
+    job: dict[str, Any]
+    lease: dict[str, Any]
+    artifact_root: Path
+
+    @classmethod
+    def from_env(cls) -> "TrainingAssignmentBootstrap | None":
+        path = optional_env("ZIPML_TRAINER_BOOTSTRAP_PATH")
+        if path is None:
+            return None
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls(
+            worker_id=str(payload["worker_id"]),
+            job=dict(payload["job"]),
+            lease=dict(payload["lease"]),
+            artifact_root=Path(payload["artifact_root"]),
+        )
 
 
 @dataclass(slots=True)
@@ -138,6 +169,7 @@ class TrainerWorkerRuntime:
         self.preference_sessions: dict[str, PreferenceSessionState] = {}
         self.rl_sessions: dict[str, RlSessionState] = {}
         self.should_exit = False
+        self.bootstrap = TrainingAssignmentBootstrap.from_env()
 
     def write_heartbeat(self) -> None:
         atomic_json_write(
@@ -176,10 +208,13 @@ class TrainerWorkerRuntime:
     def run(self, poll_interval_ms: int) -> int:
         self.paths.ensure()
         try:
+            self.initialize_from_bootstrap()
             self.health_payload()
+            self.publish_runtime_metrics()
             self.write_heartbeat()
             while not self.should_exit:
                 self.process_pending_requests()
+                self.publish_runtime_metrics()
                 self.write_heartbeat()
                 time.sleep(max(poll_interval_ms, 10) / 1000.0)
             self.write_terminal_state(
@@ -195,6 +230,58 @@ class TrainerWorkerRuntime:
         if not self.sessions:
             return None
         return next(iter(self.sessions))
+
+    def initialize_from_bootstrap(self) -> None:
+        if self.bootstrap is None or self.sessions:
+            return
+        session_id = str(self.bootstrap.lease["session"]["session_id"])
+        self._start_session(
+            session_id,
+            {
+                "session_id": session_id,
+                "runtime_family": self.runtime_family,
+                "model_ref": self.bootstrap.job["model_version_id"],
+                "metadata": {
+                    "job_id": self.bootstrap.job["job_id"],
+                    "network_id": self.bootstrap.job["network_id"],
+                    "lease_id": self.bootstrap.lease["lease_id"],
+                    "worker_id": self.bootstrap.worker_id,
+                    "workload_kind": self.bootstrap.job["workload_kind"],
+                    "role": self.bootstrap.lease["active_segment"]["role"],
+                    "artifact_root": str(self.bootstrap.artifact_root),
+                },
+            },
+        )
+
+    def publish_runtime_metrics(self) -> None:
+        session_id = self.current_session_id()
+        if session_id is None:
+            return
+        session = self.sessions[session_id]
+        elapsed_ms = 0
+        if session.started_at is not None:
+            started_at = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
+            elapsed_ms = max(
+                0,
+                int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000.0),
+            )
+        atomic_json_write(
+            self.paths.metrics_path,
+            {
+                "session_id": session.session_id,
+                "published_at": utc_now(),
+                "metrics": {
+                    "processed_items": session.processed_items,
+                    "execution_time_ms": elapsed_ms,
+                    "output": {
+                        "state": "running",
+                        "worker_id": self.worker_id,
+                        "runtime_family": session.runtime_family,
+                        "optimizer_step": session.optimizer_step,
+                    },
+                },
+            },
+        )
 
     def write_terminal_state(
         self,
@@ -287,6 +374,7 @@ class TrainerWorkerRuntime:
             session_id=str(resolved_session_id),
             runtime_family=str(payload.get("runtime_family") or self.runtime_family),
             model_ref=payload.get("model_ref"),
+            started_at=utc_now(),
             metadata=dict(payload.get("metadata") or {}),
         )
         self.sessions[session.session_id] = session
@@ -584,6 +672,7 @@ class TrainerWorkerRuntime:
             state.gradients,
             packed,
         )
+        state.session.processed_items += count
         return {"samples_processed": count}
 
     def _run_preference_window(
@@ -659,6 +748,8 @@ class TrainerWorkerRuntime:
             state.policy_bias -= lr * m_hat / (math.sqrt(v_hat) + 1e-8)
             state.pending_gradient = 0.0
             state.optimizer_steps += 1
+            state.session.optimizer_step = state.optimizer_steps
+        state.session.processed_items += len(batch["examples"])
 
         pair_count = max(len(batch["examples"]), 1)
         mean_loss_micros = self._float_to_micros(total_loss / pair_count)
@@ -748,6 +839,8 @@ class TrainerWorkerRuntime:
         snapshot["processed_token_count"] += sum(
             int(replay["token_count"]) for replay in admitted_replays
         )
+        state.session.processed_items = int(snapshot["processed_sample_count"])
+        state.session.optimizer_step = next_optimizer_step
         summary["value_bias"] = snapshot["value_bias"]
         snapshot["last_backend_state_reference"] = (
             f"native-rl://{state.session.session_id}/policy-"
@@ -774,6 +867,7 @@ class TrainerWorkerRuntime:
         if increment <= 0:
             raise ValueError("steps must be positive")
         session.optimizer_step += increment
+        session.processed_items = max(session.processed_items, session.optimizer_step)
         return {
             "session_id": session.session_id,
             "optimizer_step": session.optimizer_step,

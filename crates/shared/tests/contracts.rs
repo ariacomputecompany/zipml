@@ -249,6 +249,7 @@ fn trainer_worker_launch_contracts_are_uv_managed_and_round_trip() {
             "run",
             "--project",
             "/tmp/zipml",
+            "--no-sync",
             "--frozen",
             "python",
             "-m",

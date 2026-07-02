@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use cli::{
     launch_training_assignment, reconcile_training_assignment_runtime,
-    TrainingAssignmentLaunchConfig, TrainingAssignmentLaunchReport,
+    shutdown_training_assignment_runtime, TrainingAssignmentLaunchConfig,
+    TrainingAssignmentLaunchReport,
 };
 use control_plane::ControlPlane;
 use predicates::prelude::*;
@@ -1439,4 +1440,76 @@ fn reconcile_training_assignment_runtime_persists_heartbeat_progress_and_complet
         event.event_kind == "training_assignment_runtime_completed"
             && event.detail.contains("trainer completed")
     }));
+}
+
+#[test]
+fn shutdown_training_assignment_runtime_completes_via_rpc_and_reconcile() {
+    let temp = TempDir::new().unwrap();
+    let db = seed_live_training_assignment_control_plane(&temp);
+    let control_plane = ControlPlane::open(&db).expect("open control plane");
+    let home = RuntimeHome::new(temp.path().join("zipml-home"));
+    let mut host = WorkerRuntimeHost::new(
+        "net-1",
+        home,
+        shared::SampleTransportConfig::default(),
+        shared::DrainCoordinatorConfig::default(),
+    )
+    .expect("worker host");
+
+    let report = launch_training_assignment(
+        &control_plane,
+        &mut host,
+        TrainingAssignmentLaunchConfig {
+            assignment_id: "assignment-1".to_string(),
+            lease_id: "lease-1".to_string(),
+            worker_id: "trainer-1".to_string(),
+            project_root: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            artifact_root: None,
+            python_module: "zipml_torch_worker".to_string(),
+            python_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python")),
+            poll_interval_ms: 20,
+            heartbeat_ttl_ms: 5_000,
+            restart_policy: shared::RestartPolicy {
+                max_restarts: 1,
+                restart_backoff_ms: 100,
+                restart_on_clean_exit: false,
+            },
+            capacity_units: 4,
+            frozen_lockfile: false,
+        },
+    )
+    .expect("launch training assignment");
+
+    let shutdown = shutdown_training_assignment_runtime(
+        &control_plane,
+        &mut host,
+        "assignment-1",
+        "lease-1",
+        "trainer-1",
+        Duration::from_secs(5),
+    )
+    .expect("shutdown training assignment");
+
+    assert_eq!(shutdown.assignment_id, "assignment-1");
+    assert_eq!(shutdown.lease_id, "lease-1");
+    assert_eq!(shutdown.worker_id, "trainer-1");
+    assert!(matches!(
+        shutdown
+            .reconcile
+            .terminal_state
+            .as_ref()
+            .map(|value| value.status),
+        Some(TrainerWorkerTerminalStatus::Completed)
+    ));
+
+    let status = control_plane
+        .job_status(&report.job_id)
+        .expect("job status");
+    assert_eq!(status.status, "completed");
+    assert_eq!(
+        status.session.as_ref().expect("session status").status,
+        "completed"
+    );
+    assert!(status.execution_time_ms > 0);
+    assert!(status.output.is_some());
 }
