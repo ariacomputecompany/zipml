@@ -260,6 +260,8 @@ pub struct CoordinatorTelemetry {
     pub total_wall_time_ms: u64,
     pub aggregate_samples_per_second_micros: u64,
     pub aggregate_tokens_per_second_micros: u64,
+    pub stale_policy_events: u32,
+    pub version_skew_events: u32,
     #[serde(default)]
     pub per_actor: Vec<RolloutTelemetry>,
 }
@@ -691,6 +693,8 @@ impl DistributedRolloutCoordinator {
         let mut total_tokens = 0_u64;
         let mut total_batches = 0_u32;
         let mut total_wall_time_ms = 0_u64;
+        let mut stale_policy_events = 0_u32;
+        let mut version_skew_events = 0_u32;
         let mut per_actor = Vec::new();
 
         for assignment in assignments {
@@ -707,12 +711,38 @@ impl DistributedRolloutCoordinator {
                 assignment.recovery_point,
                 batch_policy,
                 &ExecutionControl { max_batches: None },
-            )?;
-            total_samples += u64::from(outcome.telemetry.sample_count);
-            total_tokens += outcome.telemetry.token_count;
-            total_batches += outcome.telemetry.batch_count;
-            total_wall_time_ms += outcome.telemetry.wall_time_ms;
-            per_actor.push(outcome.telemetry);
+            );
+            let telemetry = match outcome {
+                Ok(outcome) => outcome.telemetry,
+                Err(RolloutError::StalePolicy {
+                    actor_device_id, ..
+                }) => {
+                    stale_policy_events += 1;
+                    skew_rollout_telemetry(
+                        actor_device_id,
+                        assignment.shard.rollout_shard_id.clone(),
+                        1,
+                        0,
+                    )
+                }
+                Err(RolloutError::VersionSkew {
+                    actor_device_id, ..
+                }) => {
+                    version_skew_events += 1;
+                    skew_rollout_telemetry(
+                        actor_device_id,
+                        assignment.shard.rollout_shard_id.clone(),
+                        0,
+                        1,
+                    )
+                }
+                Err(error) => return Err(error),
+            };
+            total_samples += u64::from(telemetry.sample_count);
+            total_tokens += telemetry.token_count;
+            total_batches += telemetry.batch_count;
+            total_wall_time_ms += telemetry.wall_time_ms;
+            per_actor.push(telemetry);
         }
 
         Ok(CoordinatorTelemetry {
@@ -724,6 +754,8 @@ impl DistributedRolloutCoordinator {
             total_wall_time_ms,
             aggregate_samples_per_second_micros: rate_micros(total_samples, total_wall_time_ms),
             aggregate_tokens_per_second_micros: rate_micros(total_tokens, total_wall_time_ms),
+            stale_policy_events,
+            version_skew_events,
             per_actor,
         })
     }
@@ -890,6 +922,30 @@ fn ceil_div(numerator: u64, denominator: u64) -> u64 {
         return 0;
     }
     numerator.div_ceil(denominator)
+}
+
+fn skew_rollout_telemetry(
+    actor_device_id: String,
+    rollout_shard_id: String,
+    stale_policy_events: u32,
+    version_skew_events: u32,
+) -> RolloutTelemetry {
+    RolloutTelemetry {
+        actor_device_id,
+        rollout_shard_id,
+        batch_count: 0,
+        sample_count: 0,
+        token_count: 0,
+        actor_compute_ms: 0,
+        reward_latency_ms: 0,
+        verifier_latency_ms: 0,
+        wall_time_ms: 0,
+        samples_per_second_micros: 0,
+        tokens_per_second_micros: 0,
+        stale_policy_events,
+        version_skew_events,
+        slow_verifier_batches: 0,
+    }
 }
 
 fn rate_micros(units: u64, elapsed_ms: u64) -> u64 {

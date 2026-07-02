@@ -268,6 +268,10 @@ pub struct RlLearnerStatusSnapshot {
     pub healthy_actor_count: u32,
     pub draining_actor_count: u32,
     pub lost_actor_count: u32,
+    #[serde(default)]
+    pub actors_exceeding_lag_budget: Vec<String>,
+    #[serde(default)]
+    pub future_policy_actor_device_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_update_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

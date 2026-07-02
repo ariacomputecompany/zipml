@@ -2758,6 +2758,8 @@ fn rl_actor_version_skew_summary_accounts_for_lost_actors() {
         healthy_actor_count: summary.healthy_actor_count,
         draining_actor_count: summary.draining_actor_count,
         lost_actor_count: summary.lost_actor_count,
+        actors_exceeding_lag_budget: summary.actors_exceeding_budget.clone(),
+        future_policy_actor_device_ids: summary.future_policy_actors.clone(),
         active_update_id: Some("update-1".to_string()),
         active_phase: Some(RlLearnerUpdatePhase::Running),
         blocked_reason: None,
@@ -2769,6 +2771,11 @@ fn rl_actor_version_skew_summary_accounts_for_lost_actors() {
         .actors_exceeding_budget
         .contains(&"actor-2".to_string()));
     assert_eq!(status.max_actor_policy_lag, 3);
+    assert_eq!(
+        status.actors_exceeding_lag_budget,
+        vec!["actor-2".to_string()]
+    );
+    assert!(status.future_policy_actor_device_ids.is_empty());
 }
 
 #[test]

@@ -1,14 +1,14 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
-use std::collections::BTreeMap;
 
 use zipml_shared::{
-    AuthorizationDeniedReason, CheckpointPublicationRecord, PersistedCheckpointRecord,
-    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode,
-    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
-    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdateState,
-    RlPolicyPublicationRecord, RoleAssignment, RoleKind, RuntimeSecuritySnapshot,
-    SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkloadKind,
+    AuthorizationDeniedReason, CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
+    RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
+    RoleKind, RuntimeSecuritySnapshot, SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob,
+    WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,9 @@ pub struct RlUpdateReport {
     pub update_state: Option<RlLearnerUpdateState>,
     pub blocked_reason: Option<RlLearnerBlockedReason>,
     pub admitted_replay_trace_ids: Vec<String>,
+    pub admitted_lagged_replay_trace_ids: Vec<String>,
     pub rejected_replay_trace_ids: Vec<String>,
+    pub policy_lag_rejected_replay_trace_ids: Vec<String>,
     pub checkpoint: Option<RlLearnerCheckpoint>,
     pub commit: Option<RlLearnerCommitRecord>,
     pub publication: Option<RlPolicyPublicationRecord>,
@@ -123,21 +125,42 @@ pub enum RlRuntimeError {
     AssignmentRoleMismatch,
     AssignmentReplayMismatch,
     ContractJobMismatch,
-    MissingReplayIngestion { replay_trace_id: String },
-    ReplayIngestionNotReady { replay_trace_id: String, state: String },
-    MissingReplayIndex { replay_trace_id: String },
-    ReplayIndexNotReady { replay_trace_id: String, state: String },
-    MissingReplayActorBinding { replay_trace_id: String },
+    MissingReplayIngestion {
+        replay_trace_id: String,
+    },
+    ReplayIngestionNotReady {
+        replay_trace_id: String,
+        state: String,
+    },
+    MissingReplayIndex {
+        replay_trace_id: String,
+    },
+    ReplayIndexNotReady {
+        replay_trace_id: String,
+        state: String,
+    },
+    MissingReplayActorBinding {
+        replay_trace_id: String,
+    },
     InvalidReplayTimestamp(String),
     InvalidReplayWindow(String),
     UnknownReplayTrace(String),
-    UnsupportedProvider { provider: String },
+    UnsupportedProvider {
+        provider: String,
+    },
     NoActiveRecoveryState,
     RecoveryAborted(String),
-    UnsupportedFailoverRole { role: RoleKind },
-    MissingReplacementDevice { role: RoleKind },
+    UnsupportedFailoverRole {
+        role: RoleKind,
+    },
+    MissingReplacementDevice {
+        role: RoleKind,
+    },
     MissingRecoveryCheckpoint,
-    UnsupportedResumeMode { role: RoleKind, resume_mode: ResumeMode },
+    UnsupportedResumeMode {
+        role: RoleKind,
+        resume_mode: ResumeMode,
+    },
     SecurityDenied {
         action: SensitiveActionKind,
         reason: AuthorizationDeniedReason,
@@ -162,16 +185,28 @@ impl Display for RlRuntimeError {
             }
             Self::ContractJobMismatch => write!(f, "rl learner contract does not match the job"),
             Self::MissingReplayIngestion { replay_trace_id } => {
-                write!(f, "replay trace {replay_trace_id} is missing a persisted ingestion record")
+                write!(
+                    f,
+                    "replay trace {replay_trace_id} is missing a persisted ingestion record"
+                )
             }
-            Self::ReplayIngestionNotReady { replay_trace_id, state } => write!(
+            Self::ReplayIngestionNotReady {
+                replay_trace_id,
+                state,
+            } => write!(
                 f,
                 "replay trace {replay_trace_id} ingestion is not ready for admission: {state}"
             ),
             Self::MissingReplayIndex { replay_trace_id } => {
-                write!(f, "replay trace {replay_trace_id} is missing a persisted index record")
+                write!(
+                    f,
+                    "replay trace {replay_trace_id} is missing a persisted index record"
+                )
             }
-            Self::ReplayIndexNotReady { replay_trace_id, state } => write!(
+            Self::ReplayIndexNotReady {
+                replay_trace_id,
+                state,
+            } => write!(
                 f,
                 "replay trace {replay_trace_id} index is not ready for admission: {state}"
             ),
@@ -185,7 +220,10 @@ impl Display for RlRuntimeError {
                 write!(f, "unknown replay trace {replay_trace_id}")
             }
             Self::UnsupportedProvider { provider } => {
-                write!(f, "provider {provider} does not support RL learner execution")
+                write!(
+                    f,
+                    "provider {provider} does not support RL learner execution"
+                )
             }
             Self::NoActiveRecoveryState => write!(f, "no interrupted RL update is available"),
             Self::RecoveryAborted(message) => write!(f, "{message}"),
@@ -196,7 +234,10 @@ impl Display for RlRuntimeError {
                 write!(f, "missing replacement device for failover role {role:?}")
             }
             Self::MissingRecoveryCheckpoint => {
-                write!(f, "checkpoint transfer was requested but no durable checkpoint is available")
+                write!(
+                    f,
+                    "checkpoint transfer was requested but no durable checkpoint is available"
+                )
             }
             Self::UnsupportedResumeMode { role, resume_mode } => write!(
                 f,

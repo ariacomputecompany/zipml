@@ -8,16 +8,15 @@ use zipml_shared::{
     AuthorizationStatus, CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord,
     ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
     ReplayTraceState, ResumeMode, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
-    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot,
-    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
-    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
-    SensitiveActionKind, WorkloadKind,
+    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
+    RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind,
+    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, WorkloadKind,
 };
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
 use crate::types::{
-    RlLearnerCheckpoint, RlPersistedReplaySeed, RlRuntimeConfig, RlRuntimeError,
-    RlRuntimeIdentity, RlRuntimeMetrics, RlRuntimeSeed, RlUpdateReport,
+    RlLearnerCheckpoint, RlPersistedReplaySeed, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity,
+    RlRuntimeMetrics, RlRuntimeSeed, RlUpdateReport,
 };
 
 pub struct RlLearnerRuntime<B> {
@@ -32,7 +31,9 @@ pub struct RlLearnerRuntime<B> {
     session: Option<BackendSession>,
     active_update: Option<RlLearnerUpdateState>,
     active_admitted_replay_trace_ids: Vec<String>,
+    active_admitted_lagged_replay_trace_ids: Vec<String>,
     active_rejected_replay_trace_ids: Vec<String>,
+    active_policy_lag_rejected_replay_trace_ids: Vec<String>,
     checkpoint: Option<RlLearnerCheckpoint>,
     commit: Option<RlLearnerCommitRecord>,
     publication: Option<RlPolicyPublicationRecord>,
@@ -70,7 +71,9 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             session: None,
             active_update: None,
             active_admitted_replay_trace_ids: Vec::new(),
+            active_admitted_lagged_replay_trace_ids: Vec::new(),
             active_rejected_replay_trace_ids: Vec::new(),
+            active_policy_lag_rejected_replay_trace_ids: Vec::new(),
             checkpoint: None,
             commit: None,
             publication: None,
@@ -127,11 +130,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             .active_update
             .clone()
             .ok_or(RlRuntimeError::NoActiveRecoveryState)?;
-        let decision = recover_rl_learner_update(
-            &self.contract.recovery,
-            &self.contract.publication,
-            &state,
-        );
+        let decision =
+            recover_rl_learner_update(&self.contract.recovery, &self.contract.publication, &state);
 
         match decision.action {
             zipml_shared::RlRecoveryAction::None => {
@@ -212,7 +212,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                     checkpoint.record.checkpoint_id = checkpoint_id.clone();
                     checkpoint.publication.checkpoint_id = checkpoint_id.clone();
                 }
-                if let Some(target_device_id) = decision.checkpoint_fallback.target_device_id.as_ref()
+                if let Some(target_device_id) =
+                    decision.checkpoint_fallback.target_device_id.as_ref()
                 {
                     checkpoint.publication.device_id = target_device_id.clone();
                 }
@@ -273,6 +274,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
         let mut admitted_current = Vec::new();
         let mut admitted_lagged = Vec::new();
         let mut rejected = Vec::new();
+        let mut policy_lag_rejected = Vec::new();
         let mut rejected_reasons = Vec::new();
         let learner_sequence = self.contract.learner_policy.sequence;
 
@@ -290,13 +292,20 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             if !decision.accepted {
                 self.metrics.replay_traces_rejected += 1;
                 if let Some(reason) = decision.reject_reason {
+                    if matches!(
+                        reason,
+                        zipml_shared::RlReplayRejectReason::PolicyLagExceeded
+                            | zipml_shared::RlReplayRejectReason::FuturePolicy
+                    ) {
+                        policy_lag_rejected.push(candidate.replay_trace.replay_trace_id.clone());
+                    }
                     rejected_reasons.push(reason);
                 }
             }
         }
 
         let mut admitted = admitted_current;
-        admitted.extend(admitted_lagged);
+        admitted.extend(admitted_lagged.iter().cloned());
         admitted.truncate(self.config.max_replay_traces_per_update);
 
         let blocked_reason = match resolve_mode_blocked_reason(
@@ -311,14 +320,19 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             }
             None if admitted.len() < self.config.min_replay_traces_per_update => {
                 self.metrics.blocked_updates += 1;
-                Some(resolve_blocked_reason(&rejected_reasons, &self.replay_candidates))
+                Some(resolve_blocked_reason(
+                    &rejected_reasons,
+                    &self.replay_candidates,
+                ))
             }
             None => None,
         };
 
         self.blocked_reason = blocked_reason;
         self.active_rejected_replay_trace_ids = rejected;
+        self.active_policy_lag_rejected_replay_trace_ids = policy_lag_rejected;
         self.active_admitted_replay_trace_ids = admitted.clone();
+        self.active_admitted_lagged_replay_trace_ids = admitted_lagged;
         let phase = if self.blocked_reason.is_some() {
             RlLearnerUpdatePhase::PendingReplay
         } else {
@@ -474,10 +488,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             .committed_step
             .expect("commit pending state should include a committed step");
         let created_at = now_rfc3339()?;
-        let checkpoint_id = format!(
-            "{}-rl-ckpt-{:06}",
-            self.identity.job.job_id, committed_step
-        );
+        let checkpoint_id = format!("{}-rl-ckpt-{:06}", self.identity.job.job_id, committed_step);
         let record = PersistedCheckpointRecord {
             checkpoint_id: checkpoint_id.clone(),
             job_id: self.identity.job.job_id.clone(),
@@ -487,7 +498,10 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             workload_kind: self.identity.job.workload_kind,
             role: RoleKind::Learner,
             state_sequence_position: u32::try_from(state.target_policy_sequence).ok(),
-            size_bytes: checkpoint_size_bytes(&state.applied_replay_trace_ids, &self.replay_catalog),
+            size_bytes: checkpoint_size_bytes(
+                &state.applied_replay_trace_ids,
+                &self.replay_catalog,
+            ),
             content_hash: format!(
                 "sha256:{}:{}:{}",
                 checkpoint_id,
@@ -571,7 +585,10 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
         }
     }
 
-    fn replays_for_ids(&self, replay_trace_ids: &[String]) -> Result<Vec<ReplayTrace>, RlRuntimeError> {
+    fn replays_for_ids(
+        &self,
+        replay_trace_ids: &[String],
+    ) -> Result<Vec<ReplayTrace>, RlRuntimeError> {
         replay_trace_ids
             .iter()
             .map(|replay_trace_id| {
@@ -598,7 +615,12 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             healthy_actor_count: summary.healthy_actor_count,
             draining_actor_count: summary.draining_actor_count,
             lost_actor_count: summary.lost_actor_count,
-            active_update_id: self.active_update.as_ref().map(|state| state.update_id.clone()),
+            actors_exceeding_lag_budget: summary.actors_exceeding_budget,
+            future_policy_actor_device_ids: summary.future_policy_actors,
+            active_update_id: self
+                .active_update
+                .as_ref()
+                .map(|state| state.update_id.clone()),
             active_phase: self.active_update.as_ref().map(|state| state.phase),
             blocked_reason: self.blocked_reason,
         };
@@ -608,7 +630,11 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             update_state: self.active_update.clone(),
             blocked_reason: self.blocked_reason,
             admitted_replay_trace_ids: self.active_admitted_replay_trace_ids.clone(),
+            admitted_lagged_replay_trace_ids: self.active_admitted_lagged_replay_trace_ids.clone(),
             rejected_replay_trace_ids: self.active_rejected_replay_trace_ids.clone(),
+            policy_lag_rejected_replay_trace_ids: self
+                .active_policy_lag_rejected_replay_trace_ids
+                .clone(),
             checkpoint: self.checkpoint.clone(),
             commit: self.commit.clone(),
             publication: self.publication.clone(),
@@ -672,8 +698,13 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
     }
 }
 
-fn validate_runtime_inputs(seed: &RlRuntimeSeed, config: RlRuntimeConfig) -> Result<(), RlRuntimeError> {
-    if seed.job.workload_kind != WorkloadKind::RlLearn || seed.contract.workload_kind != WorkloadKind::RlLearn {
+fn validate_runtime_inputs(
+    seed: &RlRuntimeSeed,
+    config: RlRuntimeConfig,
+) -> Result<(), RlRuntimeError> {
+    if seed.job.workload_kind != WorkloadKind::RlLearn
+        || seed.contract.workload_kind != WorkloadKind::RlLearn
+    {
         return Err(RlRuntimeError::UnsupportedWorkload(seed.job.workload_kind));
     }
     if seed.assignment.workload_kind != seed.job.workload_kind {
@@ -717,11 +748,12 @@ fn validate_runtime_inputs(seed: &RlRuntimeSeed, config: RlRuntimeConfig) -> Res
 fn derive_runtime_seed_from_persisted_replay_state(
     seed: RlPersistedReplaySeed,
 ) -> Result<RlRuntimeSeed, RlRuntimeError> {
-    let observed_at = OffsetDateTime::parse(&seed.observed_at, &Rfc3339)
-        .map_err(|error| RlRuntimeError::InvalidReplayTimestamp(format!(
+    let observed_at = OffsetDateTime::parse(&seed.observed_at, &Rfc3339).map_err(|error| {
+        RlRuntimeError::InvalidReplayTimestamp(format!(
             "failed to parse replay observation timestamp {}: {error}",
             seed.observed_at
-        )))?;
+        ))
+    })?;
     let traces_by_id = seed
         .replay_traces
         .iter()
@@ -739,9 +771,11 @@ fn derive_runtime_seed_from_persisted_replay_state(
             .ok_or_else(|| RlRuntimeError::MissingReplayIngestion {
                 replay_trace_id: replay_trace_id.clone(),
             })?;
-        let index = latest_replay_index(&seed.replay_indexes, replay_trace_id)
-            .ok_or_else(|| RlRuntimeError::MissingReplayIndex {
-                replay_trace_id: replay_trace_id.clone(),
+        let index =
+            latest_replay_index(&seed.replay_indexes, replay_trace_id).ok_or_else(|| {
+                RlRuntimeError::MissingReplayIndex {
+                    replay_trace_id: replay_trace_id.clone(),
+                }
             })?;
 
         if ingestion.state != ReplayTraceState::Ready
@@ -769,11 +803,12 @@ fn derive_runtime_seed_from_persisted_replay_state(
             .ok_or_else(|| RlRuntimeError::MissingReplayActorBinding {
                 replay_trace_id: replay_trace_id.clone(),
             })?;
-        let created_at = OffsetDateTime::parse(&trace.created_at, &Rfc3339)
-            .map_err(|error| RlRuntimeError::InvalidReplayTimestamp(format!(
+        let created_at = OffsetDateTime::parse(&trace.created_at, &Rfc3339).map_err(|error| {
+            RlRuntimeError::InvalidReplayTimestamp(format!(
                 "failed to parse replay trace timestamp {} for {}: {error}",
                 trace.created_at, replay_trace_id
-            )))?;
+            ))
+        })?;
         let trace_age_seconds = observed_at
             .unix_timestamp()
             .saturating_sub(created_at.unix_timestamp())
@@ -916,12 +951,16 @@ fn validate_provider_support(assignment: &RoleAssignment) -> Result<(), RlRuntim
         .role_groups
         .iter()
         .find(|group| group.group_id == assignment.active_segment.role_group_id)
-        .ok_or_else(|| RlRuntimeError::Backend("missing learner role group in execution plan".to_string()))?;
+        .ok_or_else(|| {
+            RlRuntimeError::Backend("missing learner role group in execution plan".to_string())
+        })?;
     let member = role_group
         .members
         .iter()
         .find(|member| member.device_id == assignment.device_id)
-        .ok_or_else(|| RlRuntimeError::Backend("missing learner device in role group".to_string()))?;
+        .ok_or_else(|| {
+            RlRuntimeError::Backend("missing learner device in role group".to_string())
+        })?;
     if !member.backend_contract.supports_rl_training {
         return Err(RlRuntimeError::UnsupportedProvider {
             provider: member.backend_contract.provider.as_str().to_string(),
@@ -981,12 +1020,10 @@ fn resolve_blocked_reason(
     }) {
         return RlLearnerBlockedReason::PolicyLagExceeded;
     }
-    if rejected_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            zipml_shared::RlReplayRejectReason::ActorUnavailable
-        )
-    }) {
+    if rejected_reasons
+        .iter()
+        .any(|reason| matches!(reason, zipml_shared::RlReplayRejectReason::ActorUnavailable))
+    {
         return RlLearnerBlockedReason::ActorUnavailable;
     }
     RlLearnerBlockedReason::ReplayUnavailable

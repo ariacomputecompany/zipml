@@ -7,11 +7,6 @@
 - wire artifact cleanup and stale lineage cleanup execution against retention and lineage state
 - add tests for corruption, partial upload, interrupted restore, and tier fallback
 
-## Engineer 9
-
-- enforce actor/learner version skew accounting in runtime admission and rollout coordination
-- add end-to-end runtime tests for version skew, off-policy lag, actor loss, and restart
-
 ## Engineer 10
 
 - add host-backed runtime tests for large fanout, vectorized throughput, and environment crash handling

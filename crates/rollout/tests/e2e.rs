@@ -482,6 +482,99 @@ fn stale_policy_and_version_skew_are_rejected_explicitly() {
 }
 
 #[test]
+fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
+    let mut stale_actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-stale".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 900,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-stale"),
+        runtime_security("actor-stale"),
+    );
+    stale_actor.activate_policy(publication(6));
+    let mut ahead_actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-ahead".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 900,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-ahead"),
+        runtime_security("actor-ahead"),
+    );
+    ahead_actor.activate_policy(publication(8));
+    let mut healthy_actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-healthy".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_400,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-healthy"),
+        runtime_security("actor-healthy"),
+    );
+    healthy_actor.activate_policy(publication(7));
+    let mut coordinator =
+        DistributedRolloutCoordinator::new(vec![stale_actor, ahead_actor, healthy_actor]);
+
+    let stale_shard = rollout_shard("actor-stale", 2, 7);
+    let ahead_shard = rollout_shard("actor-ahead", 2, 7);
+    let healthy_shard = rollout_shard("actor-healthy", 4, 7);
+
+    let telemetry = coordinator
+        .execute_assignments(
+            &[
+                ActorAssignment {
+                    actor_device_id: "actor-stale",
+                    shard: &stale_shard,
+                    recovery_point: None,
+                },
+                ActorAssignment {
+                    actor_device_id: "actor-ahead",
+                    shard: &ahead_shard,
+                    recovery_point: None,
+                },
+                ActorAssignment {
+                    actor_device_id: "actor-healthy",
+                    shard: &healthy_shard,
+                    recovery_point: None,
+                },
+            ],
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("healthy assignments should continue");
+
+    assert_eq!(telemetry.stale_policy_events, 1);
+    assert_eq!(telemetry.version_skew_events, 1);
+    assert_eq!(telemetry.total_samples, 4);
+    assert_eq!(telemetry.total_batches, 2);
+    assert_eq!(telemetry.per_actor.len(), 3);
+    assert!(telemetry
+        .per_actor
+        .iter()
+        .any(|entry| entry.actor_device_id == "actor-stale"
+            && entry.stale_policy_events == 1
+            && entry.sample_count == 0));
+    assert!(telemetry
+        .per_actor
+        .iter()
+        .any(|entry| entry.actor_device_id == "actor-ahead"
+            && entry.version_skew_events == 1
+            && entry.sample_count == 0));
+    assert!(telemetry
+        .per_actor
+        .iter()
+        .any(|entry| entry.actor_device_id == "actor-healthy" && entry.sample_count == 4));
+}
+
+#[test]
 fn evaluation_only_actor_rejects_training_shards() {
     let mut actor = ActorRuntime::new(
         ActorRuntimeConfig {
@@ -878,6 +971,9 @@ fn runtime_security(actor_device_id: &str) -> RolloutRuntimeSecurity {
             peer_policies: vec![
                 peer_policy(actor_device_id, "actor-a"),
                 peer_policy(actor_device_id, "actor-b"),
+                peer_policy(actor_device_id, "actor-stale"),
+                peer_policy(actor_device_id, "actor-ahead"),
+                peer_policy(actor_device_id, "actor-healthy"),
                 peer_policy(actor_device_id, "actor-eval"),
             ],
         },
@@ -905,6 +1001,9 @@ fn rollout_replay_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRec
         "trace-session-1-shard-actor-b-11-11",
         "trace-session-1-shard-actor-b-13-13",
         "trace-session-1-shard-actor-b-17-17",
+        "trace-session-1-shard-actor-stale-7-7",
+        "trace-session-1-shard-actor-ahead-7-7",
+        "trace-session-1-shard-actor-healthy-7-7",
     ]
     .into_iter()
     .map(|replay_trace_id| ArtifactAccessPolicyRecord {

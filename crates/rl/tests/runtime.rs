@@ -6,18 +6,18 @@ use zipml_rl::{
     RlTrainerBackend,
 };
 use zipml_shared::{
-    ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor, ExecutionGroupMember,
-    ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind,
+    ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor, CheckpointFallbackPlan,
+    CheckpointFallbackReason, DeviceStatusUpdate, ExecutionGroupMember, ExecutionIslandClass,
+    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, FailoverDecision, PausePlan,
     ProviderCompatibilityClass, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
     RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
     RegroupStrategy, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
     ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode, ResumePlan, RlActorStatus,
-    RlActorVersionState, RlLearnWorkloadContract, RlLearnerPolicyMode,
-    RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding, RoleAssignment, RoleGroup,
-    RoleKind, RolePermissionPolicyRecord, RuntimeMode, RuntimeSecuritySnapshot,
-    StaleWorkAction, StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier,
-    WorkerTrustRecord, WorkSegment, WorkloadKind, CheckpointFallbackPlan,
-    CheckpointFallbackReason, DeviceStatusUpdate, FailoverDecision, PausePlan,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerPolicyMode, RlPolicyPublicationRecord,
+    RlPolicyVersion, RlProvenanceBinding, RoleAssignment, RoleGroup, RoleKind,
+    RolePermissionPolicyRecord, RuntimeMode, RuntimeSecuritySnapshot, StaleWorkAction,
+    StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier, WorkSegment, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 #[derive(Default)]
@@ -129,9 +129,17 @@ fn rl_runtime_commits_checkpoint_and_publishes_policy() {
     assert_eq!(report.metrics.updates_committed, 1);
     assert_eq!(report.metrics.updates_published, 1);
     assert_eq!(report.metrics.checkpoints_written, 1);
-    assert_eq!(report.status.active_phase, Some(zipml_shared::RlLearnerUpdatePhase::Published));
     assert_eq!(
-        report.publication.as_ref().expect("publication").policy.sequence,
+        report.status.active_phase,
+        Some(zipml_shared::RlLearnerUpdatePhase::Published)
+    );
+    assert_eq!(
+        report
+            .publication
+            .as_ref()
+            .expect("publication")
+            .policy
+            .sequence,
         12
     );
     assert_eq!(
@@ -156,7 +164,9 @@ fn rl_runtime_blocks_sync_mode_when_replay_is_stale() {
     )
     .expect("runtime should build");
 
-    let report = runtime.run_update_cycle().expect("blocked update still reports");
+    let report = runtime
+        .run_update_cycle()
+        .expect("blocked update still reports");
 
     assert_eq!(
         report.blocked_reason,
@@ -178,11 +188,17 @@ fn rl_runtime_blocks_hybrid_mode_without_current_policy_anchor() {
     )
     .expect("runtime should build");
 
-    let report = runtime.run_update_cycle().expect("blocked hybrid update still reports");
+    let report = runtime
+        .run_update_cycle()
+        .expect("blocked hybrid update still reports");
 
     assert_eq!(
         report.blocked_reason,
         Some(zipml_shared::RlLearnerBlockedReason::PolicyLagExceeded)
+    );
+    assert_eq!(
+        report.admitted_lagged_replay_trace_ids,
+        vec!["replay-a".to_string(), "replay-b".to_string()]
     );
     assert!(report.commit.is_none());
     assert_eq!(report.metrics.blocked_updates, 1);
@@ -208,6 +224,10 @@ fn rl_runtime_hybrid_mode_admits_current_policy_anchor_before_lagged_replay() {
         vec!["replay-a".to_string(), "replay-b".to_string()]
     );
     assert_eq!(
+        report.admitted_lagged_replay_trace_ids,
+        vec!["replay-b".to_string()]
+    );
+    assert_eq!(
         report
             .checkpoint
             .as_ref()
@@ -231,8 +251,12 @@ fn rl_runtime_restart_resumes_from_checkpoint_after_publish_failure() {
     )
     .expect("runtime should build");
 
-    let failure = runtime.run_update_cycle().expect_err("first publish should fail");
-    assert!(failure.to_string().contains("forced policy publication failure"));
+    let failure = runtime
+        .run_update_cycle()
+        .expect_err("first publish should fail");
+    assert!(failure
+        .to_string()
+        .contains("forced policy publication failure"));
 
     runtime
         .restart_from_interruption()
@@ -244,6 +268,42 @@ fn rl_runtime_restart_resumes_from_checkpoint_after_publish_failure() {
     assert_eq!(runtime.backend_mut().publish_calls, 2);
     assert_eq!(report.metrics.restarts, 1);
     assert_eq!(report.metrics.updates_published, 1);
+}
+
+#[test]
+fn rl_runtime_reports_actor_loss_and_future_policy_skew() {
+    let backend = RecordingBackend::default();
+    let mut runtime = build_runtime_with_actor_states(
+        backend,
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+        &[11, 10],
+        vec![
+            RlActorVersionState {
+                device_id: "device-actor-1".to_string(),
+                status: RlActorStatus::Lost,
+                policy: sample_policy_version(8),
+            },
+            RlActorVersionState {
+                device_id: "device-actor-2".to_string(),
+                status: RlActorStatus::Healthy,
+                policy: sample_policy_version(13),
+            },
+        ],
+    )
+    .expect("runtime should build");
+
+    let report = runtime.run_update_cycle().expect("report should build");
+
+    assert_eq!(report.status.lost_actor_count, 1);
+    assert_eq!(
+        report.status.actors_exceeding_lag_budget,
+        vec!["device-actor-1".to_string()]
+    );
+    assert_eq!(
+        report.status.future_policy_actor_device_ids,
+        vec!["device-actor-2".to_string()]
+    );
 }
 
 #[test]
@@ -270,7 +330,9 @@ fn rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure() {
     runtime
         .restart_from_interruption()
         .expect("restart should rebuild from replay");
-    let report = runtime.run_update_cycle().expect("replayed update succeeds");
+    let report = runtime
+        .run_update_cycle()
+        .expect("replayed update succeeds");
 
     assert_eq!(runtime.backend_mut().run_calls, 2);
     assert_eq!(runtime.backend_mut().restored, 0);
@@ -295,7 +357,9 @@ fn rl_runtime_failover_reassigns_learner_and_restores_checkpoint() {
     let failure = runtime
         .run_update_cycle()
         .expect_err("first publish should fail and leave a checkpoint");
-    assert!(failure.to_string().contains("forced policy publication failure"));
+    assert!(failure
+        .to_string()
+        .contains("forced policy publication failure"));
 
     runtime
         .apply_failover_decision(&learner_failover_decision(
@@ -304,7 +368,9 @@ fn rl_runtime_failover_reassigns_learner_and_restores_checkpoint() {
             "job-rl-1-rl-ckpt-000513",
         ))
         .expect("failover should reassign learner");
-    let report = runtime.run_update_cycle().expect("reassigned learner resumes");
+    let report = runtime
+        .run_update_cycle()
+        .expect("reassigned learner resumes");
 
     assert_eq!(runtime.backend_mut().started_device_ids.len(), 2);
     assert_eq!(runtime.backend_mut().started_device_ids[0], "device-1");
@@ -357,10 +423,7 @@ fn rl_runtime_rejects_unsupported_cpu_provider() {
         Err(error) => error,
     };
 
-    assert!(matches!(
-        error,
-        RlRuntimeError::UnsupportedProvider { .. }
-    ));
+    assert!(matches!(error, RlRuntimeError::UnsupportedProvider { .. }));
 }
 
 #[test]
@@ -374,7 +437,9 @@ fn rl_runtime_builds_from_persisted_replay_state() {
     .expect("runtime should build from persisted replay state");
     let mut runtime = runtime;
 
-    let report = runtime.run_update_cycle().expect("persisted update cycle succeeds");
+    let report = runtime
+        .run_update_cycle()
+        .expect("persisted update cycle succeeds");
 
     assert_eq!(report.metrics.updates_committed, 1);
     assert_eq!(
@@ -386,10 +451,8 @@ fn rl_runtime_builds_from_persisted_replay_state() {
 #[test]
 fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
     let backend = RecordingBackend::default();
-    let (job, contract, assignment) = persisted_identity(
-        ExecutionProviderKind::Metal,
-        RlLearnerPolicyMode::Async,
-    );
+    let (job, contract, assignment) =
+        persisted_identity(ExecutionProviderKind::Metal, RlLearnerPolicyMode::Async);
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
 
@@ -403,7 +466,10 @@ fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
                 sample_replay_ingestion(&replay_a),
                 sample_replay_ingestion(&replay_b),
             ],
-            replay_indexes: vec![sample_replay_index(&replay_a), sample_replay_index(&replay_b)],
+            replay_indexes: vec![
+                sample_replay_index(&replay_a),
+                sample_replay_index(&replay_b),
+            ],
             replay_actor_bindings: BTreeMap::from([(
                 "replay-a".to_string(),
                 RlActorVersionState {
@@ -436,10 +502,8 @@ fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
 #[test]
 fn rl_runtime_rejects_corrupt_persisted_replay_state() {
     let backend = RecordingBackend::default();
-    let (job, contract, assignment) = persisted_identity(
-        ExecutionProviderKind::Metal,
-        RlLearnerPolicyMode::Async,
-    );
+    let (job, contract, assignment) =
+        persisted_identity(ExecutionProviderKind::Metal, RlLearnerPolicyMode::Async);
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
 
@@ -518,7 +582,10 @@ fn rl_runtime_rejects_replay_without_security_grant() {
         model_version_id: "model-v1".to_string(),
         adapter_version_id: Some("adapter-v1".to_string()),
         dataset_shard_ids: Vec::new(),
-        replay_trace_ids: vec![replay_a.replay_trace_id.clone(), replay_b.replay_trace_id.clone()],
+        replay_trace_ids: vec![
+            replay_a.replay_trace_id.clone(),
+            replay_b.replay_trace_id.clone(),
+        ],
         required_roles: vec![RoleKind::Learner],
         target_global_batch_size: 16,
         target_micro_batch_size: 4,
@@ -627,10 +694,89 @@ fn build_runtime_with_replay_sequences(
     replay_sequences: &[u64],
     actor_sequences: &[u64],
 ) -> Result<RlLearnerRuntime<RecordingBackend>, RlRuntimeError> {
-    let learner_policy = sample_policy_version(11);
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+    let replay_candidates = vec![
+        zipml_shared::RlReplayCandidate {
+            replay_trace: replay_a.clone(),
+            actor_policy: sample_policy_version(replay_sequences[0]),
+            actor_status: RlActorStatus::Healthy,
+            trace_age_seconds: Some(30),
+        },
+        zipml_shared::RlReplayCandidate {
+            replay_trace: replay_b.clone(),
+            actor_policy: sample_policy_version(replay_sequences[1]),
+            actor_status: RlActorStatus::Healthy,
+            trace_age_seconds: Some(40),
+        },
+    ];
+    let actor_states = actor_sequences
+        .iter()
+        .enumerate()
+        .map(|(idx, sequence)| RlActorVersionState {
+            device_id: format!("device-actor-{}", idx + 1),
+            status: RlActorStatus::Healthy,
+            policy: sample_policy_version(*sequence),
+        })
+        .collect();
 
+    build_runtime_with_actor_states_and_candidates(
+        backend,
+        provider,
+        policy_mode,
+        vec![replay_a, replay_b],
+        replay_candidates,
+        actor_states,
+    )
+}
+
+fn build_runtime_with_actor_states(
+    backend: RecordingBackend,
+    provider: ExecutionProviderKind,
+    policy_mode: RlLearnerPolicyMode,
+    replay_sequences: &[u64],
+    actor_states: Vec<RlActorVersionState>,
+) -> Result<RlLearnerRuntime<RecordingBackend>, RlRuntimeError> {
+    let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
+    let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+    let replay_candidates = vec![
+        zipml_shared::RlReplayCandidate {
+            replay_trace: replay_a.clone(),
+            actor_policy: sample_policy_version(replay_sequences[0]),
+            actor_status: RlActorStatus::Healthy,
+            trace_age_seconds: Some(30),
+        },
+        zipml_shared::RlReplayCandidate {
+            replay_trace: replay_b.clone(),
+            actor_policy: sample_policy_version(replay_sequences[1]),
+            actor_status: RlActorStatus::Healthy,
+            trace_age_seconds: Some(40),
+        },
+    ];
+
+    build_runtime_with_actor_states_and_candidates(
+        backend,
+        provider,
+        policy_mode,
+        vec![replay_a, replay_b],
+        replay_candidates,
+        actor_states,
+    )
+}
+
+fn build_runtime_with_actor_states_and_candidates(
+    backend: RecordingBackend,
+    provider: ExecutionProviderKind,
+    policy_mode: RlLearnerPolicyMode,
+    replay_catalog: Vec<ReplayTrace>,
+    replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    actor_states: Vec<RlActorVersionState>,
+) -> Result<RlLearnerRuntime<RecordingBackend>, RlRuntimeError> {
+    let learner_policy = sample_policy_version(11);
+    let replay_trace_ids = replay_catalog
+        .iter()
+        .map(|trace| trace.replay_trace_id.clone())
+        .collect::<Vec<_>>();
     let job = TrainingJob {
         job_id: "job-rl-1".to_string(),
         network_id: "net-1".to_string(),
@@ -639,7 +785,7 @@ fn build_runtime_with_replay_sequences(
         model_version_id: "model-v1".to_string(),
         adapter_version_id: Some("adapter-v1".to_string()),
         dataset_shard_ids: Vec::new(),
-        replay_trace_ids: vec![replay_a.replay_trace_id.clone(), replay_b.replay_trace_id.clone()],
+        replay_trace_ids: replay_trace_ids.clone(),
         required_roles: vec![RoleKind::Learner],
         target_global_batch_size: 16,
         target_micro_batch_size: 4,
@@ -678,41 +824,18 @@ fn build_runtime_with_replay_sequences(
     };
     let assignment = learner_assignment(
         provider,
-        job.replay_trace_ids.clone(),
+        replay_trace_ids,
         job.workload_kind,
         job.job_id.clone(),
         job.network_id.clone(),
     );
-    let replay_candidates = vec![
-        zipml_shared::RlReplayCandidate {
-            replay_trace: replay_a.clone(),
-            actor_policy: sample_policy_version(replay_sequences[0]),
-            actor_status: RlActorStatus::Healthy,
-            trace_age_seconds: Some(30),
-        },
-        zipml_shared::RlReplayCandidate {
-            replay_trace: replay_b.clone(),
-            actor_policy: sample_policy_version(replay_sequences[1]),
-            actor_status: RlActorStatus::Healthy,
-            trace_age_seconds: Some(40),
-        },
-    ];
-    let actor_states = actor_sequences
-        .iter()
-        .enumerate()
-        .map(|(idx, sequence)| RlActorVersionState {
-            device_id: format!("device-actor-{}", idx + 1),
-            status: RlActorStatus::Healthy,
-            policy: sample_policy_version(*sequence),
-        })
-        .collect();
 
     RlLearnerRuntime::new(
         RlRuntimeSeed {
             job,
             assignment,
             contract,
-            replay_catalog: vec![replay_a, replay_b],
+            replay_catalog,
             replay_candidates,
             actor_states,
             security: runtime_security(),
@@ -746,7 +869,10 @@ fn build_runtime_from_persisted_state(
                 sample_replay_ingestion(&replay_a),
                 sample_replay_ingestion(&replay_b),
             ],
-            replay_indexes: vec![sample_replay_index(&replay_a), sample_replay_index(&replay_b)],
+            replay_indexes: vec![
+                sample_replay_index(&replay_a),
+                sample_replay_index(&replay_b),
+            ],
             replay_actor_bindings: BTreeMap::from([
                 ("replay-a".to_string(), binding.clone()),
                 ("replay-b".to_string(), binding),
@@ -1008,7 +1134,10 @@ fn learner_failover_decision(
             next_state_owner_device_id: Some(replacement_device_id.to_string()),
         },
         stale_work: StaleWorkReclamationPlan {
-            actions: vec![StaleWorkAction::ReleaseLease, StaleWorkAction::ResetBatchWindow],
+            actions: vec![
+                StaleWorkAction::ReleaseLease,
+                StaleWorkAction::ResetBatchWindow,
+            ],
             lease_ids_to_clear: vec!["lease:session-1".to_string()],
             segment_ids_to_requeue: vec!["segment-1".to_string()],
             transfer_ids_to_abort: vec!["transfer:session-1".to_string()],
