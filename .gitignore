@@ -1,4 +1,5 @@
 /target
 /.fozzy
+/.tmp
 .DS_Store
-/artifacts/cargo
+/artifacts

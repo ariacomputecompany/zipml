@@ -313,18 +313,27 @@ without overcommitting to full edge-native ZeRO/Megatron on day one.
 
 ## Repository Layout
 
-This repo starts docs-first.
-
-Planned top-level structure:
+This repo is docs-first, with the long-form project documentation consolidated
+under `docs/`.
 
 - `README.md`
   product and architectural overview
-- `SPEC.md`
+- `docs/README.md`
+  documentation index and navigation hub
+- `docs/reference/specification.md`
   detailed system contract and phased design
-- `docs/`
-  deeper design notes, experiments, and RFCs
-- `crates/` or `services/`
-  eventual runtime and control-plane components
+- `docs/architecture/`
+  component maps and Mesh alignment notes
+- `docs/governance/`
+  shared-contract ownership and freeze policies
+- `docs/operations/`
+  verification program and operator-facing procedures
+- `docs/rfcs/`
+  durable architectural decisions
+- `docs/runbooks/`
+  production response guides
+- `crates/`
+  runtime, control-plane, and shared implementation
 
 ## Current Status
 
@@ -336,7 +345,10 @@ Status as of July 1, 2026:
 
 ## Read Next
 
-See [SPEC.md](/Users/deepsaint/Desktop/zipml/SPEC.md) for:
+See [docs/README.md](/Users/deepsaint/Desktop/zipml/docs/README.md) for the
+full documentation map, then start with
+[docs/reference/specification.md](/Users/deepsaint/Desktop/zipml/docs/reference/specification.md)
+for:
 
 - adoption boundaries from Mesh
 - runtime design for SFT / training / RL

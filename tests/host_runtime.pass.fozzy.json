@@ -9,7 +9,7 @@
       "args": [
         "--line-number",
         "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,7 +22,7 @@
       "args": [
         "--line-number",
         "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
       ],
       "expect_exit": 0
     },
@@ -32,7 +32,7 @@
       "args": [
         "--line-number",
         "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -45,7 +45,7 @@
       "args": [
         "--line-number",
         "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
       ],
       "expect_exit": 0
     }

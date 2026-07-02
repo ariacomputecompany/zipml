@@ -9,7 +9,25 @@
       "args": [
         "--line-number",
         "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "rl_",
+        "--target-dir",
+        "/tmp/e9-contracts3-target",
+        "--",
+        "--nocapture"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -37,7 +55,7 @@
       "args": [
         "--line-number",
         "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
-        "VERIFICATION.md"
+        "docs/operations/verification-program.md"
       ],
       "expect_exit": 0
     }
