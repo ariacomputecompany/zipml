@@ -1,14 +1,17 @@
 use zipml_rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
-    RewardModelClient, RewardResult, RolloutError, VerifierClient, VerifierResult,
+    RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
+    VerifierClient, VerifierResult,
 };
 use zipml_shared::{
-    ActorMode, CheckpointFallbackPlan, CheckpointFallbackReason, DeviceStatusUpdate,
-    FailoverDecision, PausePlan, PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus,
-    RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry,
-    RecoveryTimelineEvent, RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolloutPrompt,
-    RolloutShardSpec, StaleWorkAction, StaleWorkReclamationPlan, WorkloadKind,
+    ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
+    DeviceStatusUpdate, FailoverDecision, PausePlan, PeerConnectivityPolicyRecord,
+    PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
+    ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord, RolloutPrompt, RolloutShardSpec,
+    RuntimeSecuritySnapshot, StaleWorkAction, StaleWorkReclamationPlan, WorkerTrustRecord,
+    WorkloadKind,
 };
 
 struct FixedRewardModel {
@@ -98,18 +101,26 @@ fn rollout_shard(actor_device_id: &str, prompt_count: usize, sequence: u64) -> R
 #[test]
 fn rollout_throughput_batches_across_actors() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(ActorRuntimeConfig {
-            actor_device_id: "actor-a".to_string(),
-            actor_mode: ActorMode::Training,
-            tokens_per_second: 1_200,
-            fixed_overhead_ms_per_batch: 20,
-        }),
-        ActorRuntime::new(ActorRuntimeConfig {
-            actor_device_id: "actor-b".to_string(),
-            actor_mode: ActorMode::Training,
-            tokens_per_second: 1_500,
-            fixed_overhead_ms_per_batch: 20,
-        }),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-a".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_200,
+                fixed_overhead_ms_per_batch: 20,
+            },
+            actor_identity("actor-a"),
+            runtime_security("actor-a"),
+        ),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-b".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_500,
+                fixed_overhead_ms_per_batch: 20,
+            },
+            actor_identity("actor-b"),
+            runtime_security("actor-b"),
+        ),
     ]);
     coordinator.activate_policy_all(publication(7));
 
@@ -151,18 +162,26 @@ fn rollout_throughput_batches_across_actors() {
 
 #[test]
 fn actor_loss_recovery_continues_unfinished_rollout() {
-    let mut actor_a = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_000,
-        fixed_overhead_ms_per_batch: 15,
-    });
-    let mut actor_b = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-b".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_100,
-        fixed_overhead_ms_per_batch: 15,
-    });
+    let mut actor_a = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
+    let mut actor_b = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-b".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_100,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-b"),
+        runtime_security("actor-b"),
+    );
     actor_a.activate_policy(publication(11));
     actor_b.activate_policy(publication(11));
 
@@ -219,27 +238,39 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
 #[test]
 fn actor_failover_decision_reassigns_shard_through_coordinator() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(ActorRuntimeConfig {
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-a".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_000,
+                fixed_overhead_ms_per_batch: 15,
+            },
+            actor_identity("actor-a"),
+            runtime_security("actor-a"),
+        ),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-b".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_100,
+                fixed_overhead_ms_per_batch: 15,
+            },
+            actor_identity("actor-b"),
+            runtime_security("actor-b"),
+        ),
+    ]);
+    coordinator.activate_policy_all(publication(13));
+
+    let mut actor_a = ActorRuntime::new(
+        ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
             tokens_per_second: 1_000,
             fixed_overhead_ms_per_batch: 15,
-        }),
-        ActorRuntime::new(ActorRuntimeConfig {
-            actor_device_id: "actor-b".to_string(),
-            actor_mode: ActorMode::Training,
-            tokens_per_second: 1_100,
-            fixed_overhead_ms_per_batch: 15,
-        }),
-    ]);
-    coordinator.activate_policy_all(publication(13));
-
-    let mut actor_a = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_000,
-        fixed_overhead_ms_per_batch: 15,
-    });
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
     actor_a.activate_policy(publication(13));
     let shard = rollout_shard("actor-a", 6, 13);
     let reward = FixedRewardModel {
@@ -289,27 +320,39 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
 #[test]
 fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(ActorRuntimeConfig {
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-a".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_050,
+                fixed_overhead_ms_per_batch: 12,
+            },
+            actor_identity("actor-a"),
+            runtime_security("actor-a"),
+        ),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-b".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_050,
+                fixed_overhead_ms_per_batch: 12,
+            },
+            actor_identity("actor-b"),
+            runtime_security("actor-b"),
+        ),
+    ]);
+    coordinator.activate_policy_all(publication(17));
+
+    let mut actor_a = ActorRuntime::new(
+        ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
             tokens_per_second: 1_050,
             fixed_overhead_ms_per_batch: 12,
-        }),
-        ActorRuntime::new(ActorRuntimeConfig {
-            actor_device_id: "actor-b".to_string(),
-            actor_mode: ActorMode::Training,
-            tokens_per_second: 1_050,
-            fixed_overhead_ms_per_batch: 12,
-        }),
-    ]);
-    coordinator.activate_policy_all(publication(17));
-
-    let mut actor_a = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_050,
-        fixed_overhead_ms_per_batch: 12,
-    });
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
     actor_a.activate_policy(publication(17));
     let shard = rollout_shard("actor-a", 4, 17);
     let reward = FixedRewardModel {
@@ -362,12 +405,16 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
 
 #[test]
 fn verifier_slowness_is_visible_in_rollout_telemetry() {
-    let mut actor = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_400,
-        fixed_overhead_ms_per_batch: 10,
-    });
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_400,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
     actor.activate_policy(publication(5));
     let shard = rollout_shard("actor-a", 4, 5);
     let verifier = FixedVerifier {
@@ -395,12 +442,16 @@ fn verifier_slowness_is_visible_in_rollout_telemetry() {
 
 #[test]
 fn stale_policy_and_version_skew_are_rejected_explicitly() {
-    let mut actor = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 900,
-        fixed_overhead_ms_per_batch: 10,
-    });
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 900,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
     actor.activate_policy(publication(6));
 
     let stale = rollout_shard("actor-a", 2, 7);
@@ -432,12 +483,16 @@ fn stale_policy_and_version_skew_are_rejected_explicitly() {
 
 #[test]
 fn evaluation_only_actor_rejects_training_shards() {
-    let mut actor = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-eval".to_string(),
-        actor_mode: ActorMode::EvaluationOnly,
-        tokens_per_second: 1_000,
-        fixed_overhead_ms_per_batch: 10,
-    });
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-eval".to_string(),
+            actor_mode: ActorMode::EvaluationOnly,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-eval"),
+        runtime_security("actor-eval"),
+    );
     actor.activate_policy(PolicyPublication {
         evaluation_only: true,
         ..publication(3)
@@ -460,12 +515,16 @@ fn evaluation_only_actor_rejects_training_shards() {
 
 #[test]
 fn actor_runtime_rejects_shards_assigned_to_another_device() {
-    let mut actor = ActorRuntime::new(ActorRuntimeConfig {
-        actor_device_id: "actor-a".to_string(),
-        actor_mode: ActorMode::Training,
-        tokens_per_second: 1_000,
-        fixed_overhead_ms_per_batch: 10,
-    });
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
     actor.activate_policy(publication(4));
 
     let shard = rollout_shard("actor-b", 2, 4);
@@ -481,6 +540,127 @@ fn actor_runtime_rejects_shards_assigned_to_another_device() {
         .expect_err("device mismatch should fail");
 
     assert!(matches!(error, RolloutError::ActorDeviceMismatch { .. }));
+}
+
+#[test]
+fn rollout_runtime_rejects_replay_write_without_security_grant() {
+    let mut security = runtime_security("actor-a");
+    security
+        .snapshot
+        .worker_trust
+        .as_mut()
+        .expect("trust")
+        .allow_untrusted_artifact_write = false;
+    security
+        .snapshot
+        .artifact_policies
+        .retain(|policy| policy.resource_kind != "replay_trace");
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_200,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        security,
+    );
+    actor.activate_policy(publication(21));
+
+    let error = actor
+        .execute_shard(
+            &rollout_shard("actor-a", 2, 21),
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy::default(),
+            &ExecutionControl { max_batches: None },
+        )
+        .expect_err("replay trace write should be denied");
+
+    assert!(matches!(
+        error,
+        RolloutError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::WriteArtifact,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rollout_failover_rejects_blocked_peer_recovery_path() {
+    let mut coordinator = DistributedRolloutCoordinator::new(vec![
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-a".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_000,
+                fixed_overhead_ms_per_batch: 15,
+            },
+            actor_identity("actor-a"),
+            runtime_security("actor-a"),
+        ),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-b".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_100,
+                fixed_overhead_ms_per_batch: 15,
+            },
+            actor_identity("actor-b"),
+            blocked_runtime_security("actor-b"),
+        ),
+    ]);
+    coordinator.activate_policy_all(publication(23));
+
+    let mut actor_a = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-a"),
+        runtime_security("actor-a"),
+    );
+    actor_a.activate_policy(publication(23));
+    let shard = rollout_shard("actor-a", 4, 23);
+    let interrupted = actor_a
+        .execute_shard(
+            &shard,
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+            &ExecutionControl {
+                max_batches: Some(1),
+            },
+        )
+        .expect("interrupt first batch");
+
+    let error = coordinator
+        .resume_assignment_with_failover(
+            FailoverAssignment {
+                shard: &shard,
+                recovery_point: &interrupted.recovery_point,
+                decision: &actor_failover_decision("actor-a", "actor-b", "segment-1"),
+            },
+            None,
+            None,
+            &BatchExecutionPolicy::default(),
+        )
+        .expect_err("peer-blocked failover should be denied");
+
+    assert!(matches!(
+        error,
+        RolloutError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::ConnectPeer,
+            ..
+        }
+    ));
 }
 
 fn actor_failover_decision(
@@ -519,7 +699,10 @@ fn actor_failover_decision(
             next_state_owner_device_id: Some(replacement_actor.to_string()),
         },
         stale_work: StaleWorkReclamationPlan {
-            actions: vec![StaleWorkAction::ReleaseLease, StaleWorkAction::RequeueSegment],
+            actions: vec![
+                StaleWorkAction::ReleaseLease,
+                StaleWorkAction::RequeueSegment,
+            ],
             lease_ids_to_clear: vec!["lease-1".to_string()],
             segment_ids_to_requeue: vec![segment_id.to_string()],
             transfer_ids_to_abort: Vec::new(),
@@ -602,7 +785,10 @@ fn verifier_failover_decision(
             next_state_owner_device_id: Some(replacement_actor.to_string()),
         },
         stale_work: StaleWorkReclamationPlan {
-            actions: vec![StaleWorkAction::ReleaseLease, StaleWorkAction::RequeueSegment],
+            actions: vec![
+                StaleWorkAction::ReleaseLease,
+                StaleWorkAction::RequeueSegment,
+            ],
             lease_ids_to_clear: vec!["lease-2".to_string()],
             segment_ids_to_requeue: vec![segment_id.to_string()],
             transfer_ids_to_abort: Vec::new(),
@@ -646,5 +832,106 @@ fn verifier_failover_decision(
             last_error: None,
         }],
         reason: "verifier role loss failover".to_string(),
+    }
+}
+
+fn actor_identity(actor_device_id: &str) -> RolloutRuntimeIdentity {
+    RolloutRuntimeIdentity {
+        network_id: "net-1".to_string(),
+        actor_device_id: actor_device_id.to_string(),
+        role: RoleKind::Actor,
+        workload_kind: WorkloadKind::RlRollout,
+    }
+}
+
+fn runtime_security(actor_device_id: &str) -> RolloutRuntimeSecurity {
+    RolloutRuntimeSecurity {
+        snapshot: RuntimeSecuritySnapshot {
+            worker_trust: Some(WorkerTrustRecord {
+                device_id: actor_device_id.to_string(),
+                network_id: "net-1".to_string(),
+                pool_id: Some("pool-rollout".to_string()),
+                trust_tier: "privileged".to_string(),
+                attestation_mode: "signed_heartbeat".to_string(),
+                allow_public_peering: false,
+                allow_untrusted_artifact_write: false,
+                allowed_roles: vec!["actor".to_string()],
+                allowed_workloads: vec!["rl_rollout".to_string()],
+                verified_at: "2026-07-01T00:00:00Z".to_string(),
+                expires_at: None,
+            }),
+            role_policies: vec![RolePermissionPolicyRecord {
+                rule_id: format!("{actor_device_id}-role"),
+                network_id: "net-1".to_string(),
+                role: "actor".to_string(),
+                allowed_capabilities: vec![
+                    "claim_role".to_string(),
+                    "write_artifact".to_string(),
+                    "manage_peers".to_string(),
+                ],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: vec!["rl_rollout".to_string()],
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            }],
+            artifact_policies: rollout_replay_policies(actor_device_id),
+            peer_policies: vec![
+                peer_policy(actor_device_id, "actor-a"),
+                peer_policy(actor_device_id, "actor-b"),
+                peer_policy(actor_device_id, "actor-eval"),
+            ],
+        },
+    }
+}
+
+fn blocked_runtime_security(actor_device_id: &str) -> RolloutRuntimeSecurity {
+    let mut security = runtime_security(actor_device_id);
+    security.snapshot.peer_policies.retain(|policy| {
+        !(policy.source_device_id == actor_device_id && policy.target_device_id == "actor-a")
+    });
+    security
+}
+
+fn rollout_replay_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRecord> {
+    [
+        "trace-session-1-shard-actor-a-5-5",
+        "trace-session-1-shard-actor-a-7-7",
+        "trace-session-1-shard-actor-a-11-11",
+        "trace-session-1-shard-actor-a-13-13",
+        "trace-session-1-shard-actor-a-17-17",
+        "trace-session-1-shard-actor-a-21-21",
+        "trace-session-1-shard-actor-a-23-23",
+        "trace-session-1-shard-actor-b-7-7",
+        "trace-session-1-shard-actor-b-11-11",
+        "trace-session-1-shard-actor-b-13-13",
+        "trace-session-1-shard-actor-b-17-17",
+    ]
+    .into_iter()
+    .map(|replay_trace_id| ArtifactAccessPolicyRecord {
+        policy_id: format!("{actor_device_id}-{replay_trace_id}-write"),
+        network_id: "net-1".to_string(),
+        resource_kind: "replay_trace".to_string(),
+        resource_id: replay_trace_id.to_string(),
+        access_mode: "write".to_string(),
+        allowed_roles: vec!["actor".to_string()],
+        allowed_device_ids: vec![actor_device_id.to_string()],
+        allowed_job_ids: Vec::new(),
+        require_same_network: true,
+        require_trusted_worker: true,
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    })
+    .collect()
+}
+
+fn peer_policy(source_device_id: &str, target_device_id: &str) -> PeerConnectivityPolicyRecord {
+    PeerConnectivityPolicyRecord {
+        policy_id: format!("{source_device_id}-to-{target_device_id}"),
+        network_id: "net-1".to_string(),
+        source_device_id: source_device_id.to_string(),
+        target_device_id: target_device_id.to_string(),
+        disposition: "allow".to_string(),
+        direction: "one_way".to_string(),
+        reason: "authorized recovery path".to_string(),
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
     }
 }

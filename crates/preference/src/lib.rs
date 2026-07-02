@@ -1,18 +1,28 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use zipml_shared::{
-    ArtifactTier, CheckpointRecord, DataLeaseState, DatasetProgressCursorRecord, DatasetShard,
-    DatasetShardLeaseRecord, EvaluationResult, PreferenceOptimizationMethod, PreferenceShard,
-    PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
-    PreferenceWorkloadContract, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, TrainingJob, WorkloadKind,
+    authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactTier, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, CheckpointRecord, DataLeaseState,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, EvaluationResult,
+    PreferenceOptimizationMethod, PreferenceShard, PreferenceShardSourceKind,
+    PreferenceVersionBinding, PreferenceWindowContract, PreferenceWorkloadContract,
+    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    ReplayTraceState, RoleKind, RolePermissionPolicyRecord, RuntimeSecuritySnapshot,
+    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob,
+    WorkerTrustRecord, WorkloadKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreferenceRuntimeError {
     InvalidContract(String),
     InvalidJob(String),
+    SecurityDenied {
+        action: SensitiveActionKind,
+        reason: AuthorizationDeniedReason,
+    },
     MissingPersistedDatasetShard {
         dataset_shard_id: String,
     },
@@ -98,6 +108,9 @@ impl std::fmt::Display for PreferenceRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidContract(message) | Self::InvalidJob(message) => write!(f, "{message}"),
+            Self::SecurityDenied { action, reason } => {
+                write!(f, "preference security denied {:?}: {:?}", action, reason)
+            }
             Self::MissingPersistedDatasetShard { dataset_shard_id } => write!(
                 f,
                 "persisted dataset shard {dataset_shard_id} is missing"
@@ -241,6 +254,10 @@ pub struct PreferenceSessionSeed {
     pub contract: PreferenceWorkloadContract,
     pub active_policy: PublicationSnapshot,
     pub active_reference: PublicationSnapshot,
+    pub network_id: String,
+    pub owner_device_id: String,
+    pub role: RoleKind,
+    pub security: RuntimeSecuritySnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -325,6 +342,7 @@ pub struct PreferenceSession {
     windows: Vec<PreferenceWindowContract>,
     shard_lookup: BTreeMap<String, PreferenceShard>,
     state: PreferenceCheckpointState,
+    security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl PreferenceSession {
@@ -338,6 +356,8 @@ impl PreferenceSession {
             &seed.active_policy,
             &seed.active_reference,
         )?;
+        let mut security_audits = Vec::new();
+        validate_runtime_security(&seed, &mut security_audits)?;
         let windows = form_windows(&seed.contract)?;
         let shard_lookup = seed
             .contract
@@ -362,6 +382,7 @@ impl PreferenceSession {
                 running_margin_micros: 0,
                 chosen_wins: 0,
             },
+            security_audits,
         })
     }
 
@@ -376,7 +397,12 @@ impl PreferenceSession {
         seed: PreferenceSessionSeed,
         checkpoint: RuntimeCheckpoint,
     ) -> Result<Self, PreferenceRuntimeError> {
-        let session = Self::open(seed)?;
+        let mut session = Self::open(seed)?;
+        session.authorize(
+            SensitiveActionKind::ReadArtifact,
+            Some(SecuredResourceKind::Checkpoint),
+            Some(checkpoint.checkpoint_record.checkpoint_id.clone()),
+        )?;
         if checkpoint.runtime_state.binding_id != session.seed.contract.version_binding.binding_id {
             return Err(PreferenceRuntimeError::CheckpointMismatch(
                 "checkpoint binding_id does not match current preference binding".to_string(),
@@ -424,17 +450,19 @@ impl PreferenceSession {
             .windows
             .get(self.state.next_window_index)
             .ok_or(PreferenceRuntimeError::SessionComplete)?;
+        let planned_window_id = planned.window_id.clone();
+        let planned_pair_count = planned.pair_count;
 
-        if planned.window_id != result.window_id {
+        if planned_window_id != result.window_id {
             return Err(PreferenceRuntimeError::WindowOrderViolation {
-                expected_window_id: planned.window_id.clone(),
+                expected_window_id: planned_window_id,
                 observed_window_id: result.window_id,
             });
         }
-        if planned.pair_count != result.pair_count {
+        if planned_pair_count != result.pair_count {
             return Err(PreferenceRuntimeError::CheckpointMismatch(format!(
                 "window {} expected {} pairs but commit reported {}",
-                planned.window_id, planned.pair_count, result.pair_count
+                planned.window_id, planned_pair_count, result.pair_count
             )));
         }
 
@@ -455,6 +483,11 @@ impl PreferenceSession {
             == 0
             || self.state.next_window_index == self.windows.len()
         {
+            self.authorize(
+                SensitiveActionKind::WriteArtifact,
+                Some(SecuredResourceKind::Checkpoint),
+                Some(checkpoint_id.to_string()),
+            )?;
             Some(self.checkpoint(checkpoint_id, created_at))
         } else {
             None
@@ -465,7 +498,7 @@ impl PreferenceSession {
             == 0
             || self.state.next_window_index == self.windows.len()
         {
-            Some(self.evaluation(format!("eval-{}", planned.window_id), created_at))
+            Some(self.evaluation(format!("eval-{planned_window_id}"), created_at))
         } else {
             None
         };
@@ -566,6 +599,64 @@ impl PreferenceSession {
     pub fn state(&self) -> &PreferenceCheckpointState {
         &self.state
     }
+
+    pub fn security_audits(&self) -> &[SensitiveActionAuditEvent] {
+        &self.security_audits
+    }
+
+    fn authorize(
+        &mut self,
+        action: SensitiveActionKind,
+        resource_kind: Option<SecuredResourceKind>,
+        resource_id: Option<String>,
+    ) -> Result<(), PreferenceRuntimeError> {
+        let request = AuthorizationRequest {
+            request_id: format!(
+                "{}-{:?}-{}",
+                self.seed.job.job_id,
+                action,
+                resource_id.clone().unwrap_or_else(|| "runtime".to_string())
+            ),
+            network_id: self.seed.network_id.clone(),
+            principal_device_id: Some(self.seed.owner_device_id.clone()),
+            principal_user_id: None,
+            action,
+            role: Some(self.seed.role),
+            workload_kind: Some(self.seed.job.workload_kind),
+            resource_kind,
+            resource_id,
+            target_device_id: None,
+        };
+        let decision = authorize_runtime_request(&self.seed.security, &request);
+        self.security_audits.push(SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action,
+            status: decision.status,
+            principal_device_id: request.principal_device_id.clone(),
+            principal_user_id: None,
+            role: request.role,
+            workload_kind: request.workload_kind,
+            resource_kind: request.resource_kind,
+            resource_id: request.resource_id.clone(),
+            target_device_id: None,
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339(),
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
+        });
+        match decision.status {
+            AuthorizationStatus::Allowed => Ok(()),
+            AuthorizationStatus::Denied => Err(PreferenceRuntimeError::SecurityDenied {
+                action,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+            }),
+        }
+    }
 }
 
 fn validate_job(
@@ -587,6 +678,103 @@ fn validate_job(
         return Err(PreferenceRuntimeError::InvalidJob(
             "training job model_version_id does not match bound policy".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_runtime_security(
+    seed: &PreferenceSessionSeed,
+    security_audits: &mut Vec<SensitiveActionAuditEvent>,
+) -> Result<(), PreferenceRuntimeError> {
+    authorize_seed_request(
+        seed,
+        security_audits,
+        SensitiveActionKind::ClaimRole,
+        None,
+        None,
+    )?;
+
+    for shard in &seed.contract.preference_shards {
+        match shard.source_kind {
+            PreferenceShardSourceKind::OfflineDataset => {
+                if let Some(dataset_shard_id) = shard.dataset_shard_id.clone() {
+                    authorize_seed_request(
+                        seed,
+                        security_audits,
+                        SensitiveActionKind::ReadDatasetShard,
+                        Some(SecuredResourceKind::DatasetShard),
+                        Some(dataset_shard_id),
+                    )?;
+                }
+            }
+            PreferenceShardSourceKind::ReplayTrace => {
+                if let Some(replay_trace_id) = shard.replay_trace_id.clone() {
+                    authorize_seed_request(
+                        seed,
+                        security_audits,
+                        SensitiveActionKind::ReadReplayTrace,
+                        Some(SecuredResourceKind::ReplayTrace),
+                        Some(replay_trace_id),
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn authorize_seed_request(
+    seed: &PreferenceSessionSeed,
+    security_audits: &mut Vec<SensitiveActionAuditEvent>,
+    action: SensitiveActionKind,
+    resource_kind: Option<SecuredResourceKind>,
+    resource_id: Option<String>,
+) -> Result<(), PreferenceRuntimeError> {
+    let request = AuthorizationRequest {
+        request_id: format!(
+            "{}-{:?}-{}",
+            seed.job.job_id,
+            action,
+            resource_id.clone().unwrap_or_else(|| "runtime".to_string())
+        ),
+        network_id: seed.network_id.clone(),
+        principal_device_id: Some(seed.owner_device_id.clone()),
+        principal_user_id: None,
+        action,
+        role: Some(seed.role),
+        workload_kind: Some(seed.job.workload_kind),
+        resource_kind,
+        resource_id,
+        target_device_id: None,
+    };
+    let decision = authorize_runtime_request(&seed.security, &request);
+    security_audits.push(SensitiveActionAuditEvent {
+        audit_id: format!("audit-{}", request.request_id),
+        network_id: request.network_id.clone(),
+        action,
+        status: decision.status,
+        principal_device_id: request.principal_device_id.clone(),
+        principal_user_id: None,
+        role: request.role,
+        workload_kind: request.workload_kind,
+        resource_kind: request.resource_kind,
+        resource_id: request.resource_id.clone(),
+        target_device_id: None,
+        policy_ids: decision.policy_ids.clone(),
+        occurred_at: now_rfc3339(),
+        detail: decision
+            .denied_reason
+            .map(|reason| format!("{reason:?}"))
+            .or_else(|| Some("allowed".to_string())),
+    });
+    if decision.status == AuthorizationStatus::Denied {
+        return Err(PreferenceRuntimeError::SecurityDenied {
+            action,
+            reason: decision
+                .denied_reason
+                .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+        });
     }
     Ok(())
 }
@@ -738,7 +926,10 @@ fn validate_persisted_inputs(
                         actual_assignment_id: lease.assignment_id.clone(),
                     });
                 }
-                if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+                if !matches!(
+                    lease.state,
+                    DataLeaseState::Active | DataLeaseState::Released
+                ) {
                     return Err(PreferenceRuntimeError::InvalidDatasetLeaseState {
                         dataset_shard_id: dataset_shard_id.clone(),
                         state: lease.state,
@@ -954,15 +1145,125 @@ pub fn demo_seed(workload_kind: WorkloadKind) -> PreferenceSessionSeed {
             adapter_version_id: None,
             generation: 1,
         },
+        network_id: "net-1".to_string(),
+        owner_device_id: "device-1".to_string(),
+        role: RoleKind::Learner,
+        security: demo_runtime_security(workload_kind),
     }
+}
+
+fn demo_runtime_security(workload_kind: WorkloadKind) -> RuntimeSecuritySnapshot {
+    let workload_label = match workload_kind {
+        WorkloadKind::Dpo => "dpo",
+        WorkloadKind::Orpo => "orpo",
+        WorkloadKind::OnlineDpo => "online_dpo",
+        _ => unreachable!(),
+    };
+
+    RuntimeSecuritySnapshot {
+        worker_trust: Some(WorkerTrustRecord {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            pool_id: Some("pool-preference".to_string()),
+            trust_tier: "privileged".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: false,
+            allowed_roles: vec!["learner".to_string()],
+            allowed_workloads: vec![workload_label.to_string()],
+            verified_at: "2026-07-01T00:00:00Z".to_string(),
+            expires_at: None,
+        }),
+        role_policies: vec![RolePermissionPolicyRecord {
+            rule_id: "preference-learner".to_string(),
+            network_id: "net-1".to_string(),
+            role: "learner".to_string(),
+            allowed_capabilities: vec![
+                "claim_role".to_string(),
+                "read_dataset".to_string(),
+                "read_replay".to_string(),
+                "read_artifact".to_string(),
+                "write_artifact".to_string(),
+            ],
+            required_trust_tier: "standard".to_string(),
+            allowed_workloads: vec![workload_label.to_string()],
+            allow_cross_pool_claims: false,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        }],
+        artifact_policies: vec![
+            dataset_policy("dataset-a"),
+            dataset_policy("dataset-b"),
+            replay_policy("replay-a"),
+            replay_policy("replay-b"),
+            checkpoint_policy("ckpt-1", "write"),
+            checkpoint_policy("ckpt-2", "write"),
+            checkpoint_policy("ckpt-4", "write"),
+            checkpoint_policy("ckpt-restore-2", "read"),
+            checkpoint_policy("ckpt-restore-1", "write"),
+            checkpoint_policy("ckpt-denied", "write"),
+        ],
+        peer_policies: Vec::new(),
+    }
+}
+
+fn dataset_policy(dataset_shard_id: &str) -> ArtifactAccessPolicyRecord {
+    ArtifactAccessPolicyRecord {
+        policy_id: format!("dataset-{dataset_shard_id}-read"),
+        network_id: "net-1".to_string(),
+        resource_kind: "dataset_shard".to_string(),
+        resource_id: dataset_shard_id.to_string(),
+        access_mode: "read".to_string(),
+        allowed_roles: vec!["learner".to_string()],
+        allowed_device_ids: vec!["device-1".to_string()],
+        allowed_job_ids: Vec::new(),
+        require_same_network: true,
+        require_trusted_worker: true,
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    }
+}
+
+fn replay_policy(replay_trace_id: &str) -> ArtifactAccessPolicyRecord {
+    ArtifactAccessPolicyRecord {
+        policy_id: format!("replay-{replay_trace_id}-read"),
+        network_id: "net-1".to_string(),
+        resource_kind: "replay_trace".to_string(),
+        resource_id: replay_trace_id.to_string(),
+        access_mode: "read".to_string(),
+        allowed_roles: vec!["learner".to_string()],
+        allowed_device_ids: vec!["device-1".to_string()],
+        allowed_job_ids: Vec::new(),
+        require_same_network: true,
+        require_trusted_worker: true,
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    }
+}
+
+fn checkpoint_policy(checkpoint_id: &str, access_mode: &str) -> ArtifactAccessPolicyRecord {
+    ArtifactAccessPolicyRecord {
+        policy_id: format!("checkpoint-{checkpoint_id}-{access_mode}"),
+        network_id: "net-1".to_string(),
+        resource_kind: "checkpoint".to_string(),
+        resource_id: checkpoint_id.to_string(),
+        access_mode: access_mode.to_string(),
+        allowed_roles: vec!["learner".to_string()],
+        allowed_device_ids: vec!["device-1".to_string()],
+        allowed_job_ids: Vec::new(),
+        require_same_network: true,
+        require_trusted_worker: true,
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    }
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zipml_shared::{
-        DataCursorKind, DatasetShardState, ReplayTrace,
-    };
+    use zipml_shared::{DataCursorKind, DatasetShardState, ReplayTrace, SensitiveActionKind};
 
     #[test]
     fn rejects_stale_reference_binding() {
@@ -1119,6 +1420,46 @@ mod tests {
         assert!(matches!(
             error,
             PreferenceRuntimeError::ReplayIndexNotReady { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_offline_session_without_dataset_security_grant() {
+        let mut persisted = persisted_offline_seed();
+        persisted
+            .seed
+            .security
+            .artifact_policies
+            .retain(|policy| policy.resource_kind != "dataset_shard");
+
+        let error = PreferenceSession::open_from_persisted_state(persisted)
+            .expect_err("dataset access should be denied");
+        assert!(matches!(
+            error,
+            PreferenceRuntimeError::SecurityDenied {
+                action: SensitiveActionKind::ReadDatasetShard,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_online_session_without_replay_security_grant() {
+        let mut persisted = persisted_online_seed();
+        persisted
+            .seed
+            .security
+            .artifact_policies
+            .retain(|policy| policy.resource_kind != "replay_trace");
+
+        let error = PreferenceSession::open_from_persisted_state(persisted)
+            .expect_err("replay access should be denied");
+        assert!(matches!(
+            error,
+            PreferenceRuntimeError::SecurityDenied {
+                action: SensitiveActionKind::ReadReplayTrace,
+                ..
+            }
         ));
     }
 

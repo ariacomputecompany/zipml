@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+time = { version = "0.3", features = ["formatting"] }
 zipml-shared = { path = "../shared" }
 
 [dev-dependencies]

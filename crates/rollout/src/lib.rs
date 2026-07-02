@@ -3,10 +3,15 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use zipml_shared::{
-    ActorLifecycleState, ActorMode, FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode,
-    RewardAttachment, RoleKind, RolloutPrompt, RolloutRecoveryPoint, RolloutSampleTrace,
-    RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope, VerifierAttachment,
+    authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, FailoverDecision, PolicyPublication, ReplayTrace,
+    ResumeMode, RewardAttachment, RoleKind, RolloutPrompt, RolloutRecoveryPoint,
+    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
+    RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
+    VerifierAttachment, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,6 +23,10 @@ pub enum ExecutionDisposition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RolloutError {
+    SecurityDenied {
+        action: SensitiveActionKind,
+        reason: AuthorizationDeniedReason,
+    },
     UnsupportedActorMode {
         actor_device_id: String,
         actor_mode: ActorMode,
@@ -73,6 +82,9 @@ pub enum RolloutError {
 impl fmt::Display for RolloutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SecurityDenied { action, reason } => {
+                write!(f, "rollout security denied {:?}: {:?}", action, reason)
+            }
             Self::UnsupportedActorMode {
                 actor_device_id,
                 actor_mode,
@@ -143,7 +155,11 @@ impl fmt::Display for RolloutError {
                 write!(f, "unknown actor {}", actor_device_id)
             }
             Self::UnsupportedFailoverRole { role } => {
-                write!(f, "rollout failover does not support runtime role {:?}", role)
+                write!(
+                    f,
+                    "rollout failover does not support runtime role {:?}",
+                    role
+                )
             }
             Self::MissingRecoveryPoint { rollout_shard_id } => write!(
                 f,
@@ -230,6 +246,8 @@ pub struct RolloutExecutionOutcome {
     pub trace_envelope: Option<RolloutTraceEnvelope>,
     pub recovery_point: RolloutRecoveryPoint,
     pub telemetry: RolloutTelemetry,
+    #[serde(default)]
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,20 +264,43 @@ pub struct CoordinatorTelemetry {
     pub per_actor: Vec<RolloutTelemetry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRuntimeIdentity {
+    pub network_id: String,
+    pub actor_device_id: String,
+    pub role: RoleKind,
+    pub workload_kind: WorkloadKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRuntimeSecurity {
+    pub snapshot: RuntimeSecuritySnapshot,
+}
+
 pub struct ActorRuntime {
     config: ActorRuntimeConfig,
+    identity: RolloutRuntimeIdentity,
+    security: RolloutRuntimeSecurity,
     lifecycle_state: ActorLifecycleState,
     active_policy: Option<PolicyPublication>,
     last_error: Option<String>,
+    security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl ActorRuntime {
-    pub fn new(config: ActorRuntimeConfig) -> Self {
+    pub fn new(
+        config: ActorRuntimeConfig,
+        identity: RolloutRuntimeIdentity,
+        security: RolloutRuntimeSecurity,
+    ) -> Self {
         Self {
             config,
+            identity,
+            security,
             lifecycle_state: ActorLifecycleState::Registering,
             active_policy: None,
             last_error: None,
+            security_audits: Vec::new(),
         }
     }
 
@@ -288,10 +329,12 @@ impl ActorRuntime {
     }
 
     fn validate_execution(
-        &self,
+        &mut self,
         shard: &RolloutShardSpec,
         recovery_point: Option<&RolloutRecoveryPoint>,
     ) -> Result<(), RolloutError> {
+        self.authorize(SensitiveActionKind::ClaimRole, None, None, None)?;
+
         if shard.actor_device_id != self.config.actor_device_id {
             return Err(RolloutError::ActorDeviceMismatch {
                 runtime_actor_device_id: self.config.actor_device_id.clone(),
@@ -528,6 +571,7 @@ impl ActorRuntime {
                 trace_envelope: None,
                 recovery_point,
                 telemetry,
+                security_audits: self.security_audits.clone(),
             });
         }
 
@@ -539,6 +583,12 @@ impl ActorRuntime {
             token_count,
             sample_count,
         );
+        self.authorize(
+            SensitiveActionKind::WriteArtifact,
+            Some(SecuredResourceKind::ReplayTrace),
+            Some(trace_envelope.replay_trace_id.clone()),
+            None,
+        )?;
         let replay_trace = build_replay_trace(&trace_envelope);
         self.lifecycle_state = ActorLifecycleState::Ready;
 
@@ -548,7 +598,66 @@ impl ActorRuntime {
             trace_envelope: Some(trace_envelope),
             recovery_point,
             telemetry,
+            security_audits: self.security_audits.clone(),
         })
+    }
+
+    fn authorize(
+        &mut self,
+        action: SensitiveActionKind,
+        resource_kind: Option<SecuredResourceKind>,
+        resource_id: Option<String>,
+        target_device_id: Option<String>,
+    ) -> Result<(), RolloutError> {
+        let request = AuthorizationRequest {
+            request_id: format!(
+                "{}-{:?}-{}",
+                self.identity.actor_device_id,
+                action,
+                resource_id
+                    .clone()
+                    .or_else(|| target_device_id.clone())
+                    .unwrap_or_else(|| "runtime".to_string())
+            ),
+            network_id: self.identity.network_id.clone(),
+            principal_device_id: Some(self.identity.actor_device_id.clone()),
+            principal_user_id: None,
+            action,
+            role: Some(self.identity.role),
+            workload_kind: Some(self.identity.workload_kind),
+            resource_kind,
+            resource_id,
+            target_device_id,
+        };
+        let decision = authorize_runtime_request(&self.security.snapshot, &request);
+        self.security_audits.push(SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action,
+            status: decision.status,
+            principal_device_id: request.principal_device_id.clone(),
+            principal_user_id: None,
+            role: request.role,
+            workload_kind: request.workload_kind,
+            resource_kind: request.resource_kind,
+            resource_id: request.resource_id.clone(),
+            target_device_id: request.target_device_id.clone(),
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339(),
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
+        });
+        match decision.status {
+            AuthorizationStatus::Allowed => Ok(()),
+            AuthorizationStatus::Denied => Err(RolloutError::SecurityDenied {
+                action,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+            }),
+        }
     }
 }
 
@@ -647,12 +756,24 @@ impl DistributedRolloutCoordinator {
                 role: assignment.decision.role,
             })?;
 
-        let actor = self
-            .actors
-            .get_mut(target_actor_device_id)
-            .ok_or_else(|| RolloutError::UnknownActor {
+        let actor = self.actors.get_mut(target_actor_device_id).ok_or_else(|| {
+            RolloutError::UnknownActor {
                 actor_device_id: target_actor_device_id.to_string(),
-            })?;
+            }
+        })?;
+        if let Some(source_device_id) = assignment
+            .decision
+            .transfer_source_device_id
+            .clone()
+            .or_else(|| assignment.decision.recovery.lost_device_id.clone())
+        {
+            actor.authorize(
+                SensitiveActionKind::ConnectPeer,
+                None,
+                None,
+                Some(source_device_id),
+            )?;
+        }
         actor.recover();
 
         let mut resumed_shard = assignment.shard.clone();
@@ -776,4 +897,10 @@ fn rate_micros(units: u64, elapsed_ms: u64) -> u64 {
         return 0;
     }
     units.saturating_mul(1_000_000) / elapsed_ms
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }

@@ -699,6 +699,7 @@ name = "zipml-preference"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "time",
  "zipml-shared",
 ]
 
@@ -716,6 +717,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "time",
  "zipml-shared",
 ]
 
