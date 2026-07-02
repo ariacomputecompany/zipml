@@ -1,9 +1,11 @@
 use shared::{
-    ActorLifecycleState, ActorMode, PolicyPublication, RewardAttachment,
-    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
-    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
-    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
-    RolloutWeightRefitPolicy, VerifierAttachment,
+    ActorLifecycleState, ActorMode, DistributedRolloutWeightRefitOutcome, PolicyPublication,
+    RewardAttachment, RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
+    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRefitStepKind,
+    RolloutRefitStepPublication, RolloutRoutingProvenance, RolloutSampleTrace, RolloutShardSpec,
+    RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
+    RolloutWeightRefitPolicy, RolloutWeightRefitRequest, RolloutWeightRefitSource,
+    VerifierAttachment,
 };
 
 #[test]
@@ -138,4 +140,66 @@ fn rollout_contracts_round_trip() {
         encoded[3]["completed_samples"][0]["reward"]["score_micros"],
         420_000
     );
+
+    let refit_request = RolloutWeightRefitRequest {
+        refit_id: "refit-7".to_string(),
+        rollout_session_id: "session-1".to_string(),
+        policy_sequence: 7,
+        target_weight_version_label: "weights-7b".to_string(),
+        policy: RolloutWeightRefitPolicy {
+            method: RolloutWeightRefitMethod::FromDistributed,
+            flush_cache: true,
+            abort_all_requests: true,
+            keep_paused: false,
+            recapture_execution_graph: true,
+            update_group_backend: Some("zipml-native-rollout".to_string()),
+        },
+        source: RolloutWeightRefitSource::FromDistributed {
+            update_group_id: "group-7".to_string(),
+            coordinator_device_id: "actor-1".to_string(),
+            participant_device_ids: vec!["actor-1".to_string(), "actor-2".to_string()],
+        },
+        requested_at: "2026-07-01T00:00:06Z".to_string(),
+    };
+    let refit_step = RolloutRefitStepPublication {
+        refit_id: "refit-7".to_string(),
+        rollout_session_id: "session-1".to_string(),
+        actor_device_id: "actor-1".to_string(),
+        policy_sequence: 7,
+        method: RolloutWeightRefitMethod::FromDistributed,
+        step_kind: RolloutRefitStepKind::Completed,
+        weight_version_label: "weights-7b".to_string(),
+        requests_aborted: 1,
+        cache_invalidated: true,
+        recaptured_execution_graph: true,
+        source_descriptor: Some("group-7".to_string()),
+        emitted_at: "2026-07-01T00:00:07Z".to_string(),
+    };
+    let refit_outcome = RolloutWeightRefitOutcome {
+        refit_id: "refit-7".to_string(),
+        rollout_session_id: "session-1".to_string(),
+        actor_device_id: "actor-1".to_string(),
+        weight_version_label: "weights-7b".to_string(),
+        method: RolloutWeightRefitMethod::FromDistributed,
+        requests_aborted: 1,
+        cache_invalidated: true,
+        recaptured_execution_graph: true,
+        refit_propagation_lag_ms: 11,
+        publications: vec![refit_step.clone()],
+    };
+    let distributed_outcome = DistributedRolloutWeightRefitOutcome {
+        refit_id: "refit-7".to_string(),
+        rollout_session_id: "session-1".to_string(),
+        weight_version_label: "weights-7b".to_string(),
+        method: RolloutWeightRefitMethod::FromDistributed,
+        actor_count: 2,
+        total_requests_aborted: 1,
+        max_refit_propagation_lag_ms: 11,
+        actor_outcomes: vec![refit_outcome],
+        publications: vec![refit_step],
+    };
+    let refit_json =
+        serde_json::to_value((&refit_request, &distributed_outcome)).expect("serialize refit");
+    assert_eq!(refit_json[0]["source"]["source_kind"], "from_distributed");
+    assert_eq!(refit_json[1]["actor_count"], 2);
 }

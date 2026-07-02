@@ -6,14 +6,16 @@ use rollout::{
 };
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
+    DistributedRolloutWeightRefitOutcome,
     DeviceStatusUpdate, FailoverDecision, PausePlan, PeerConnectivityPolicyRecord,
     PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
     RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
     RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord,
     RolloutLongTailPolicy, RolloutMemoryRegion, RolloutParityPolicy, RolloutPrompt,
-    RolloutRoutingProvenance, RolloutShardSpec, RolloutWeightRefitPolicy,
-    RuntimeSecuritySnapshot, StaleWorkAction, StaleWorkReclamationPlan, WorkerTrustRecord,
-    WorkloadKind,
+    RolloutRefitStepKind, RolloutRoutingProvenance, RolloutShardSpec,
+    RolloutWeightRefitMethod, RolloutWeightRefitPolicy, RolloutWeightRefitRequest,
+    RolloutWeightRefitSource, RuntimeSecuritySnapshot, StaleWorkAction,
+    StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
 };
 
 struct FixedRewardModel {
@@ -104,6 +106,46 @@ fn rollout_shard(actor_device_id: &str, prompt_count: usize, sequence: u64) -> R
                 max_output_tokens: 48,
             })
             .collect(),
+    }
+}
+
+fn refit_request(
+    method: RolloutWeightRefitMethod,
+    sequence: u64,
+    label: &str,
+) -> RolloutWeightRefitRequest {
+    let source = match method {
+        RolloutWeightRefitMethod::FromDisk => RolloutWeightRefitSource::FromDisk {
+            storage_uri: format!("file:///Users/deepsaint/.zipml/weights/{label}.safetensors"),
+            content_hash: format!("hash-{label}"),
+        },
+        RolloutWeightRefitMethod::FromTensor => RolloutWeightRefitSource::FromTensor {
+            tensor_bundle_id: format!("tensor-bundle-{label}"),
+            tensor_count: 4,
+        },
+        RolloutWeightRefitMethod::FromDistributed => {
+            RolloutWeightRefitSource::FromDistributed {
+                update_group_id: format!("group-{label}"),
+                coordinator_device_id: "actor-a".to_string(),
+                participant_device_ids: vec!["actor-a".to_string(), "actor-b".to_string()],
+            }
+        }
+    };
+    RolloutWeightRefitRequest {
+        refit_id: format!("refit-{label}"),
+        rollout_session_id: "session-1".to_string(),
+        policy_sequence: sequence,
+        target_weight_version_label: label.to_string(),
+        policy: RolloutWeightRefitPolicy {
+            method,
+            flush_cache: true,
+            abort_all_requests: true,
+            keep_paused: false,
+            recapture_execution_graph: true,
+            update_group_backend: Some("zipml-native-rollout".to_string()),
+        },
+        source,
+        requested_at: "2026-07-01T00:00:10Z".to_string(),
     }
 }
 
@@ -419,6 +461,123 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
         ),
         Err(RolloutError::MissingPausedContinuation { .. })
     ));
+}
+
+#[test]
+fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-refit".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-refit"),
+        fanout_runtime_security("actor-refit", &[rollout_trace_id("actor-refit", 31)]),
+    );
+    actor.activate_policy(publication(31));
+    let shard = rollout_shard("actor-refit", 5, 31);
+    let reward = FixedRewardModel {
+        latency_ms: 10,
+        score_micros: 250_000,
+    };
+    actor
+        .pause_generation(
+            &shard,
+            Some(&reward),
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("pause generation");
+
+    let outcome = actor
+        .apply_weight_refit(
+            &shard,
+            &refit_request(RolloutWeightRefitMethod::FromTensor, 31, "weights-31b"),
+            9,
+        )
+        .expect("apply refit");
+
+    assert_eq!(outcome.requests_aborted, 1);
+    assert!(outcome.cache_invalidated);
+    assert!(outcome.recaptured_execution_graph);
+    assert_eq!(outcome.publications.len(), 6);
+    assert!(outcome
+        .publications
+        .iter()
+        .any(|step| step.step_kind == RolloutRefitStepKind::RequestsAborted));
+    let status = actor.rollout_engine_status();
+    assert_eq!(
+        status.active_weight_version_label.as_deref(),
+        Some("weights-31b")
+    );
+    assert_eq!(status.refit_method, Some(RolloutWeightRefitMethod::FromTensor));
+    assert_eq!(status.refit_propagation_lag_ms, Some(9));
+    assert!(!status.refit_in_progress);
+}
+
+#[test]
+fn distributed_rollout_coordinator_refits_all_actors() {
+    let mut coordinator = DistributedRolloutCoordinator::new(vec![
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-a".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_200,
+                fixed_overhead_ms_per_batch: 20,
+            },
+            actor_identity("actor-a"),
+            runtime_security("actor-a"),
+        ),
+        ActorRuntime::new(
+            ActorRuntimeConfig {
+                actor_device_id: "actor-b".to_string(),
+                actor_mode: ActorMode::Training,
+                tokens_per_second: 1_100,
+                fixed_overhead_ms_per_batch: 20,
+            },
+            actor_identity("actor-b"),
+            runtime_security("actor-b"),
+        ),
+    ]);
+    coordinator.activate_policy_all(publication(37));
+    let shard_a = rollout_shard("actor-a", 2, 37);
+    let shard_b = rollout_shard("actor-b", 2, 37);
+
+    let outcome: DistributedRolloutWeightRefitOutcome = coordinator
+        .apply_weight_refit_all(
+            &[
+                ActorAssignment {
+                    actor_device_id: "actor-a",
+                    shard: &shard_a,
+                    recovery_point: None,
+                },
+                ActorAssignment {
+                    actor_device_id: "actor-b",
+                    shard: &shard_b,
+                    recovery_point: None,
+                },
+            ],
+            &refit_request(
+                RolloutWeightRefitMethod::FromDistributed,
+                37,
+                "weights-37b",
+            ),
+        )
+        .expect("distributed refit");
+
+    assert_eq!(outcome.actor_count, 2);
+    assert_eq!(outcome.actor_outcomes.len(), 2);
+    assert!(outcome.max_refit_propagation_lag_ms > 0);
+    assert_eq!(outcome.publications.len(), 12);
+    assert!(outcome
+        .publications
+        .iter()
+        .any(|step| step.step_kind == RolloutRefitStepKind::Completed));
 }
 
 #[test]

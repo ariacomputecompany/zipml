@@ -48,6 +48,93 @@ pub enum RolloutWeightRefitMethod {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum RolloutRefitStepKind {
+    Requested,
+    RequestsAborted,
+    CacheInvalidated,
+    WeightsLoaded,
+    ExecutionGraphRecaptured,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source_kind", rename_all = "snake_case")]
+pub enum RolloutWeightRefitSource {
+    FromDisk {
+        storage_uri: String,
+        content_hash: String,
+    },
+    FromTensor {
+        tensor_bundle_id: String,
+        tensor_count: u32,
+    },
+    FromDistributed {
+        update_group_id: String,
+        coordinator_device_id: String,
+        participant_device_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutWeightRefitRequest {
+    pub refit_id: String,
+    pub rollout_session_id: String,
+    pub policy_sequence: u64,
+    pub target_weight_version_label: String,
+    pub policy: RolloutWeightRefitPolicy,
+    pub source: RolloutWeightRefitSource,
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRefitStepPublication {
+    pub refit_id: String,
+    pub rollout_session_id: String,
+    pub actor_device_id: String,
+    pub policy_sequence: u64,
+    pub method: RolloutWeightRefitMethod,
+    pub step_kind: RolloutRefitStepKind,
+    pub weight_version_label: String,
+    pub requests_aborted: u32,
+    pub cache_invalidated: bool,
+    pub recaptured_execution_graph: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_descriptor: Option<String>,
+    pub emitted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutWeightRefitOutcome {
+    pub refit_id: String,
+    pub rollout_session_id: String,
+    pub actor_device_id: String,
+    pub weight_version_label: String,
+    pub method: RolloutWeightRefitMethod,
+    pub requests_aborted: u32,
+    pub cache_invalidated: bool,
+    pub recaptured_execution_graph: bool,
+    pub refit_propagation_lag_ms: u64,
+    #[serde(default)]
+    pub publications: Vec<RolloutRefitStepPublication>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DistributedRolloutWeightRefitOutcome {
+    pub refit_id: String,
+    pub rollout_session_id: String,
+    pub weight_version_label: String,
+    pub method: RolloutWeightRefitMethod,
+    pub actor_count: u32,
+    pub total_requests_aborted: u32,
+    pub max_refit_propagation_lag_ms: u64,
+    #[serde(default)]
+    pub actor_outcomes: Vec<RolloutWeightRefitOutcome>,
+    #[serde(default)]
+    pub publications: Vec<RolloutRefitStepPublication>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum RolloutParityMitigation {
     Reject,
     RequireDeterministicReplay,

@@ -1,6 +1,5 @@
 # zipml Checklist
 
-- Implement distributed weight refit orchestration across rollout workers, including real `from_disk`, `from_tensor`, and `from_distributed` update paths, cache invalidation, abort handling, and refit step publication.
 - Implement deterministic rollout-versus-learner parity enforcement and mitigation in the actual rollout pipeline, including measured drift checks and reject-or-recycle behavior on divergence.
 - Add full rollback and recovery behavior for failed refits, including partial fanout failure handling, safe resumption, and checkpoint or replay continuity guarantees.
 - Add production verification coverage for refit failure and rollback, paused-generation recovery, routing-provenance integrity, stale-replay correction under load, partial-rollout recycling, and checkpoint resume across changed parallelism layouts.

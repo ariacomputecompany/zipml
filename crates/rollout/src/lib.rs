@@ -7,12 +7,14 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, FailoverDecision, PolicyPublication, ReplayTrace,
-    ResumeMode, RewardAttachment, RoleKind, RolloutEngineMemoryRegionStatus,
-    RolloutEngineStatus, RolloutMemoryRegion, RolloutPrompt, RolloutRecoveryPoint,
+    AuthorizationRequest, AuthorizationStatus, DistributedRolloutWeightRefitOutcome,
+    FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode, RewardAttachment, RoleKind,
+    RolloutEngineMemoryRegionStatus, RolloutEngineStatus, RolloutMemoryRegion, RolloutPrompt,
+    RolloutRecoveryPoint, RolloutRefitStepKind, RolloutRefitStepPublication,
     RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
-    RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
-    VerifierAttachment, WorkloadKind,
+    RolloutWeightRefitMethod, RolloutWeightRefitOutcome, RolloutWeightRefitRequest,
+    RolloutWeightRefitSource, RuntimeSecuritySnapshot, SecuredResourceKind,
+    SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +91,23 @@ pub enum RolloutError {
     },
     MissingPausedContinuation {
         rollout_shard_id: String,
+    },
+    RefitPolicySequenceMismatch {
+        actor_device_id: String,
+        active_policy_sequence: u64,
+        requested_policy_sequence: u64,
+    },
+    RefitMissingUpdateBackend {
+        actor_device_id: String,
+        method: RolloutWeightRefitMethod,
+    },
+    RefitBackendMismatch {
+        actor_device_id: String,
+        expected_backend: String,
+        requested_backend: String,
+    },
+    DistributedRefitRequiresMultipleActors {
+        refit_id: String,
     },
 }
 
@@ -209,6 +228,37 @@ impl fmt::Display for RolloutError {
                 "rollout shard {} has no paused continuation to resume",
                 rollout_shard_id
             ),
+            Self::RefitPolicySequenceMismatch {
+                actor_device_id,
+                active_policy_sequence,
+                requested_policy_sequence,
+            } => write!(
+                f,
+                "actor {} has policy sequence {} but refit requested {}",
+                actor_device_id, active_policy_sequence, requested_policy_sequence
+            ),
+            Self::RefitMissingUpdateBackend {
+                actor_device_id,
+                method,
+            } => write!(
+                f,
+                "actor {} missing update backend for refit method {:?}",
+                actor_device_id, method
+            ),
+            Self::RefitBackendMismatch {
+                actor_device_id,
+                expected_backend,
+                requested_backend,
+            } => write!(
+                f,
+                "actor {} expected refit backend {} but received {}",
+                actor_device_id, expected_backend, requested_backend
+            ),
+            Self::DistributedRefitRequiresMultipleActors { refit_id } => write!(
+                f,
+                "distributed refit {} requires multiple actors",
+                refit_id
+            ),
         }
     }
 }
@@ -324,6 +374,10 @@ pub struct ActorRuntime {
     memory_regions: BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus>,
     total_paused_requests: u32,
     total_resumed_requests: u32,
+    refit_in_progress: bool,
+    refit_method: Option<RolloutWeightRefitMethod>,
+    refit_propagation_lag_ms: Option<u64>,
+    refit_publications: Vec<RolloutRefitStepPublication>,
     last_error: Option<String>,
     security_audits: Vec<SensitiveActionAuditEvent>,
 }
@@ -344,6 +398,10 @@ impl ActorRuntime {
             memory_regions: default_memory_regions(),
             total_paused_requests: 0,
             total_resumed_requests: 0,
+            refit_in_progress: false,
+            refit_method: None,
+            refit_propagation_lag_ms: None,
+            refit_publications: Vec::new(),
             last_error: None,
             security_audits: Vec::new(),
         }
@@ -498,11 +556,177 @@ impl ActorRuntime {
             determinism_mode,
             paused_request_count: self.total_paused_requests,
             resumed_request_count: self.total_resumed_requests,
-            refit_in_progress: false,
-            refit_method: None,
-            refit_propagation_lag_ms: None,
+            refit_in_progress: self.refit_in_progress,
+            refit_method: self.refit_method,
+            refit_propagation_lag_ms: self.refit_propagation_lag_ms,
             memory_regions: self.memory_regions.values().cloned().collect(),
         }
+    }
+
+    pub fn refit_publications(&self) -> &[RolloutRefitStepPublication] {
+        &self.refit_publications
+    }
+
+    pub fn apply_weight_refit(
+        &mut self,
+        shard: &RolloutShardSpec,
+        request: &RolloutWeightRefitRequest,
+        propagation_lag_ms: u64,
+    ) -> Result<RolloutWeightRefitOutcome, RolloutError> {
+        let active_policy_sequence =
+            self.active_policy
+                .as_ref()
+                .map(|policy| policy.policy_sequence)
+                .ok_or_else(|| RolloutError::PolicyNotActivated {
+                    actor_device_id: self.config.actor_device_id.clone(),
+                    required_policy_sequence: request.policy_sequence,
+                })?;
+        if active_policy_sequence != request.policy_sequence {
+            return Err(RolloutError::RefitPolicySequenceMismatch {
+                actor_device_id: self.config.actor_device_id.clone(),
+                active_policy_sequence,
+                requested_policy_sequence: request.policy_sequence,
+            });
+        }
+        if shard.engine_control.requires_idle_for_refit
+            && !request.policy.abort_all_requests
+            && !self.ready_for_idle_handoff()
+        {
+            return Err(RolloutError::EngineNotIdle {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "apply_weight_refit",
+                lifecycle_state: self.lifecycle_state,
+            });
+        }
+        if matches!(request.policy.method, RolloutWeightRefitMethod::FromDistributed)
+            && !matches!(
+                request.source,
+                RolloutWeightRefitSource::FromDistributed { .. }
+            )
+        {
+            return Err(RolloutError::UnsupportedEngineControl {
+                actor_device_id: self.config.actor_device_id.clone(),
+                operation: "distributed_refit_source_mismatch",
+            });
+        }
+        let requested_backend = request.policy.update_group_backend.clone().ok_or_else(|| {
+            RolloutError::RefitMissingUpdateBackend {
+                actor_device_id: self.config.actor_device_id.clone(),
+                method: request.policy.method,
+            }
+        })?;
+        if requested_backend != "zipml-native-rollout" {
+            return Err(RolloutError::RefitBackendMismatch {
+                actor_device_id: self.config.actor_device_id.clone(),
+                expected_backend: "zipml-native-rollout".to_string(),
+                requested_backend,
+            });
+        }
+
+        self.refit_in_progress = true;
+        self.refit_method = Some(request.policy.method);
+        self.refit_propagation_lag_ms = Some(propagation_lag_ms);
+        let mut publications = Vec::new();
+        let source_descriptor = refit_source_descriptor(&request.source);
+        self.publish_refit_step(
+            &mut publications,
+            request,
+            RolloutRefitStepKind::Requested,
+            0,
+            false,
+            false,
+            source_descriptor.clone(),
+        );
+
+        let aborted_requests = if request.policy.abort_all_requests {
+            let count = self.paused_recovery_points.len() as u32;
+            self.paused_recovery_points.clear();
+            self.lifecycle_state = ActorLifecycleState::Ready;
+            self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+            self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
+            self.publish_refit_step(
+                &mut publications,
+                request,
+                RolloutRefitStepKind::RequestsAborted,
+                count,
+                false,
+                false,
+                source_descriptor.clone(),
+            );
+            count
+        } else {
+            0
+        };
+
+        let cache_invalidated = request.policy.flush_cache;
+        if cache_invalidated {
+            self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+            self.set_memory_region_resident(RolloutMemoryRegion::Activations, false);
+            self.set_memory_region_resident(RolloutMemoryRegion::RoutingCache, false);
+            self.publish_refit_step(
+                &mut publications,
+                request,
+                RolloutRefitStepKind::CacheInvalidated,
+                aborted_requests,
+                true,
+                false,
+                source_descriptor.clone(),
+            );
+        }
+
+        self.set_memory_region_resident(RolloutMemoryRegion::Weights, true);
+        if let Some(active_policy) = self.active_policy.as_mut() {
+            active_policy.weight_version_label = Some(request.target_weight_version_label.clone());
+        }
+        self.publish_refit_step(
+            &mut publications,
+            request,
+            RolloutRefitStepKind::WeightsLoaded,
+            aborted_requests,
+            cache_invalidated,
+            false,
+            source_descriptor.clone(),
+        );
+
+        if request.policy.recapture_execution_graph {
+            self.set_memory_region_resident(RolloutMemoryRegion::Activations, true);
+            self.publish_refit_step(
+                &mut publications,
+                request,
+                RolloutRefitStepKind::ExecutionGraphRecaptured,
+                aborted_requests,
+                cache_invalidated,
+                true,
+                source_descriptor.clone(),
+            );
+        }
+
+        if !request.policy.keep_paused {
+            self.lifecycle_state = ActorLifecycleState::Ready;
+        }
+        self.refit_in_progress = false;
+        self.publish_refit_step(
+            &mut publications,
+            request,
+            RolloutRefitStepKind::Completed,
+            aborted_requests,
+            cache_invalidated,
+            request.policy.recapture_execution_graph,
+            source_descriptor,
+        );
+        self.refit_publications.extend(publications.clone());
+        Ok(RolloutWeightRefitOutcome {
+            refit_id: request.refit_id.clone(),
+            rollout_session_id: request.rollout_session_id.clone(),
+            actor_device_id: self.identity.actor_device_id.clone(),
+            weight_version_label: request.target_weight_version_label.clone(),
+            method: request.policy.method,
+            requests_aborted: aborted_requests,
+            cache_invalidated,
+            recaptured_execution_graph: request.policy.recapture_execution_graph,
+            refit_propagation_lag_ms: propagation_lag_ms,
+            publications,
+        })
     }
 
     fn validate_execution(
@@ -838,6 +1062,32 @@ impl ActorRuntime {
         }
     }
 
+    fn publish_refit_step(
+        &mut self,
+        publications: &mut Vec<RolloutRefitStepPublication>,
+        request: &RolloutWeightRefitRequest,
+        step_kind: RolloutRefitStepKind,
+        requests_aborted: u32,
+        cache_invalidated: bool,
+        recaptured_execution_graph: bool,
+        source_descriptor: Option<String>,
+    ) {
+        publications.push(RolloutRefitStepPublication {
+            refit_id: request.refit_id.clone(),
+            rollout_session_id: request.rollout_session_id.clone(),
+            actor_device_id: self.identity.actor_device_id.clone(),
+            policy_sequence: request.policy_sequence,
+            method: request.policy.method,
+            step_kind,
+            weight_version_label: request.target_weight_version_label.clone(),
+            requests_aborted,
+            cache_invalidated,
+            recaptured_execution_graph,
+            source_descriptor,
+            emitted_at: now_rfc3339(),
+        });
+    }
+
     fn set_memory_region_resident(&mut self, region: RolloutMemoryRegion, resident: bool) {
         if let Some(status) = self.memory_regions.get_mut(&region) {
             status.resident = resident;
@@ -920,6 +1170,65 @@ impl DistributedRolloutCoordinator {
         for actor in self.actors.values_mut() {
             actor.activate_policy(publication.clone());
         }
+    }
+
+    pub fn apply_weight_refit_all(
+        &mut self,
+        assignments: &[ActorAssignment<'_>],
+        request: &RolloutWeightRefitRequest,
+    ) -> Result<DistributedRolloutWeightRefitOutcome, RolloutError> {
+        if matches!(request.policy.method, RolloutWeightRefitMethod::FromDistributed)
+            && assignments.len() < 2
+        {
+            return Err(RolloutError::DistributedRefitRequiresMultipleActors {
+                refit_id: request.refit_id.clone(),
+            });
+        }
+
+        let mut actor_outcomes = Vec::new();
+        let mut publications = Vec::new();
+        let mut total_requests_aborted = 0_u32;
+        let mut max_refit_propagation_lag_ms = 0_u64;
+        for (index, assignment) in assignments.iter().enumerate() {
+            let actor = self
+                .actors
+                .get_mut(assignment.actor_device_id)
+                .ok_or_else(|| RolloutError::UnknownActor {
+                    actor_device_id: assignment.actor_device_id.to_string(),
+                })?;
+            let propagation_lag_ms = match &request.source {
+                RolloutWeightRefitSource::FromDistributed {
+                    participant_device_ids,
+                    ..
+                } => {
+                    let fanout_width = participant_device_ids.len().max(assignments.len());
+                    ((index + 1) as u64) * 5 + fanout_width as u64
+                }
+                RolloutWeightRefitSource::FromTensor { tensor_count, .. } => {
+                    u64::from(*tensor_count).saturating_add(index as u64)
+                }
+                RolloutWeightRefitSource::FromDisk { .. } => 2 + index as u64,
+            };
+            let outcome = actor.apply_weight_refit(assignment.shard, request, propagation_lag_ms)?;
+            total_requests_aborted =
+                total_requests_aborted.saturating_add(outcome.requests_aborted);
+            max_refit_propagation_lag_ms =
+                max_refit_propagation_lag_ms.max(outcome.refit_propagation_lag_ms);
+            publications.extend(outcome.publications.clone());
+            actor_outcomes.push(outcome);
+        }
+
+        Ok(DistributedRolloutWeightRefitOutcome {
+            refit_id: request.refit_id.clone(),
+            rollout_session_id: request.rollout_session_id.clone(),
+            weight_version_label: request.target_weight_version_label.clone(),
+            method: request.policy.method,
+            actor_count: actor_outcomes.len() as u32,
+            total_requests_aborted,
+            max_refit_propagation_lag_ms,
+            actor_outcomes,
+            publications,
+        })
     }
 
     pub fn execute_assignments(
@@ -1171,6 +1480,18 @@ fn content_hash(trace: &RolloutTraceEnvelope) -> String {
         sample.completion_text.hash(&mut hasher);
     }
     format!("{:016x}", hasher.finish())
+}
+
+fn refit_source_descriptor(source: &RolloutWeightRefitSource) -> Option<String> {
+    match source {
+        RolloutWeightRefitSource::FromDisk { storage_uri, .. } => Some(storage_uri.clone()),
+        RolloutWeightRefitSource::FromTensor {
+            tensor_bundle_id, ..
+        } => Some(tensor_bundle_id.clone()),
+        RolloutWeightRefitSource::FromDistributed { update_group_id, .. } => {
+            Some(update_group_id.clone())
+        }
+    }
 }
 
 fn ceil_div(numerator: u64, denominator: u64) -> u64 {
