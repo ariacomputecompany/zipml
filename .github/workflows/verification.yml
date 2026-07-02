@@ -1,0 +1,111 @@
+name: verification
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  production-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure fozzy is present
+        run: command -v fozzy
+
+      - name: Rust contract suite
+        run: cargo test --workspace
+
+      - name: Fozzy project admission
+        run: fozzy doctor project . --strict --json
+
+      - name: Deterministic contract doctor
+        run: fozzy doctor --deep --scenario tests/contracts.pass.fozzy.json --runs 5 --seed 18 --strict --host-backends --json
+
+      - name: Deterministic contract suite
+        run: fozzy test tests/contracts.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
+
+      - name: Deterministic control-plane doctor
+        run: fozzy doctor --deep --scenario tests/control_plane.det.fozzy.json --runs 5 --seed 20260701 --strict --json
+
+      - name: Deterministic control-plane suite
+        run: fozzy test tests/control_plane.det.fozzy.json --det --strict-verify --json
+
+      - name: Deterministic SFT doctor
+        run: fozzy doctor --deep --scenario tests/sft_runtime.pass.fozzy.json --runs 5 --seed 18 --strict --host-backends --json
+
+      - name: Deterministic SFT suite
+        run: fozzy test tests/sft_runtime.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
+
+      - name: RL learner deterministic doctor
+        run: fozzy doctor --deep --scenario tests/rl_contracts.det.fozzy.json --runs 5 --seed 9 --strict --json
+
+      - name: RL learner deterministic suite
+        run: fozzy test tests/rl_contracts.det.fozzy.json --det --strict-verify --seed 9 --json
+
+      - name: Control-plane trace capture
+        run: |
+          mkdir -p artifacts/fozzy
+          fozzy run tests/control_plane.det.fozzy.json --det --record artifacts/fozzy/control-plane.fozzy --proc-backend host --fs-backend host --http-backend host --json
+
+      - name: Control-plane trace verification
+        run: fozzy trace verify artifacts/fozzy/control-plane.fozzy --strict --json
+
+      - name: Control-plane trace replay
+        run: fozzy replay artifacts/fozzy/control-plane.fozzy --json
+
+      - name: Control-plane trace CI bundle
+        run: fozzy ci artifacts/fozzy/control-plane.fozzy --strict --json
+
+      - name: Host-backed trace capture
+        run: |
+          mkdir -p artifacts/fozzy
+          fozzy run tests/host-ci.pass.fozzy.json --det --record artifacts/fozzy/zipml-host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+
+      - name: Trace verification
+        run: fozzy trace verify artifacts/fozzy/zipml-host.trace.fozzy --strict --json
+
+      - name: Trace replay
+        run: fozzy replay artifacts/fozzy/zipml-host.trace.fozzy --json
+
+      - name: Trace CI bundle
+        run: fozzy ci artifacts/fozzy/zipml-host.trace.fozzy --json
+
+      - name: SFT trace capture
+        run: |
+          mkdir -p artifacts/fozzy
+          fozzy run tests/sft_runtime.pass.fozzy.json --det --record artifacts/fozzy/sft-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+
+      - name: SFT trace verification
+        run: fozzy trace verify artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
+
+      - name: SFT trace replay
+        run: fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json
+
+      - name: SFT trace CI bundle
+        run: fozzy ci artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
+
+      - name: RL learner host-backed trace capture
+        run: |
+          mkdir -p artifacts/fozzy
+          fozzy run tests/rl_contracts.host.fozzy.json --det --record artifacts/fozzy/rl-learner-restart.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+
+      - name: RL learner trace verification
+        run: fozzy trace verify artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
+
+      - name: RL learner trace replay
+        run: fozzy replay artifacts/fozzy/rl-learner-restart.trace.fozzy --json
+
+      - name: RL learner trace CI bundle
+        run: fozzy ci artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
+
+      - name: Release gate scenario
+        run: fozzy test tests/release-gates.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json

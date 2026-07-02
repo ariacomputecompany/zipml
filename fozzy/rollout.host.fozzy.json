@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "name": "rollout-host",
+  "steps": [
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "actor_loss_recovery_continues_unfinished_rollout",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "actor_loss_recovery_continues_unfinished_rollout",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

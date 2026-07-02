@@ -1,0 +1,16 @@
+[package]
+name = "zipml-control-plane"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+zipml-shared = { path = "../zipml-shared" }
+
+[dev-dependencies]
+tempfile = "3"

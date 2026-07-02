@@ -1,0 +1,672 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zipml_shared::{
+    EvaluationResult, FailoverDecision, ListNetworksResponse, NetworkSchedulerStatusResponse,
+    PendingStateTransferStatus, PlannerWorkloadResponse, ReplayTrace, RoleAssignment,
+    RoleGroupStatus, SubmitWorkRequest, TopologyResponse, TrainingJob, WorkJobStatusResponse,
+    WorkSessionMetadata,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+impl OutputFormat {
+    pub fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleHealthSnapshot {
+    #[serde(default)]
+    pub role_groups: Vec<RoleGroupStatus>,
+    #[serde(default)]
+    pub sessions: Vec<WorkSessionMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverySnapshot {
+    pub decision: FailoverDecision,
+    #[serde(default)]
+    pub events: Vec<zipml_shared::RecoveryEventStatus>,
+    #[serde(default)]
+    pub pending_transfers: Vec<PendingStateTransferStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub networks: Option<ListNetworksResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<NetworkSchedulerStatusResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_health: Option<RoleHealthSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoverySnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckAssignmentMutation {
+    pub device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseLeaseMutation {
+    pub device_id: String,
+    pub network_id: String,
+    pub session_id: String,
+    pub segment_id: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ItemList<T> {
+    Items(Vec<T>),
+    Wrapped { items: Vec<T> },
+}
+
+impl<T> ItemList<T> {
+    pub fn into_items(self) -> Vec<T> {
+        match self {
+            Self::Items(items) => items,
+            Self::Wrapped { items } => items,
+        }
+    }
+}
+
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let payload =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&payload)
+        .with_context(|| format!("failed to parse JSON from {}", path.display()))
+}
+
+pub fn emit_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value).context("failed to serialize JSON")
+}
+
+pub fn render_networks(response: &ListNetworksResponse, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "networks: {}", response.networks.len())?;
+    for network in &response.networks {
+        writeln!(
+            &mut out,
+            "- {} ({}) owner={} created={} preferred_path={:?}",
+            network.name,
+            network.network_id,
+            network.owner_user_id,
+            network.created_at,
+            network.connectivity.preferred_path
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_topology(response: &TopologyResponse, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "workers: {} topology_stable={}",
+        response.workers.len(),
+        response.topology_stable
+    )?;
+    for worker in &response.workers {
+        writeln!(
+            &mut out,
+            "- {} peer={} status={} memory={} roles={} shard={} ring={}/{}",
+            worker.device_id,
+            worker.peer_id,
+            worker.status,
+            worker.contributed_memory,
+            join_display(&worker.supported_roles),
+            worker.shard.shard_key,
+            worker.shard_worker_position + 1,
+            worker.shard_total_workers
+        )?;
+    }
+    if !response.peer_punch_plans.is_empty() {
+        writeln!(
+            &mut out,
+            "peer_punch_plans: {}",
+            response.peer_punch_plans.len()
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_planner_status(
+    response: &PlannerWorkloadResponse,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "planner: success={} plan={} runtime_mode={:?}",
+        response.success, response.plan.plan_id, response.plan.runtime_mode
+    )?;
+    writeln!(
+        &mut out,
+        "role_groups={} assignments={} segments={} dataset_locality={} replay_placement={} checkpoint_publication={}",
+        response.role_groups.len(),
+        response.assignments.len(),
+        response.segments.len(),
+        response.dataset_locality.len(),
+        response.replay_placement.len(),
+        response.checkpoint_publication.len()
+    )?;
+    for workload in &response.role_group_workloads {
+        writeln!(
+            &mut out,
+            "- group={} role={:?} workload={:?} compatibility={:?} candidates={} datasets={} replays={} checkpoints={}",
+            workload.role_group_id,
+            workload.role,
+            workload.workload_kind,
+            workload.compatibility_class,
+            workload.candidate_device_ids.len(),
+            workload.dataset_shard_ids.len(),
+            workload.replay_trace_ids.len(),
+            workload.checkpoint_ids.len()
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_scheduler_status(
+    response: &NetworkSchedulerStatusResponse,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "scheduler: network={} ready={} blockers={}",
+        response.network_id,
+        response.readiness.ready,
+        if response.readiness.blockers.is_empty() {
+            "none".to_string()
+        } else {
+            response.readiness.blockers.join("; ")
+        }
+    )?;
+    writeln!(
+        &mut out,
+        "jobs={} queue_depth={} runnable={} blocked={} leased={} active={}",
+        response.jobs.len(),
+        response.metrics.work_queue_depth,
+        response.metrics.runnable_work_items,
+        response.metrics.blocked_work_items,
+        response.metrics.leased_work_items,
+        response.metrics.active_work_items
+    )?;
+    writeln!(
+        &mut out,
+        "state_transfers={} active_transfers={} recovery_events={} recovery_failures={}",
+        response.metrics.state_transfer_count,
+        response.metrics.active_state_transfer_count,
+        response.metrics.recent_recovery_event_count,
+        response.metrics.recent_recovery_failure_count
+    )?;
+    for item in response.work_queue.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- session={} segment={} group={} status={} blocked_reason={} owner={}",
+            item.session_id,
+            item.segment_id,
+            item.role_group_id,
+            item.status,
+            item.blocked_reason.as_deref().unwrap_or("none"),
+            item.lease_owner_device_id.as_deref().unwrap_or("unleased")
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_role_health(snapshot: &RoleHealthSnapshot, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(snapshot);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "role_groups={} sessions={}",
+        snapshot.role_groups.len(),
+        snapshot.sessions.len()
+    )?;
+    for group in &snapshot.role_groups {
+        writeln!(
+            &mut out,
+            "- group={} role={:?} workload={:?} members={} transport={:?} fast_path={} active={} blocked={}",
+            group.group_id,
+            group.role,
+            group.workload_kind,
+            group.member_count,
+            group.transport_tier,
+            group.fast_path_eligible,
+            group.workload.as_ref().map(|v| v.active_work_items).unwrap_or(0),
+            group.workload.as_ref().map(|v| v.blocked_work_items).unwrap_or(0)
+        )?;
+    }
+    for session in &snapshot.sessions {
+        writeln!(
+            &mut out,
+            "- session={} role={:?} status={} owner={} policy={:?} last_error={}",
+            session.session_id,
+            session.role,
+            session.status,
+            session.state_owner_device_id,
+            session.state_transfer_policy,
+            session.last_error.as_deref().unwrap_or("none")
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_recovery(snapshot: &RecoverySnapshot, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(snapshot);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "recovery: state={:?} resume={:?} reason={}",
+        snapshot.decision.recovery_state, snapshot.decision.resume.mode, snapshot.decision.reason
+    )?;
+    writeln!(
+        &mut out,
+        "replica_updates={} role_group_updates={} pending_transfers={} events={}",
+        snapshot.decision.replica_updates.len(),
+        snapshot.decision.role_group_updates.len(),
+        snapshot.pending_transfers.len(),
+        snapshot.events.len()
+    )?;
+    for transfer in snapshot.pending_transfers.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- transfer={} status={} source={} target={} payload_available={}",
+            transfer.transfer_id,
+            transfer.status,
+            transfer.source_device_id,
+            transfer.target_device_id,
+            transfer.payload_available
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_role_assignment(assignment: &RoleAssignment, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(assignment);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "assignment: {} device={} role={:?} workload={:?} segment={} plan={}",
+        assignment.assignment_id,
+        assignment.device_id,
+        assignment.role,
+        assignment.workload_kind,
+        assignment.active_segment.segment_id,
+        assignment.execution_plan.plan_id
+    )?;
+    Ok(out)
+}
+
+pub fn render_job_status(response: &WorkJobStatusResponse, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "job: {} network={} workload={:?} status={} processed={} exec_ms={}",
+        response.job_id,
+        response.network_id,
+        response.workload_kind,
+        response.status,
+        response.processed_items,
+        response.execution_time_ms
+    )?;
+    writeln!(
+        &mut out,
+        "assignments={} active_segment={} error={}",
+        response.assignments.len(),
+        response.active_segment_id.as_deref().unwrap_or("none"),
+        response.error.as_deref().unwrap_or("none")
+    )?;
+    for assignment in &response.assignments {
+        writeln!(
+            &mut out,
+            "- device={} ring={} status={} capacity={} failure={}",
+            assignment.device_id,
+            assignment.ring_position,
+            assignment.status,
+            assignment.assigned_capacity_units,
+            assignment.failure_reason.as_deref().unwrap_or("none")
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_training_job(job: &TrainingJob, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(job);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "job: {} network={} workload={:?} status={} model={} adapter={}",
+        job.job_id,
+        job.network_id,
+        job.workload_kind,
+        job.status,
+        job.model_version_id,
+        job.adapter_version_id.as_deref().unwrap_or("none")
+    )?;
+    writeln!(
+        &mut out,
+        "datasets={} replays={} required_roles={} global_batch={} micro_batch={} grad_accum={}",
+        job.dataset_shard_ids.len(),
+        job.replay_trace_ids.len(),
+        join_display(&job.required_roles),
+        job.target_global_batch_size,
+        job.target_micro_batch_size,
+        job.gradient_accumulation_steps
+    )?;
+    Ok(out)
+}
+
+pub fn render_checkpoints<T: Serialize + CheckpointView>(
+    checkpoints: &[T],
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(checkpoints);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "checkpoints: {}", checkpoints.len())?;
+    for checkpoint in checkpoints {
+        writeln!(
+            &mut out,
+            "- {} job={} model={} step={} samples={} size={} uri={}",
+            checkpoint.checkpoint_id(),
+            checkpoint.job_id(),
+            checkpoint.model_version_id(),
+            checkpoint.step(),
+            checkpoint.global_sample_count(),
+            checkpoint.size_bytes(),
+            checkpoint.storage_uri()
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_replays(replays: &[ReplayTrace], format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(replays);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "replays: {}", replays.len())?;
+    for replay in replays {
+        writeln!(
+            &mut out,
+            "- {} job={} session={} samples={} tokens={} uri={}",
+            replay.replay_trace_id,
+            replay.job_id,
+            replay.rollout_session_id,
+            replay.sample_count,
+            replay.token_count,
+            replay.storage_uri
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_evals(results: &[EvaluationResult], format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(results);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "evals: {}", results.len())?;
+    for result in results {
+        writeln!(
+            &mut out,
+            "- {} job={} benchmark={} split={} metric={} value_micros={} samples={}",
+            result.evaluation_result_id,
+            result.job_id,
+            result.benchmark,
+            result.split,
+            result.metric_name,
+            result.metric_value_micros,
+            result.sample_count
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_doctor(snapshot: &DoctorSnapshot, format: OutputFormat) -> Result<(String, bool)> {
+    let findings = doctor_findings(snapshot);
+    if format.is_json() {
+        return Ok((emit_json(&findings)?, findings.ready));
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "doctor: ready={}", findings.ready)?;
+    for finding in &findings.findings {
+        writeln!(&mut out, "- {}", finding)?;
+    }
+    Ok((out, findings.ready))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorFindings {
+    pub ready: bool,
+    #[serde(default)]
+    pub findings: Vec<String>,
+}
+
+pub fn doctor_findings(snapshot: &DoctorSnapshot) -> DoctorFindings {
+    let mut findings = Vec::new();
+
+    if let Some(networks) = &snapshot.networks {
+        if networks.networks.is_empty() {
+            findings.push("no networks are registered".to_string());
+        }
+    }
+
+    if let Some(topology) = &snapshot.topology {
+        if !topology.topology_stable {
+            findings.push("topology is not stable".to_string());
+        }
+        if topology
+            .workers
+            .iter()
+            .any(|worker| worker.status != "ready")
+        {
+            findings.push("one or more workers are not ready".to_string());
+        }
+    }
+
+    if let Some(scheduler) = &snapshot.scheduler {
+        if !scheduler.readiness.ready {
+            findings.extend(
+                scheduler
+                    .readiness
+                    .blockers
+                    .iter()
+                    .map(|blocker| format!("scheduler blocker: {blocker}")),
+            );
+        }
+        if scheduler.metrics.blocked_work_items > 0 {
+            findings.push(format!(
+                "scheduler has {} blocked work items",
+                scheduler.metrics.blocked_work_items
+            ));
+        }
+        if scheduler.metrics.recent_recovery_failure_count > 0 {
+            findings.push(format!(
+                "scheduler recorded {} recent recovery failures",
+                scheduler.metrics.recent_recovery_failure_count
+            ));
+        }
+    }
+
+    if let Some(role_health) = &snapshot.role_health {
+        for session in &role_health.sessions {
+            if let Some(error) = &session.last_error {
+                findings.push(format!(
+                    "session {} reports last_error={}",
+                    session.session_id, error
+                ));
+            }
+        }
+    }
+
+    if let Some(recovery) = &snapshot.recovery {
+        if !recovery.pending_transfers.is_empty() {
+            findings.push(format!(
+                "recovery has {} pending state transfers",
+                recovery.pending_transfers.len()
+            ));
+        }
+        if recovery
+            .events
+            .iter()
+            .any(|event| event.event_kind.contains("fail"))
+        {
+            findings.push("recovery event stream contains failures".to_string());
+        }
+    }
+
+    DoctorFindings {
+        ready: findings.is_empty(),
+        findings,
+    }
+}
+
+pub fn require_confirm(confirm: bool, action: &str) -> Result<()> {
+    if !confirm {
+        bail!("{action} requires --confirm to avoid accidental mutation payload generation");
+    }
+    Ok(())
+}
+
+pub fn build_submit_request(
+    confirm: bool,
+    request: SubmitWorkRequest,
+    format: OutputFormat,
+) -> Result<String> {
+    require_confirm(confirm, "submit-job")?;
+    if !format.is_json() {
+        return Err(anyhow!("submit-job must use --format json"));
+    }
+    emit_json(&request)
+}
+
+pub fn build_release_request(
+    confirm: bool,
+    request: ReleaseLeaseMutation,
+    format: OutputFormat,
+) -> Result<String> {
+    require_confirm(confirm, "release-lease")?;
+    if !format.is_json() {
+        return Err(anyhow!("release-lease must use --format json"));
+    }
+    emit_json(&request)
+}
+
+pub fn build_ack_request(
+    confirm: bool,
+    request: AckAssignmentMutation,
+    format: OutputFormat,
+) -> Result<String> {
+    require_confirm(confirm, "ack-assignment")?;
+    if !format.is_json() {
+        return Err(anyhow!("ack-assignment must use --format json"));
+    }
+    emit_json(&request)
+}
+
+pub trait CheckpointView {
+    fn checkpoint_id(&self) -> &str;
+    fn job_id(&self) -> &str;
+    fn model_version_id(&self) -> &str;
+    fn step(&self) -> u64;
+    fn global_sample_count(&self) -> u64;
+    fn size_bytes(&self) -> u64;
+    fn storage_uri(&self) -> &str;
+}
+
+impl CheckpointView for zipml_shared::CheckpointRecord {
+    fn checkpoint_id(&self) -> &str {
+        &self.checkpoint_id
+    }
+    fn job_id(&self) -> &str {
+        &self.job_id
+    }
+    fn model_version_id(&self) -> &str {
+        &self.model_version_id
+    }
+    fn step(&self) -> u64 {
+        self.step
+    }
+    fn global_sample_count(&self) -> u64 {
+        self.global_sample_count
+    }
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+    fn storage_uri(&self) -> &str {
+        &self.storage_uri
+    }
+}
+
+fn join_display<T: std::fmt::Debug>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "none".to_string();
+    }
+    items
+        .iter()
+        .map(|item| format!("{item:?}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "observability-host",
+  "steps": [
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "test -f .github/workflows/observability.yml && test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
+      ],
+      "exit_code": 0,
+      "stdout": "observability-host-ok\n",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "name": "observability-host-check",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "test -f .github/workflows/observability.yml && test -f fozzy.toml && test -x scripts/check-observability-coverage.sh && echo observability-host-ok"
+      ],
+      "expect_exit": 0,
+      "expect_stdout": "observability-host-ok\n"
+    }
+  ]
+}

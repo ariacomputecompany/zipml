@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "rl-learner-restart-host",
+  "steps": [
+    { "type": "trace_event", "name": "rl-learner-restart-host" },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
+        "VERIFICATION.md",
+        ".github/workflows/verification.yml"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "zipml-shared",
+        "rl_",
+        "--target-dir",
+        "/tmp/zipml-e9-contracts3-target",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "rl_contracts.det.fozzy.json|rl_contracts.host.fozzy.json|RL learner deterministic doctor|RL learner host-backed trace capture",
+        "VERIFICATION.md",
+        ".github/workflows/verification.yml"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

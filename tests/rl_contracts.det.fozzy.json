@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "name": "rl-learner-restart-deterministic",
+  "steps": [
+    { "type": "trace_event", "name": "rl-learner-restart" },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
+        "crates/zipml-shared/src/verification.rs"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
+        "crates/zipml-shared/src/verification.rs"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

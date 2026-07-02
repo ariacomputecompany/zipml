@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "name": "zipml-transport-contracts-det",
+  "steps": [
+    { "type": "trace_event", "name": "verify-transport-contracts-det" },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "check",
+        "-p",
+        "zipml-shared",
+        "--lib",
+        "--target-dir",
+        "target/e12-transport"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "check",
+        "-p",
+        "zipml-shared",
+        "--lib",
+        "--target-dir",
+        "target/e12-transport"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "zipml-shared",
+        "--lib",
+        "transport_",
+        "--target-dir",
+        "target/e12-transport"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "zipml-shared",
+        "--lib",
+        "transport_",
+        "--target-dir",
+        "target/e12-transport"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

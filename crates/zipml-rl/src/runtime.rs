@@ -1,0 +1,659 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use zipml_shared::{
+    evaluate_rl_replay_candidate, recover_rl_learner_update, summarize_rl_actor_version_skew,
+    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, RlActorStatus,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
+    RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState,
+    RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind, WorkloadKind,
+};
+
+use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
+use crate::types::{
+    RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity, RlRuntimeMetrics,
+    RlRuntimeSeed, RlUpdateReport,
+};
+
+pub struct RlLearnerRuntime<B> {
+    identity: RlRuntimeIdentity,
+    config: RlRuntimeConfig,
+    contract: RlLearnWorkloadContract,
+    replay_catalog: BTreeMap<String, ReplayTrace>,
+    replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    actor_states: Vec<RlActorVersionState>,
+    backend: B,
+    session: Option<BackendSession>,
+    active_update: Option<RlLearnerUpdateState>,
+    active_admitted_replay_trace_ids: Vec<String>,
+    active_rejected_replay_trace_ids: Vec<String>,
+    checkpoint: Option<RlLearnerCheckpoint>,
+    commit: Option<RlLearnerCommitRecord>,
+    publication: Option<RlPolicyPublicationRecord>,
+    blocked_reason: Option<RlLearnerBlockedReason>,
+    metrics: RlRuntimeMetrics,
+}
+
+impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
+    pub fn new(
+        seed: RlRuntimeSeed,
+        config: RlRuntimeConfig,
+        backend: B,
+    ) -> Result<Self, RlRuntimeError> {
+        let config = config.validate()?;
+        validate_runtime_inputs(&seed, config)?;
+        let replay_catalog = seed
+            .replay_catalog
+            .into_iter()
+            .map(|trace| (trace.replay_trace_id.clone(), trace))
+            .collect();
+
+        Ok(Self {
+            identity: RlRuntimeIdentity {
+                job: seed.job,
+                assignment: seed.assignment,
+            },
+            config,
+            contract: seed.contract,
+            replay_catalog,
+            replay_candidates: seed.replay_candidates,
+            actor_states: seed.actor_states,
+            backend,
+            session: None,
+            active_update: None,
+            active_admitted_replay_trace_ids: Vec::new(),
+            active_rejected_replay_trace_ids: Vec::new(),
+            checkpoint: None,
+            commit: None,
+            publication: None,
+            blocked_reason: None,
+            metrics: RlRuntimeMetrics::default(),
+        })
+    }
+
+    pub fn run_update_cycle(&mut self) -> Result<RlUpdateReport, RlRuntimeError> {
+        if self.active_update.is_none() {
+            self.plan_update()?;
+        }
+
+        let phase = self
+            .active_update
+            .as_ref()
+            .map(|state| state.phase)
+            .expect("active update should exist after planning");
+
+        match phase {
+            RlLearnerUpdatePhase::PendingReplay => {
+                let active = self
+                    .active_update
+                    .as_ref()
+                    .expect("pending replay state should exist");
+                if self.blocked_reason.is_some() || active.admitted_replay_trace_ids.is_empty() {
+                    Ok(self.current_report())
+                } else {
+                    self.execute_update()
+                }
+            }
+            RlLearnerUpdatePhase::Ready
+            | RlLearnerUpdatePhase::Running
+            | RlLearnerUpdatePhase::Interrupted
+            | RlLearnerUpdatePhase::CommitPending => self.execute_update(),
+            RlLearnerUpdatePhase::PublishPending => self.finish_publication(),
+            RlLearnerUpdatePhase::Published => Ok(self.current_report()),
+            RlLearnerUpdatePhase::Failed => Ok(self.current_report()),
+        }
+    }
+
+    pub fn restart_from_interruption(&mut self) -> Result<(), RlRuntimeError> {
+        let state = self
+            .active_update
+            .clone()
+            .ok_or(RlRuntimeError::NoActiveRecoveryState)?;
+        let decision = recover_rl_learner_update(
+            &self.contract.recovery,
+            &self.contract.publication,
+            &state,
+        );
+
+        match decision.action {
+            zipml_shared::RlRecoveryAction::None => {
+                if let Some(active) = self.active_update.as_mut() {
+                    active.phase = decision.next_phase;
+                }
+            }
+            zipml_shared::RlRecoveryAction::ResumeFromCheckpoint => {
+                if self.checkpoint.is_none() {
+                    return Err(RlRuntimeError::RecoveryAborted(
+                        "recovery requested checkpoint resume but no checkpoint is available"
+                            .to_string(),
+                    ));
+                }
+                if let Some(active) = self.active_update.as_mut() {
+                    active.phase = decision.next_phase;
+                    active.interruption_reason = Some(decision.reason.clone());
+                }
+                self.session = None;
+            }
+            zipml_shared::RlRecoveryAction::RebuildFromReplay => {
+                self.checkpoint = None;
+                self.commit = None;
+                self.publication = None;
+                if let Some(active) = self.active_update.as_mut() {
+                    active.phase = decision.next_phase;
+                    active.committed_step = None;
+                    active.durable_checkpoint_id = None;
+                    active.applied_replay_trace_ids.clear();
+                    active.interruption_reason = Some(decision.reason.clone());
+                }
+                self.session = None;
+            }
+            zipml_shared::RlRecoveryAction::Abort => {
+                if let Some(active) = self.active_update.as_mut() {
+                    active.phase = RlLearnerUpdatePhase::Failed;
+                    active.interruption_reason = Some(decision.reason.clone());
+                }
+                return Err(RlRuntimeError::RecoveryAborted(decision.reason));
+            }
+        }
+
+        self.metrics.restarts += 1;
+        self.blocked_reason = None;
+        Ok(())
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    fn plan_update(&mut self) -> Result<(), RlRuntimeError> {
+        let mut admitted_current = Vec::new();
+        let mut admitted_lagged = Vec::new();
+        let mut rejected = Vec::new();
+        let mut rejected_reasons = Vec::new();
+        let learner_sequence = self.contract.learner_policy.sequence;
+
+        for candidate in &self.replay_candidates {
+            let decision = evaluate_rl_replay_candidate(&self.contract, candidate);
+            if decision.accepted {
+                if candidate.actor_policy.sequence == learner_sequence {
+                    admitted_current.push(candidate.replay_trace.replay_trace_id.clone());
+                } else {
+                    admitted_lagged.push(candidate.replay_trace.replay_trace_id.clone());
+                }
+            } else {
+                rejected.push(candidate.replay_trace.replay_trace_id.clone());
+            }
+            if !decision.accepted {
+                self.metrics.replay_traces_rejected += 1;
+                if let Some(reason) = decision.reject_reason {
+                    rejected_reasons.push(reason);
+                }
+            }
+        }
+
+        let mut admitted = admitted_current;
+        admitted.extend(admitted_lagged);
+        admitted.truncate(self.config.max_replay_traces_per_update);
+
+        let blocked_reason = match resolve_mode_blocked_reason(
+            &self.contract,
+            &self.actor_states,
+            &admitted,
+            &self.replay_candidates,
+        ) {
+            Some(reason) => {
+                self.metrics.blocked_updates += 1;
+                Some(reason)
+            }
+            None if admitted.len() < self.config.min_replay_traces_per_update => {
+                self.metrics.blocked_updates += 1;
+                Some(resolve_blocked_reason(&rejected_reasons, &self.replay_candidates))
+            }
+            None => None,
+        };
+
+        self.blocked_reason = blocked_reason;
+        self.active_rejected_replay_trace_ids = rejected;
+        self.active_admitted_replay_trace_ids = admitted.clone();
+        let phase = if self.blocked_reason.is_some() {
+            RlLearnerUpdatePhase::PendingReplay
+        } else {
+            RlLearnerUpdatePhase::Ready
+        };
+        self.active_update = Some(RlLearnerUpdateState {
+            update_id: format!(
+                "{}-rl-update-{:06}",
+                self.identity.job.job_id, self.contract.target_policy_sequence
+            ),
+            job_id: self.identity.job.job_id.clone(),
+            phase,
+            base_policy: self.contract.learner_policy.clone(),
+            target_policy_sequence: self.contract.target_policy_sequence,
+            admitted_replay_trace_ids: admitted,
+            applied_replay_trace_ids: Vec::new(),
+            durable_checkpoint_id: None,
+            committed_step: None,
+            interruption_reason: None,
+        });
+        Ok(())
+    }
+
+    fn execute_update(&mut self) -> Result<RlUpdateReport, RlRuntimeError> {
+        self.ensure_session()?;
+        let mut state = self
+            .active_update
+            .clone()
+            .expect("active update should exist for execution");
+        state.phase = RlLearnerUpdatePhase::Running;
+        self.active_update = Some(state.clone());
+        self.metrics.updates_started += 1;
+        self.metrics.replay_traces_admitted += state.admitted_replay_trace_ids.len() as u64;
+
+        let admitted_replays = self.replays_for_ids(&state.admitted_replay_trace_ids)?;
+        let session = self.session.as_ref().expect("session ensured");
+        let update_result = match self.backend.run_update(
+            session,
+            &BackendUpdateRequest {
+                update_id: state.update_id.clone(),
+                target_policy_sequence: state.target_policy_sequence,
+                admitted_replays,
+            },
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let message = error.to_string();
+                if let Some(active) = self.active_update.as_mut() {
+                    active.phase = RlLearnerUpdatePhase::Interrupted;
+                    active.interruption_reason = Some(message);
+                }
+                return Err(error);
+            }
+        };
+
+        state.applied_replay_trace_ids = update_result.applied_replay_trace_ids.clone();
+        state.committed_step = Some(update_result.committed_step);
+        state.phase = RlLearnerUpdatePhase::CommitPending;
+
+        let checkpoint = self.build_checkpoint(&state, &update_result.backend_state_reference)?;
+        if let Err(error) = self.backend.write_checkpoint(session, &checkpoint) {
+            let message = error.to_string();
+            state.phase = RlLearnerUpdatePhase::Interrupted;
+            state.interruption_reason = Some(message);
+            self.active_update = Some(state);
+            return Err(error);
+        }
+
+        state.durable_checkpoint_id = Some(checkpoint.record.checkpoint_id.clone());
+        self.metrics.checkpoints_written += 1;
+
+        let commit = self.build_commit(&state, &checkpoint)?;
+        self.metrics.updates_committed += 1;
+
+        let publication = self.build_publication(&state, &commit, &checkpoint);
+
+        self.checkpoint = Some(checkpoint);
+        self.commit = Some(commit);
+        self.publication = Some(publication);
+        state.phase = if self.contract.publication.publish_after_commit {
+            RlLearnerUpdatePhase::PublishPending
+        } else {
+            RlLearnerUpdatePhase::Published
+        };
+        self.active_update = Some(state);
+
+        if self.contract.publication.publish_after_commit {
+            self.finish_publication()
+        } else {
+            Ok(self.current_report())
+        }
+    }
+
+    fn finish_publication(&mut self) -> Result<RlUpdateReport, RlRuntimeError> {
+        self.ensure_session()?;
+        let session = self.session.as_ref().expect("session ensured");
+        let publication = self
+            .publication
+            .clone()
+            .expect("publication should exist for publish pending");
+        if let Err(error) = self.backend.publish_policy(session, &publication) {
+            let message = error.to_string();
+            if let Some(active) = self.active_update.as_mut() {
+                active.phase = RlLearnerUpdatePhase::PublishPending;
+                active.interruption_reason = Some(message);
+            }
+            return Err(error);
+        }
+
+        if let Some(active) = self.active_update.as_mut() {
+            active.phase = RlLearnerUpdatePhase::Published;
+            active.interruption_reason = None;
+        }
+        self.metrics.updates_published += 1;
+        self.contract.learner_policy = publication.policy.clone();
+        self.contract.target_policy_sequence = publication.policy.sequence + 1;
+        Ok(self.current_report())
+    }
+
+    fn ensure_session(&mut self) -> Result<(), RlRuntimeError> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+
+        let session = self.backend.start_session(&BackendStartRequest {
+            identity: self.identity.clone(),
+            config: self.config,
+        })?;
+        if let Some(checkpoint) = self.checkpoint.as_ref() {
+            self.backend.restore_checkpoint(&session, checkpoint)?;
+        }
+        self.session = Some(session);
+        Ok(())
+    }
+
+    fn build_checkpoint(
+        &self,
+        state: &RlLearnerUpdateState,
+        backend_state_reference: &str,
+    ) -> Result<RlLearnerCheckpoint, RlRuntimeError> {
+        let committed_step = state
+            .committed_step
+            .expect("commit pending state should include a committed step");
+        let created_at = now_rfc3339()?;
+        let checkpoint_id = format!(
+            "{}-rl-ckpt-{:06}",
+            self.identity.job.job_id, committed_step
+        );
+        let record = PersistedCheckpointRecord {
+            checkpoint_id: checkpoint_id.clone(),
+            job_id: self.identity.job.job_id.clone(),
+            session_id: self.identity.assignment.active_segment.session_id.clone(),
+            model_version_id: self.identity.job.model_version_id.clone(),
+            adapter_version_id: self.contract.learner_policy.adapter_version_id.clone(),
+            workload_kind: self.identity.job.workload_kind,
+            role: RoleKind::Learner,
+            state_sequence_position: u32::try_from(state.target_policy_sequence).ok(),
+            size_bytes: checkpoint_size_bytes(&state.applied_replay_trace_ids, &self.replay_catalog),
+            content_hash: format!(
+                "sha256:{}:{}:{}",
+                checkpoint_id,
+                committed_step,
+                state.applied_replay_trace_ids.join(",")
+            ),
+            storage_uri: format!(
+                "checkpoint://{}/{}",
+                self.identity.job.network_id, checkpoint_id
+            ),
+            artifact_manifest_id: None,
+            storage_tier: Some("hot".to_string()),
+            checksum_algorithm: Some("sha256".to_string()),
+            created_at: created_at.clone(),
+        };
+        let publication = CheckpointPublicationRecord {
+            publication_id: format!("{checkpoint_id}-publication"),
+            checkpoint_id: checkpoint_id.clone(),
+            device_id: self.identity.assignment.device_id.clone(),
+            network_id: self.identity.job.network_id.clone(),
+            status: "published".to_string(),
+            publication_uri: Some(format!("checkpoint-publication://{checkpoint_id}")),
+            publication_tier: Some("hot".to_string()),
+            created_at,
+        };
+
+        Ok(RlLearnerCheckpoint {
+            record,
+            publication,
+            backend_state_reference: backend_state_reference.to_string(),
+            committed_step,
+            policy_sequence: state.target_policy_sequence,
+            admitted_replay_trace_ids: state.admitted_replay_trace_ids.clone(),
+            applied_replay_trace_ids: state.applied_replay_trace_ids.clone(),
+        })
+    }
+
+    fn build_commit(
+        &self,
+        state: &RlLearnerUpdateState,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<RlLearnerCommitRecord, RlRuntimeError> {
+        Ok(RlLearnerCommitRecord {
+            commit_id: format!("{}-commit", state.update_id),
+            update_id: state.update_id.clone(),
+            job_id: self.identity.job.job_id.clone(),
+            checkpoint_id: checkpoint.record.checkpoint_id.clone(),
+            base_policy_publication_id: state.base_policy.publication_id.clone(),
+            target_policy_sequence: state.target_policy_sequence,
+            committed_step: checkpoint.committed_step,
+            replay_trace_ids: checkpoint.applied_replay_trace_ids.clone(),
+            committed_at: now_rfc3339()?,
+        })
+    }
+
+    fn build_publication(
+        &self,
+        state: &RlLearnerUpdateState,
+        commit: &RlLearnerCommitRecord,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> RlPolicyPublicationRecord {
+        let policy = RlPolicyVersion {
+            publication_id: format!(
+                "{}-policy-pub-{:06}",
+                self.identity.job.job_id, state.target_policy_sequence
+            ),
+            model_version_id: self.identity.job.model_version_id.clone(),
+            adapter_version_id: self.contract.learner_policy.adapter_version_id.clone(),
+            sequence: state.target_policy_sequence,
+            published_at: now_rfc3339().unwrap_or_else(|_| self.identity.job.updated_at.clone()),
+        };
+
+        RlPolicyPublicationRecord {
+            publication_id: policy.publication_id.clone(),
+            commit_id: commit.commit_id.clone(),
+            job_id: self.identity.job.job_id.clone(),
+            checkpoint_id: checkpoint.record.checkpoint_id.clone(),
+            policy,
+            replay_trace_ids: checkpoint.applied_replay_trace_ids.clone(),
+            published_at: now_rfc3339().unwrap_or_else(|_| self.identity.job.updated_at.clone()),
+        }
+    }
+
+    fn replays_for_ids(&self, replay_trace_ids: &[String]) -> Result<Vec<ReplayTrace>, RlRuntimeError> {
+        replay_trace_ids
+            .iter()
+            .map(|replay_trace_id| {
+                self.replay_catalog
+                    .get(replay_trace_id)
+                    .cloned()
+                    .ok_or_else(|| RlRuntimeError::UnknownReplayTrace(replay_trace_id.clone()))
+            })
+            .collect()
+    }
+
+    fn current_report(&self) -> RlUpdateReport {
+        let summary = summarize_rl_actor_version_skew(&self.contract, &self.actor_states);
+        let status = RlLearnerStatusSnapshot {
+            job_id: self.identity.job.job_id.clone(),
+            policy_mode: self.contract.policy_mode,
+            learner_policy_sequence: self.contract.learner_policy.sequence,
+            target_policy_sequence: self
+                .active_update
+                .as_ref()
+                .map(|state| state.target_policy_sequence)
+                .unwrap_or(self.contract.target_policy_sequence),
+            max_actor_policy_lag: summary.max_policy_lag,
+            healthy_actor_count: summary.healthy_actor_count,
+            draining_actor_count: summary.draining_actor_count,
+            lost_actor_count: summary.lost_actor_count,
+            active_update_id: self.active_update.as_ref().map(|state| state.update_id.clone()),
+            active_phase: self.active_update.as_ref().map(|state| state.phase),
+            blocked_reason: self.blocked_reason,
+        };
+
+        RlUpdateReport {
+            status,
+            update_state: self.active_update.clone(),
+            blocked_reason: self.blocked_reason,
+            admitted_replay_trace_ids: self.active_admitted_replay_trace_ids.clone(),
+            rejected_replay_trace_ids: self.active_rejected_replay_trace_ids.clone(),
+            checkpoint: self.checkpoint.clone(),
+            commit: self.commit.clone(),
+            publication: self.publication.clone(),
+            metrics: self.metrics.clone(),
+        }
+    }
+}
+
+fn validate_runtime_inputs(seed: &RlRuntimeSeed, config: RlRuntimeConfig) -> Result<(), RlRuntimeError> {
+    if seed.job.workload_kind != WorkloadKind::RlLearn || seed.contract.workload_kind != WorkloadKind::RlLearn {
+        return Err(RlRuntimeError::UnsupportedWorkload(seed.job.workload_kind));
+    }
+    if seed.assignment.workload_kind != seed.job.workload_kind {
+        return Err(RlRuntimeError::AssignmentWorkloadMismatch);
+    }
+    if seed.assignment.role != RoleKind::Learner {
+        return Err(RlRuntimeError::AssignmentRoleMismatch);
+    }
+    if seed.contract.job_id != seed.job.job_id {
+        return Err(RlRuntimeError::ContractJobMismatch);
+    }
+    validate_replay_bindings(seed)?;
+    validate_provider_support(&seed.assignment)?;
+    config.validate()?;
+    Ok(())
+}
+
+fn validate_replay_bindings(seed: &RlRuntimeSeed) -> Result<(), RlRuntimeError> {
+    let job_replays: BTreeSet<_> = seed.job.replay_trace_ids.iter().cloned().collect();
+    let segment_replays: BTreeSet<_> = seed
+        .assignment
+        .active_segment
+        .replay_trace_ids
+        .iter()
+        .cloned()
+        .collect();
+    let candidate_replays: BTreeSet<_> = seed
+        .replay_candidates
+        .iter()
+        .map(|candidate| candidate.replay_trace.replay_trace_id.clone())
+        .collect();
+    let catalog_replays: BTreeSet<_> = seed
+        .replay_catalog
+        .iter()
+        .map(|trace| trace.replay_trace_id.clone())
+        .collect();
+
+    if !job_replays.is_empty() && job_replays != candidate_replays {
+        return Err(RlRuntimeError::AssignmentReplayMismatch);
+    }
+    if !segment_replays.is_empty() && segment_replays != candidate_replays {
+        return Err(RlRuntimeError::AssignmentReplayMismatch);
+    }
+    if catalog_replays != candidate_replays {
+        return Err(RlRuntimeError::AssignmentReplayMismatch);
+    }
+    Ok(())
+}
+
+fn validate_provider_support(assignment: &RoleAssignment) -> Result<(), RlRuntimeError> {
+    let role_group = assignment
+        .execution_plan
+        .role_groups
+        .iter()
+        .find(|group| group.group_id == assignment.active_segment.role_group_id)
+        .ok_or_else(|| RlRuntimeError::Backend("missing learner role group in execution plan".to_string()))?;
+    let member = role_group
+        .members
+        .iter()
+        .find(|member| member.device_id == assignment.device_id)
+        .ok_or_else(|| RlRuntimeError::Backend("missing learner device in role group".to_string()))?;
+    if !member.backend_contract.supports_rl_training {
+        return Err(RlRuntimeError::UnsupportedProvider {
+            provider: member.backend_contract.provider.as_str().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_blocked_reason(
+    rejected_reasons: &[zipml_shared::RlReplayRejectReason],
+    replay_candidates: &[zipml_shared::RlReplayCandidate],
+) -> RlLearnerBlockedReason {
+    if replay_candidates
+        .iter()
+        .all(|candidate| candidate.actor_status != RlActorStatus::Healthy)
+    {
+        return RlLearnerBlockedReason::ActorUnavailable;
+    }
+    if rejected_reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            zipml_shared::RlReplayRejectReason::PolicyLagExceeded
+                | zipml_shared::RlReplayRejectReason::FuturePolicy
+        )
+    }) {
+        return RlLearnerBlockedReason::PolicyLagExceeded;
+    }
+    if rejected_reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            zipml_shared::RlReplayRejectReason::ActorUnavailable
+        )
+    }) {
+        return RlLearnerBlockedReason::ActorUnavailable;
+    }
+    RlLearnerBlockedReason::ReplayUnavailable
+}
+
+fn resolve_mode_blocked_reason(
+    contract: &RlLearnWorkloadContract,
+    actor_states: &[RlActorVersionState],
+    admitted_replay_trace_ids: &[String],
+    replay_candidates: &[zipml_shared::RlReplayCandidate],
+) -> Option<RlLearnerBlockedReason> {
+    let actor_summary = summarize_rl_actor_version_skew(contract, actor_states);
+    if actor_summary.healthy_actor_count == 0 {
+        return Some(RlLearnerBlockedReason::ActorUnavailable);
+    }
+
+    if contract.policy_mode != zipml_shared::RlLearnerPolicyMode::Hybrid {
+        return None;
+    }
+
+    let learner_sequence = contract.learner_policy.sequence;
+    let admitted_current_policy = admitted_replay_trace_ids.iter().any(|replay_trace_id| {
+        replay_candidates.iter().any(|candidate| {
+            candidate.replay_trace.replay_trace_id == *replay_trace_id
+                && candidate.actor_policy.sequence == learner_sequence
+        })
+    });
+
+    if admitted_current_policy {
+        return None;
+    }
+
+    if replay_candidates.iter().any(|candidate| {
+        candidate.actor_status == RlActorStatus::Healthy
+            && candidate.actor_policy.sequence == learner_sequence
+    }) {
+        return Some(RlLearnerBlockedReason::ReplayUnavailable);
+    }
+
+    Some(RlLearnerBlockedReason::PolicyLagExceeded)
+}
+
+fn checkpoint_size_bytes(
+    replay_trace_ids: &[String],
+    replay_catalog: &BTreeMap<String, ReplayTrace>,
+) -> u64 {
+    replay_trace_ids
+        .iter()
+        .filter_map(|replay_trace_id| replay_catalog.get(replay_trace_id))
+        .map(|trace| trace.sample_count.saturating_mul(128))
+        .sum()
+}
+
+fn now_rfc3339() -> Result<String, RlRuntimeError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| RlRuntimeError::Backend(error.to_string()))
+}

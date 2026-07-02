@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "fozzylang.artifacts.v0",
+  "trace": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.native.trace.json",
+  "report": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.report.json",
+  "timeline": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.timeline.json",
+  "explore": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.explore.json",
+  "shrink": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.shrink.json",
+  "scenariosIndex": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.scenarios.json",
+  "primaryScenario": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.scenarios/all.fozzy.json",
+  "goalTrace": "/Users/deepsaint/Desktop/zipml/artifacts/engineer15-trace.fozzy",
+  "detail": "rich"
+}

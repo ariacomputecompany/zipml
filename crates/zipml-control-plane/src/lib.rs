@@ -1,0 +1,2627 @@
+mod error;
+mod migrations;
+mod types;
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+use zipml_shared::{
+    canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
+    ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
+    ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
+    CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DatasetShard,
+    DeviceConnectivityState, HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
+    JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
+    NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PersistedCheckpointRecord,
+    PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
+    CheckpointFallbackPlan, CheckpointFallbackReason, DeviceStatusUpdate, FailoverConfig,
+    FailoverDecision, PausePlan, RecoveryEventRecord, RecoveryEventStatus,
+    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot, RegisterDeviceRequest,
+    RegisterDeviceResponse, RegroupStrategy, ReplayTrace, RestoreOperationRecord, ResumeMode,
+    ResumePlan, RetentionPolicyRecord, RoleKind, SchedulerBatchMetrics, SchedulerEventRecord,
+    SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
+    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, StaleWorkAction,
+    StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest, SubmitWorkResponse,
+    TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse, WorkQueueEntryStatus,
+    WorkSchedulingPolicy, WorkSessionStatus, WorkloadKind,
+};
+
+pub use error::{ControlPlaneError, ErrorCode, ErrorDetail, Result};
+pub use types::{
+    ArtifactInventoryStatus, ArtifactRegistration, CheckpointCustodyRecord,
+    CheckpointLineageStatus, CheckpointRegistration, EventHistoryItem, PlannerStatusResponse,
+    PoolStatusResponse, PoolWorkerStatus, RecoveryStatusResponse, RoleStatusResponse,
+    RoleWorkerStatus, VersionPublicationKind, VersionPublicationRecord,
+};
+
+pub struct ControlPlane {
+    conn: Mutex<Connection>,
+}
+
+impl ControlPlane {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::configure(&conn)?;
+        let control_plane = Self {
+            conn: Mutex::new(conn),
+        };
+        control_plane.migrate()?;
+        Ok(control_plane)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::configure(&conn)?;
+        let control_plane = Self {
+            conn: Mutex::new(conn),
+        };
+        control_plane.migrate()?;
+        Ok(control_plane)
+    }
+
+    fn configure(conn: &Connection) -> Result<()> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(())
+    }
+
+    pub fn migrate(&self) -> Result<()> {
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute_batch(migrations::MIGRATIONS[0])?;
+        for (index, migration) in migrations::MIGRATIONS.iter().enumerate() {
+            let version = (index + 1) as i64;
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT version FROM schema_migrations WHERE version = ?1",
+                    [version],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                if index != 0 {
+                    conn.execute_batch(migration)?;
+                }
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn canonical_manifest(&self) -> zipml_shared::SchemaManifest {
+        canonical_schema_manifest()
+    }
+
+    pub fn create_network(&self, request: CreateNetworkRequest) -> Result<CreateNetworkResponse> {
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT network_id FROM networks WHERE network_id = ?1",
+                [request.network_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(ControlPlaneError::conflict(
+                "network_exists",
+                format!("network {} already exists", request.network_id),
+            ));
+        }
+
+        conn.execute(
+            "INSERT INTO networks (
+                network_id, owner_user_id, name, status, created_at, connectivity_json, scheduling_policy_json, transport_policy_json
+            ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, ?6, ?7)",
+            params![
+                request.network_id,
+                request.owner_user_id,
+                request.name,
+                now,
+                serde_json::to_string(&request.connectivity)?,
+                serde_json::to_string(&request.scheduling_policy)?,
+                serde_json::to_string(&request.transport_policy)?,
+            ],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &request.network_id,
+                job_id: None,
+                session_id: None,
+                device_id: None,
+                role: None,
+                event_kind: "network_created",
+                detail: "network admitted to durable control plane",
+            },
+        )?;
+
+        Ok(CreateNetworkResponse {
+            success: true,
+            network: NetworkInfo {
+                network_id: request.network_id,
+                name: request.name,
+                owner_user_id: request.owner_user_id,
+                created_at: now,
+                connectivity: request.connectivity,
+                scheduling_policy: request.scheduling_policy,
+                transport_policy: request.transport_policy,
+            },
+        })
+    }
+
+    pub fn list_networks(&self) -> Result<ListNetworksResponse> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT network_id, name, owner_user_id, created_at, connectivity_json, scheduling_policy_json, transport_policy_json
+             FROM networks ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NetworkInfo {
+                network_id: row.get(0)?,
+                name: row.get(1)?,
+                owner_user_id: row.get(2)?,
+                created_at: row.get(3)?,
+                connectivity: parse_json_column::<NetworkConnectivity>(row.get(4)?)?,
+                scheduling_policy: parse_json_column::<WorkSchedulingPolicy>(row.get(5)?)?,
+                transport_policy: parse_json_column(row.get(6)?)?,
+            })
+        })?;
+        let networks = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ListNetworksResponse {
+            success: true,
+            networks,
+        })
+    }
+
+    pub fn publish_model_version(&self, version: ModelVersion) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO model_versions (
+                model_version_id, model_family, base_model, revision, tokenizer_revision, parameter_count,
+                precision, sequence_length, tags_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                version.model_version_id,
+                version.model_family,
+                version.base_model,
+                version.revision,
+                version.tokenizer_revision,
+                version.parameter_count as i64,
+                version.precision,
+                version.sequence_length as i64,
+                serde_json::to_string(&version.tags)?,
+                version.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn publish_adapter_version(&self, version: AdapterVersion) -> Result<()> {
+        self.ensure_model_exists(&version.model_version_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO adapter_versions (
+                adapter_version_id, model_version_id, adapter_kind, rank, alpha,
+                target_modules_json, parameter_count, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                version.adapter_version_id,
+                version.model_version_id,
+                version.adapter_kind,
+                version.rank as i64,
+                version.alpha as i64,
+                serde_json::to_string(&version.target_modules)?,
+                version.parameter_count as i64,
+                version.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn register_device(
+        &self,
+        request: RegisterDeviceRequest,
+    ) -> Result<RegisterDeviceResponse> {
+        self.ensure_network_exists(&request.network_id)?;
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO devices (
+                device_id, network_id, name, peer_id, public_key_hex, status, capabilities_json,
+                supported_roles_json, contributed_memory, last_seen_at, connectivity_state_json,
+                listen_addrs_json, direct_candidates_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'ready', ?6, ?7, ?8, ?9, NULL, '[]', '[]')
+            ON CONFLICT(device_id) DO UPDATE SET
+                network_id = excluded.network_id,
+                name = excluded.name,
+                peer_id = excluded.peer_id,
+                public_key_hex = excluded.public_key_hex,
+                status = 'ready',
+                capabilities_json = excluded.capabilities_json,
+                supported_roles_json = excluded.supported_roles_json,
+                contributed_memory = excluded.contributed_memory,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                request.device_id,
+                request.network_id,
+                request.name,
+                request.peer_id,
+                encode_hex(&request.public_key),
+                serde_json::to_string(&request.capabilities)?,
+                serde_json::to_string(&request.supported_roles)?,
+                request.contributed_memory.map(|value| value as i64),
+                now,
+            ],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &request.network_id,
+                job_id: None,
+                session_id: None,
+                device_id: Some(&request.device_id),
+                role: None,
+                event_kind: "worker_registered",
+                detail: "worker registration committed",
+            },
+        )?;
+
+        Ok(RegisterDeviceResponse {
+            success: true,
+            certificate: None,
+            connectivity: self.network_connectivity_locked(&conn, &request.network_id)?,
+            message: Some("worker registered".to_string()),
+            placement: None,
+        })
+    }
+
+    pub fn heartbeat(
+        &self,
+        network_id: &str,
+        device_id: &str,
+        request: HeartbeatRequest,
+    ) -> Result<HeartbeatResponse> {
+        self.ensure_device_exists(network_id, device_id)?;
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "UPDATE devices
+             SET status = 'online',
+                 last_seen_at = ?1,
+                 connectivity_state_json = ?2,
+                 listen_addrs_json = ?3,
+                 direct_candidates_json = ?4
+             WHERE network_id = ?5 AND device_id = ?6",
+            params![
+                now,
+                serde_json::to_string(&request.connectivity_state)?,
+                serde_json::to_string(&request.listen_addrs)?,
+                serde_json::to_string(&request.direct_candidates)?,
+                network_id,
+                device_id,
+            ],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id,
+                job_id: None,
+                session_id: None,
+                device_id: Some(device_id),
+                role: None,
+                event_kind: "worker_heartbeat",
+                detail: "heartbeat persisted",
+            },
+        )?;
+
+        Ok(HeartbeatResponse {
+            success: true,
+            last_seen: now,
+            connectivity_state: request.connectivity_state,
+            listen_addrs: request.listen_addrs,
+            direct_candidates: request.direct_candidates,
+        })
+    }
+
+    pub fn register_dataset_shard(&self, shard: DatasetShard) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO dataset_shards (
+                dataset_shard_id, dataset_id, split, format, sample_count, size_bytes,
+                content_hash, storage_uri, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                shard.dataset_shard_id,
+                shard.dataset_id,
+                shard.split,
+                shard.format,
+                shard.sample_count as i64,
+                shard.size_bytes as i64,
+                shard.content_hash,
+                shard.storage_uri,
+                shard.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn publish_version(&self, publication: VersionPublicationRecord) -> Result<()> {
+        self.ensure_network_exists(&publication.network_id)?;
+        self.ensure_device_exists(&publication.network_id, &publication.published_by_device_id)?;
+        self.ensure_model_exists(&publication.model_version_id)?;
+        if let Some(adapter_id) = publication.adapter_version_id.as_deref() {
+            self.ensure_adapter_exists(adapter_id)?;
+        }
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO version_publications (
+                publication_id, network_id, publication_kind, model_version_id, adapter_version_id,
+                published_by_device_id, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                publication.publication_id,
+                publication.network_id,
+                serde_json::to_string(&publication.publication_kind)?,
+                publication.model_version_id,
+                publication.adapter_version_id,
+                publication.published_by_device_id,
+                publication.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn submit_job(&self, request: SubmitWorkRequest) -> Result<SubmitWorkResponse> {
+        self.ensure_device_exists(&request.network_id, &request.device_id)?;
+        self.ensure_model_exists(&request.model_version_id)?;
+        if let Some(adapter_id) = request.adapter_version_id.as_deref() {
+            self.ensure_adapter_exists(adapter_id)?;
+        }
+        self.validate_submit_request(&request)?;
+
+        let now = now()?;
+        let job = TrainingJob {
+            job_id: request.request_id.clone(),
+            network_id: request.network_id.clone(),
+            workload_kind: request.workload_kind,
+            status: "queued".to_string(),
+            model_version_id: request.model_version_id.clone(),
+            adapter_version_id: request.adapter_version_id.clone(),
+            dataset_shard_ids: request.dataset_shard_ids.clone(),
+            replay_trace_ids: request.replay_trace_ids.clone(),
+            required_roles: request.required_roles.clone(),
+            target_global_batch_size: 1,
+            target_micro_batch_size: 1,
+            gradient_accumulation_steps: 1,
+            max_steps: None,
+            max_samples: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO training_jobs (
+                job_id, network_id, submitter_device_id, workload_kind, status, model_version_id,
+                adapter_version_id, dataset_shard_ids_json, replay_trace_ids_json, required_roles_json,
+                target_global_batch_size, target_micro_batch_size, gradient_accumulation_steps,
+                max_steps, max_samples, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                job.job_id,
+                job.network_id,
+                request.device_id,
+                serde_json::to_string(&job.workload_kind)?,
+                job.status,
+                job.model_version_id,
+                job.adapter_version_id,
+                serde_json::to_string(&job.dataset_shard_ids)?,
+                serde_json::to_string(&job.replay_trace_ids)?,
+                serde_json::to_string(&job.required_roles)?,
+                job.target_global_batch_size as i64,
+                job.target_micro_batch_size as i64,
+                job.gradient_accumulation_steps as i64,
+                job.max_steps.map(|value| value as i64),
+                job.max_samples.map(|value| value as i64),
+                job.created_at,
+                job.updated_at,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO planner_status (job_id, planner_status, planner_intent, plan_id, reason, updated_at)
+             VALUES (?1, 'pending', 'initial_placement', NULL, NULL, ?2)",
+            params![request.request_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO recovery_status (job_id, recovery_state, reason, updated_at)
+             VALUES (?1, 'healthy', NULL, ?2)",
+            params![request.request_id, now],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &request.network_id,
+                job_id: Some(&request.request_id),
+                session_id: None,
+                device_id: Some(&request.device_id),
+                role: None,
+                event_kind: "job_submitted",
+                detail: "job admitted and queued for planning",
+            },
+        )?;
+
+        Ok(SubmitWorkResponse {
+            success: true,
+            job_id: request.request_id,
+            status: "queued".to_string(),
+            execution_plan: None,
+            error: None,
+        })
+    }
+
+    pub fn upsert_work_session(&self, session: PersistedWorkSessionRecord) -> Result<()> {
+        self.ensure_job_exists(&session.job_id)?;
+        self.ensure_device_id_exists(&session.state_owner_device_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO work_sessions (
+                session_id, job_id, network_id, model_version_id, status, active_segment_id,
+                state_owner_device_id, state_transfer_policy, state_sequence_position, last_error, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(session_id) DO UPDATE SET
+                status = excluded.status,
+                active_segment_id = excluded.active_segment_id,
+                state_owner_device_id = excluded.state_owner_device_id,
+                state_transfer_policy = excluded.state_transfer_policy,
+                state_sequence_position = excluded.state_sequence_position,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                session.session_id,
+                session.job_id,
+                session.network_id,
+                session.model_version_id,
+                session.status,
+                session.active_segment_id,
+                session.state_owner_device_id,
+                session.state_transfer_policy,
+                session.state_sequence_position.map(|value| value as i64),
+                session.last_error,
+                session.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn register_replay_trace(&self, trace: ReplayTrace) -> Result<()> {
+        self.ensure_job_exists(&trace.job_id)?;
+        self.ensure_model_exists(&trace.actor_model_version_id)?;
+        if let Some(model_id) = trace.reference_model_version_id.as_deref() {
+            self.ensure_model_exists(model_id)?;
+        }
+        if let Some(model_id) = trace.reward_model_version_id.as_deref() {
+            self.ensure_model_exists(model_id)?;
+        }
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO replay_traces (
+                replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
+                reference_model_version_id, reward_model_version_id, verifier_model_version_id,
+                sample_count, token_count, storage_uri, content_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                trace.replay_trace_id,
+                trace.job_id,
+                trace.rollout_session_id,
+                trace.actor_model_version_id,
+                trace.reference_model_version_id,
+                trace.reward_model_version_id,
+                trace.verifier_model_version_id,
+                trace.sample_count as i64,
+                trace.token_count as i64,
+                trace.storage_uri,
+                trace.content_hash,
+                trace.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay_trace(&self, replay_trace_id: &str) -> Result<Option<ReplayTrace>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.query_row(
+            "SELECT replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
+                    reference_model_version_id, reward_model_version_id, verifier_model_version_id,
+                    sample_count, token_count, storage_uri, content_hash, created_at
+             FROM replay_traces WHERE replay_trace_id = ?1",
+            [replay_trace_id],
+            |row| {
+                Ok(ReplayTrace {
+                    replay_trace_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    rollout_session_id: row.get(2)?,
+                    actor_model_version_id: row.get(3)?,
+                    reference_model_version_id: row.get(4)?,
+                    reward_model_version_id: row.get(5)?,
+                    verifier_model_version_id: row.get(6)?,
+                    sample_count: row.get::<_, i64>(7)? as u64,
+                    token_count: row.get::<_, i64>(8)? as u64,
+                    storage_uri: row.get(9)?,
+                    content_hash: row.get(10)?,
+                    created_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn register_checkpoint(&self, registration: CheckpointRegistration) -> Result<()> {
+        self.ensure_job_exists(&registration.checkpoint.job_id)?;
+        self.ensure_device_id_exists(&registration.custody.custody_device_id)?;
+        self.ensure_work_session_exists(&registration.checkpoint.session_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO checkpoints (
+                checkpoint_id, job_id, session_id, model_version_id, adapter_version_id,
+                workload_kind, role, state_sequence_position, size_bytes, content_hash,
+                storage_uri, artifact_manifest_id, storage_tier, checksum_algorithm,
+                custody_device_id, retention_class, retain_until, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                registration.checkpoint.checkpoint_id,
+                registration.checkpoint.job_id,
+                registration.checkpoint.session_id,
+                registration.checkpoint.model_version_id,
+                registration.checkpoint.adapter_version_id,
+                serde_json::to_string(&registration.checkpoint.workload_kind)?,
+                serde_json::to_string(&registration.checkpoint.role)?,
+                registration
+                    .checkpoint
+                    .state_sequence_position
+                    .map(|value| value as i64),
+                registration.checkpoint.size_bytes as i64,
+                registration.checkpoint.content_hash,
+                registration.checkpoint.storage_uri,
+                registration.checkpoint.artifact_manifest_id,
+                registration.checkpoint.storage_tier,
+                registration.checkpoint.checksum_algorithm,
+                registration.custody.custody_device_id,
+                registration.custody.retention_class,
+                registration.custody.retain_until,
+                registration.checkpoint.created_at,
+            ],
+        )?;
+        if let Some(lineage) = registration.lineage {
+            self.insert_artifact_lineage_locked(&conn, lineage)?;
+        }
+        for publication in registration.publications {
+            self.insert_checkpoint_publication_locked(&conn, publication)?;
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_lineage(&self, job_id: &str) -> Result<Vec<CheckpointLineageStatus>> {
+        self.ensure_job_exists(job_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT checkpoint_id, job_id, session_id, model_version_id, adapter_version_id,
+                    workload_kind, role, state_sequence_position, size_bytes, content_hash,
+                    storage_uri, artifact_manifest_id, storage_tier, checksum_algorithm,
+                    custody_device_id, retention_class, retain_until, created_at
+             FROM checkpoints WHERE job_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([job_id], |row| {
+            Ok((
+                PersistedCheckpointRecord {
+                    checkpoint_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    model_version_id: row.get(3)?,
+                    adapter_version_id: row.get(4)?,
+                    workload_kind: parse_json_column::<WorkloadKind>(row.get(5)?)?,
+                    role: parse_json_column::<RoleKind>(row.get(6)?)?,
+                    state_sequence_position: row
+                        .get::<_, Option<i64>>(7)?
+                        .map(|value| value as u32),
+                    size_bytes: row.get::<_, i64>(8)? as u64,
+                    content_hash: row.get(9)?,
+                    storage_uri: row.get(10)?,
+                    artifact_manifest_id: row.get(11)?,
+                    storage_tier: row.get(12)?,
+                    checksum_algorithm: row.get(13)?,
+                    created_at: row.get(17)?,
+                },
+                CheckpointCustodyRecord {
+                    checkpoint_id: row.get(0)?,
+                    custody_device_id: row.get(14)?,
+                    retention_class: row.get(15)?,
+                    retain_until: row.get(16)?,
+                    updated_at: row.get(17)?,
+                },
+            ))
+        })?;
+        let mut output = Vec::new();
+        for row in rows {
+            let (checkpoint, custody) = row?;
+            let publications =
+                self.checkpoint_publications_locked(&conn, &checkpoint.checkpoint_id)?;
+            let lineage = self.artifact_lineage_locked(&conn, &checkpoint.checkpoint_id)?;
+            output.push(CheckpointLineageStatus {
+                checkpoint,
+                custody,
+                lineage,
+                publications,
+            });
+        }
+        Ok(output)
+    }
+
+    pub fn register_artifact(&self, registration: ArtifactRegistration) -> Result<()> {
+        self.ensure_job_exists(&registration.manifest.job_id)?;
+        self.ensure_model_exists(&registration.manifest.model_version_id)?;
+        self.ensure_device_id_exists(&registration.manifest.created_by_device_id)?;
+        if let Some(adapter_version_id) = registration.manifest.adapter_version_id.as_deref() {
+            self.ensure_adapter_exists(adapter_version_id)?;
+        }
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO artifact_manifests (
+                manifest_id, artifact_id, artifact_kind, artifact_format, job_id, workload_kind,
+                role, model_version_id, adapter_version_id, created_by_device_id, size_bytes,
+                chunk_size_bytes, checksum_algorithm, checksum_value, components_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                registration.manifest.manifest_id,
+                registration.manifest.artifact_id,
+                serde_json::to_string(&registration.manifest.artifact_kind)?,
+                serde_json::to_string(&registration.manifest.format)?,
+                registration.manifest.job_id,
+                serde_json::to_string(&registration.manifest.workload_kind)?,
+                serde_json::to_string(&registration.manifest.role)?,
+                registration.manifest.model_version_id,
+                registration.manifest.adapter_version_id,
+                registration.manifest.created_by_device_id,
+                registration.manifest.size_bytes as i64,
+                registration.manifest.chunk_size_bytes as i64,
+                serde_json::to_string(&registration.manifest.checksum.algorithm)?,
+                registration.manifest.checksum.value,
+                serde_json::to_string(&registration.manifest.components)?,
+                registration.manifest.created_at,
+            ],
+        )?;
+        for chunk in &registration.manifest.chunks {
+            self.insert_artifact_chunk_locked(&conn, &registration.manifest.manifest_id, chunk)?;
+        }
+        for tier_location in registration.tier_locations {
+            self.insert_artifact_tier_location_locked(&conn, tier_location)?;
+        }
+        if let Some(lineage) = registration.lineage {
+            self.insert_artifact_lineage_locked(&conn, lineage)?;
+        }
+        for retention in registration.retention_policies {
+            self.upsert_retention_policy_locked(&conn, retention)?;
+        }
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &self.job_network_id_locked(&conn, &registration.manifest.job_id)?,
+                job_id: Some(&registration.manifest.job_id),
+                session_id: None,
+                device_id: Some(&registration.manifest.created_by_device_id),
+                role: Some(registration.manifest.role),
+                event_kind: "artifact_registered",
+                detail: "artifact manifest committed",
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn artifact_inventory(&self, manifest_id: &str) -> Result<Option<ArtifactInventoryStatus>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let manifest = self.artifact_manifest_locked(&conn, manifest_id)?;
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        let tier_locations = self.artifact_tier_locations_locked(&conn, manifest_id)?;
+        let lineage = self.artifact_lineage_locked(&conn, &manifest.artifact_id)?;
+        let retention_policies = self.retention_policies_locked(&conn, &manifest.artifact_id)?;
+        let transfer_sessions = self.artifact_transfer_sessions_locked(&conn, manifest_id)?;
+        let restore_operations = self.restore_operations_for_manifest_locked(&conn, manifest_id)?;
+        Ok(Some(ArtifactInventoryStatus {
+            manifest,
+            tier_locations,
+            lineage,
+            retention_policies,
+            transfer_sessions,
+            restore_operations,
+        }))
+    }
+
+    pub fn upsert_artifact_transfer_session(
+        &self,
+        session: ArtifactTransferSessionRecord,
+    ) -> Result<()> {
+        self.ensure_artifact_manifest_exists(&session.manifest_id)?;
+        if let Some(checkpoint_id) = session.checkpoint_id.as_deref() {
+            self.ensure_checkpoint_exists(checkpoint_id)?;
+        }
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO artifact_transfer_sessions (
+                transfer_session_id, artifact_id, checkpoint_id, manifest_id, artifact_kind,
+                direction, status, source_tier, target_tier, bytes_total, bytes_transferred,
+                next_chunk_index, resumable, resume_token, started_at, updated_at, last_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            ON CONFLICT(transfer_session_id) DO UPDATE SET
+                status = excluded.status,
+                source_tier = excluded.source_tier,
+                target_tier = excluded.target_tier,
+                bytes_total = excluded.bytes_total,
+                bytes_transferred = excluded.bytes_transferred,
+                next_chunk_index = excluded.next_chunk_index,
+                resumable = excluded.resumable,
+                resume_token = excluded.resume_token,
+                started_at = excluded.started_at,
+                updated_at = excluded.updated_at,
+                last_error = excluded.last_error",
+            params![
+                session.transfer_session_id,
+                session.artifact_id,
+                session.checkpoint_id,
+                session.manifest_id,
+                serde_json::to_string(&session.artifact_kind)?,
+                serde_json::to_string(&session.direction)?,
+                session.status,
+                session.source_tier.map(enum_json).transpose()?,
+                session.target_tier.map(enum_json).transpose()?,
+                session.bytes_total as i64,
+                session.bytes_transferred as i64,
+                session.next_chunk_index as i64,
+                session.resumable,
+                session.resume_token,
+                session.started_at,
+                session.updated_at,
+                session.last_error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn artifact_transfer_sessions(
+        &self,
+        manifest_id: &str,
+    ) -> Result<Vec<ArtifactTransferSessionRecord>> {
+        self.ensure_artifact_manifest_exists(manifest_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.artifact_transfer_sessions_locked(&conn, manifest_id)
+    }
+
+    pub fn record_restore_operation(&self, restore: RestoreOperationRecord) -> Result<()> {
+        self.ensure_checkpoint_exists(&restore.checkpoint_id)?;
+        self.ensure_artifact_manifest_exists(&restore.manifest_id)?;
+        self.ensure_device_id_exists(&restore.target_device_id)?;
+        if let Some(session_id) = restore.session_id.as_deref() {
+            self.ensure_work_session_exists(session_id)?;
+        }
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO restore_operations (
+                restore_operation_id, checkpoint_id, manifest_id, session_id, target_device_id,
+                target_role, status, source_tier, bytes_total, bytes_restored,
+                verified_chunk_count, require_integrity_verification, started_at, completed_at,
+                last_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(restore_operation_id) DO UPDATE SET
+                status = excluded.status,
+                bytes_total = excluded.bytes_total,
+                bytes_restored = excluded.bytes_restored,
+                verified_chunk_count = excluded.verified_chunk_count,
+                require_integrity_verification = excluded.require_integrity_verification,
+                completed_at = excluded.completed_at,
+                last_error = excluded.last_error",
+            params![
+                restore.restore_operation_id,
+                restore.checkpoint_id,
+                restore.manifest_id,
+                restore.session_id,
+                restore.target_device_id,
+                serde_json::to_string(&restore.target_role)?,
+                restore.status,
+                serde_json::to_string(&restore.source_tier)?,
+                restore.bytes_total as i64,
+                restore.bytes_restored as i64,
+                restore.verified_chunk_count as i64,
+                restore.require_integrity_verification,
+                restore.started_at,
+                restore.completed_at,
+                restore.last_error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn restore_operations(&self, checkpoint_id: &str) -> Result<Vec<RestoreOperationRecord>> {
+        self.ensure_checkpoint_exists(checkpoint_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.restore_operations_for_checkpoint_locked(&conn, checkpoint_id)
+    }
+
+    pub fn upsert_retention_policy(&self, policy: RetentionPolicyRecord) -> Result<()> {
+        self.ensure_artifact_exists(&policy.artifact_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.upsert_retention_policy_locked(&conn, policy)
+    }
+
+    pub fn retention_policies(&self, artifact_id: &str) -> Result<Vec<RetentionPolicyRecord>> {
+        self.ensure_artifact_exists(artifact_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.retention_policies_locked(&conn, artifact_id)
+    }
+
+    pub fn record_artifact_cleanup(&self, run: ArtifactCleanupRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO artifact_cleanup_runs (
+                cleanup_run_id, scope, status, candidate_count, deleted_count,
+                reclaimed_bytes, started_at, completed_at, last_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(cleanup_run_id) DO UPDATE SET
+                status = excluded.status,
+                candidate_count = excluded.candidate_count,
+                deleted_count = excluded.deleted_count,
+                reclaimed_bytes = excluded.reclaimed_bytes,
+                completed_at = excluded.completed_at,
+                last_error = excluded.last_error",
+            params![
+                run.cleanup_run_id,
+                run.scope,
+                run.status,
+                run.candidate_count as i64,
+                run.deleted_count as i64,
+                run.reclaimed_bytes as i64,
+                run.started_at,
+                run.completed_at,
+                run.last_error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn artifact_cleanup_runs(&self, scope: &str) -> Result<Vec<ArtifactCleanupRecord>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT cleanup_run_id, scope, status, candidate_count, deleted_count,
+                    reclaimed_bytes, started_at, completed_at, last_error
+             FROM artifact_cleanup_runs WHERE scope = ?1 ORDER BY started_at ASC",
+        )?;
+        let rows = stmt.query_map([scope], |row| {
+            Ok(ArtifactCleanupRecord {
+                cleanup_run_id: row.get(0)?,
+                scope: row.get(1)?,
+                status: row.get(2)?,
+                candidate_count: row.get::<_, i64>(3)? as u32,
+                deleted_count: row.get::<_, i64>(4)? as u32,
+                reclaimed_bytes: row.get::<_, i64>(5)? as u64,
+                started_at: row.get(6)?,
+                completed_at: row.get(7)?,
+                last_error: row.get(8)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn planner_status(&self, job_id: &str) -> Result<PlannerStatusResponse> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.query_row(
+            "SELECT planner_status, planner_intent, plan_id, reason, updated_at
+             FROM planner_status WHERE job_id = ?1",
+            [job_id],
+            |row| {
+                Ok(PlannerStatusResponse {
+                    success: true,
+                    job_id: job_id.to_string(),
+                    planner_status: row.get(0)?,
+                    planner_intent: row.get(1)?,
+                    plan_id: row.get(2)?,
+                    reason: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            ControlPlaneError::not_found(
+                "planner_status_missing",
+                format!("job {} not found", job_id),
+            )
+        })
+    }
+
+    pub fn recovery_status(&self, job_id: &str) -> Result<RecoveryStatusResponse> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.query_row(
+            "SELECT recovery_state, reason, updated_at FROM recovery_status WHERE job_id = ?1",
+            [job_id],
+            |row| {
+                Ok(RecoveryStatusResponse {
+                    success: true,
+                    job_id: job_id.to_string(),
+                    recovery_state: parse_recovery_state(row.get(0)?)?,
+                    reason: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            ControlPlaneError::not_found(
+                "recovery_status_missing",
+                format!("job {} not found", job_id),
+            )
+        })
+    }
+
+    pub fn pool_status(&self, network_id: &str) -> Result<PoolStatusResponse> {
+        self.ensure_network_exists(network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, name, peer_id, status, supported_roles_json, last_seen_at
+             FROM devices WHERE network_id = ?1 ORDER BY last_seen_at DESC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(PoolWorkerStatus {
+                device_id: row.get(0)?,
+                name: row.get(1)?,
+                peer_id: row.get(2)?,
+                status: row.get(3)?,
+                supported_roles: parse_json_column(row.get(4)?)?,
+                last_seen_at: row.get(5)?,
+            })
+        })?;
+        let workers = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let online_workers = workers
+            .iter()
+            .filter(|worker| matches!(worker.status.as_str(), "ready" | "online"))
+            .count() as u32;
+        let stale_workers = workers.len() as u32 - online_workers;
+        Ok(PoolStatusResponse {
+            success: true,
+            network_id: network_id.to_string(),
+            online_workers,
+            stale_workers,
+            workers,
+        })
+    }
+
+    pub fn role_status(&self, network_id: &str, role: RoleKind) -> Result<RoleStatusResponse> {
+        self.ensure_network_exists(network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, status, supported_roles_json, last_seen_at
+             FROM devices WHERE network_id = ?1",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                parse_json_column::<Vec<RoleKind>>(row.get(2)?)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut workers = Vec::new();
+        let mut registered_workers = 0_u32;
+        let mut online_workers = 0_u32;
+        for row in rows {
+            let (device_id, status, roles, last_seen_at) = row?;
+            if roles.contains(&role) {
+                registered_workers += 1;
+                if matches!(status.as_str(), "ready" | "online") {
+                    online_workers += 1;
+                }
+                workers.push(RoleWorkerStatus {
+                    device_id,
+                    status,
+                    last_seen_at,
+                });
+            }
+        }
+        Ok(RoleStatusResponse {
+            success: true,
+            network_id: network_id.to_string(),
+            role,
+            registered_workers,
+            online_workers,
+            workers,
+        })
+    }
+
+    pub fn record_scheduler_event(&self, event: SchedulerEventRecord) -> Result<i64> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO scheduler_events (network_id, job_id, session_id, event_kind, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.network_id,
+                event.job_id,
+                event.session_id,
+                event.event_kind,
+                event.detail,
+                event.created_at,
+            ],
+        )?;
+        let event_id = conn.last_insert_rowid();
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &event.network_id,
+                job_id: event.job_id.as_deref(),
+                session_id: event.session_id.as_deref(),
+                device_id: None,
+                role: None,
+                event_kind: "scheduler_event_recorded",
+                detail: "scheduler event persisted",
+            },
+        )?;
+        Ok(event_id)
+    }
+
+    pub fn record_recovery_event(&self, event: RecoveryEventRecord) -> Result<i64> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let model_version_id = self
+            .work_session_locked(&conn, &event.session_id)?
+            .map(|session| session.model_version_id)
+            .unwrap_or_default();
+        conn.execute(
+            "INSERT INTO recovery_events (
+                network_id, job_id, session_id, model_version_id, workload_kind, role,
+                role_state, failure_kind, group_id, device_id, event_kind, reason,
+                previous_status, new_status, segment_id, checkpoint_id, stale_work_action,
+                retry_attempt, cooldown_until, observed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            params![
+                event.network_id,
+                event.job_id,
+                event.session_id,
+                model_version_id,
+                serde_json::to_string(&event.workload_kind)?,
+                serde_json::to_string(&event.role)?,
+                serde_json::to_string(&event.role_state)?,
+                serde_json::to_string(&event.failure_kind)?,
+                event.group_id,
+                event.device_id,
+                event.event_kind,
+                event.reason,
+                Option::<String>::None,
+                Option::<String>::None,
+                event.segment_id,
+                event.checkpoint_id,
+                event.stale_work_action.map(enum_json).transpose()?,
+                event.retry_attempt.map(|value| value as i64),
+                event.cooldown_until,
+                event.observed_at,
+            ],
+        )?;
+        let event_id = conn.last_insert_rowid();
+        let recovery_state = recovery_state_from_role_state(event.role_state);
+        conn.execute(
+            "UPDATE recovery_status
+             SET recovery_state = ?1, reason = ?2, updated_at = ?3
+             WHERE job_id = ?4",
+            params![
+                format_recovery_state(recovery_state),
+                event.reason,
+                event.observed_at,
+                event.job_id,
+            ],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &event.network_id,
+                job_id: Some(&event.job_id),
+                session_id: Some(&event.session_id),
+                device_id: None,
+                role: Some(event.role),
+                event_kind: "recovery_event_recorded",
+                detail: "recovery event persisted",
+            },
+        )?;
+        Ok(event_id)
+    }
+
+    pub fn handle_role_loss(&self, event: RecoveryEventRecord) -> Result<FailoverDecision> {
+        self.ensure_job_exists(&event.job_id)?;
+        self.ensure_work_session_exists(&event.session_id)?;
+        let decision = {
+            let conn = self.conn.lock().expect("control plane mutex poisoned");
+            self.plan_failover_locked(&conn, &event)?
+        };
+        self.record_recovery_event(RecoveryEventRecord {
+            role_state: decision.role_state,
+            reason: Some(decision.reason.clone()),
+            checkpoint_id: decision.checkpoint_fallback.checkpoint_id.clone(),
+            stale_work_action: decision.stale_work.actions.first().copied(),
+            retry_attempt: Some(decision.telemetry.retry.attempt),
+            cooldown_until: decision.telemetry.retry.cooldown_until.clone(),
+            ..event
+        })?;
+        Ok(decision)
+    }
+
+    pub fn event_history(&self, network_id: &str) -> Result<Vec<EventHistoryItem>> {
+        self.ensure_network_exists(network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT event_id, network_id, job_id, session_id, device_id, role, event_kind, detail, created_at
+             FROM control_plane_events WHERE network_id = ?1 ORDER BY event_id ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(EventHistoryItem {
+                event_id: row.get(0)?,
+                network_id: row.get(1)?,
+                job_id: row.get(2)?,
+                session_id: row.get(3)?,
+                device_id: row.get(4)?,
+                role: match row.get::<_, Option<String>>(5)? {
+                    Some(value) => Some(parse_json_column::<RoleKind>(value)?),
+                    None => None,
+                },
+                event_kind: row.get(6)?,
+                detail: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn job_status(&self, job_id: &str) -> Result<WorkJobStatusResponse> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let job = conn
+            .query_row(
+                "SELECT network_id, workload_kind, model_version_id, status, output, processed_items,
+                        execution_time_ms, error
+                 FROM training_jobs WHERE job_id = ?1",
+                [job_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        parse_json_column::<WorkloadKind>(row.get(1)?)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)? as u32,
+                        row.get::<_, i64>(6)? as u64,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ControlPlaneError::not_found("job_missing", format!("job {} not found", job_id))
+            })?;
+        Ok(WorkJobStatusResponse {
+            success: true,
+            observability_manifest_version: canonical_observability_manifest().schema_version,
+            job_id: job_id.to_string(),
+            network_id: job.0.clone(),
+            workload_kind: job.1,
+            model_version_id: job.2,
+            status: job.3,
+            output: job.4,
+            processed_items: job.5,
+            execution_time_ms: job.6,
+            time_to_first_result_ms: None,
+            active_segment_id: None,
+            error: job.7,
+            assignments: Vec::<JobAssignmentStatus>::new(),
+            execution_plan: None,
+            session: None,
+            job_telemetry: Some(JobTelemetrySnapshot {
+                job_id: job_id.to_string(),
+                network_id: job.0.clone(),
+                workload_kind: job.1,
+                version_skew_count: 0,
+                replay_lag_items: 0,
+                checkpoint_backlog_count: 0,
+                recovery_inflight_count: 0,
+                scheduler_blocked_count: 0,
+                planner_replan_count: 0,
+                tokens_per_second: None,
+                updated_at: now()?,
+            }),
+            provider_telemetry: Vec::<ProviderTelemetrySnapshot>::new(),
+            transport_telemetry: Some(TransportTelemetrySnapshot {
+                network_id: job.0.clone(),
+                queue_depth: 0,
+                dropped_payload_count: 0,
+                throttled_payload_count: 0,
+                bytes_in_flight: 0,
+                updated_at: now()?,
+            }),
+            checkpoint_telemetry: None,
+            recovery_telemetry: Some(RecoveryTelemetrySnapshot {
+                network_id: job.0.clone(),
+                inflight_recoveries: 0,
+                failed_recoveries: 0,
+                cooldown_count: 0,
+                recent_role_loss_count: 0,
+                updated_at: now()?,
+            }),
+            observability_events: Vec::<StructuredEvent>::new(),
+        })
+    }
+
+    pub fn scheduler_status(&self, network_id: &str) -> Result<NetworkSchedulerStatusResponse> {
+        self.ensure_network_exists(network_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT job_id, model_version_id, workload_kind, status, processed_items, updated_at
+             FROM training_jobs WHERE network_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(SchedulerJobSummary {
+                job_id: row.get(0)?,
+                model_version_id: row.get(1)?,
+                workload_kind: parse_json_column::<WorkloadKind>(row.get(2)?)?,
+                status: row.get(3)?,
+                active_segment_id: None,
+                processed_items: row.get::<_, i64>(4)? as u32,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        let jobs = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let queued = jobs.iter().filter(|job| job.status == "queued").count() as u32;
+        let active = jobs.iter().filter(|job| job.status == "running").count() as u32;
+
+        Ok(NetworkSchedulerStatusResponse {
+            success: true,
+            observability_manifest_version: canonical_observability_manifest().schema_version,
+            network_id: network_id.to_string(),
+            jobs,
+            metrics: SchedulerBatchMetrics {
+                work_queue_depth: queued + active,
+                runnable_work_items: queued,
+                blocked_work_items: 0,
+                leased_work_items: 0,
+                active_work_items: active,
+                blocked_on_dataset_items: 0,
+                blocked_on_transfer_items: 0,
+                items_with_batch_telemetry: 0,
+                peak_batch_size: None,
+                peak_active_work_items: None,
+                deferred_work_items: 0,
+                state_residency_slice_count: 0,
+                remote_state_residency_slice_count: 0,
+                pinned_state_residency_slice_count: 0,
+                evictable_state_residency_slice_count: 0,
+                state_cached_items: 0,
+                state_payload_bytes: 0,
+                state_transfer_count: 0,
+                active_state_transfer_count: 0,
+                state_transfer_bytes_total: 0,
+                state_transfer_bytes_transferred: 0,
+                checkpoint_fallback_transfer_count: 0,
+                checkpoint_fallback_rate: 0.0,
+                checkpoint_handoff_transfer_count: 0,
+                live_state_handoff_transfer_count: 0,
+                recent_recovery_event_count: 0,
+                recent_recovery_failure_count: 0,
+                recent_recovery_sample_count: 0,
+                recent_avg_recovery_latency_ms: None,
+                recent_peak_recovery_latency_ms: None,
+                recent_degraded_session_count: 0,
+                recent_avg_degraded_duration_ms: None,
+                recent_peak_degraded_duration_ms: None,
+            },
+            readiness: SchedulerReadinessStatus {
+                ready: true,
+                blockers: Vec::new(),
+                thresholds: SchedulerReadinessThresholds {
+                    max_checkpoint_fallback_rate: 0.05,
+                    max_recent_recovery_failures: 1,
+                    max_peak_recovery_latency_ms: 30_000,
+                    min_peak_batch_size: 1,
+                },
+            },
+            work_queue: Vec::<WorkQueueEntryStatus>::new(),
+            role_groups: Vec::new(),
+            state_residency: Vec::new(),
+            recovery_events: self.recovery_events_locked(&conn, network_id)?,
+            scheduler_events: self.scheduler_events_locked(&conn, network_id)?,
+            planner_telemetry: Some(PlannerTelemetrySnapshot {
+                network_id: network_id.to_string(),
+                planning_attempt_count: 0,
+                invalid_plan_rejection_count: 0,
+                mixed_provider_plan_count: 0,
+                checkpoint_locality_mismatch_count: 0,
+                updated_at: now()?,
+            }),
+            scheduler_telemetry: Some(SchedulerTelemetrySnapshot {
+                network_id: network_id.to_string(),
+                runnable_work_items: queued,
+                blocked_work_items: 0,
+                leased_work_items: 0,
+                fairness_soft_cap_hits: 0,
+                stale_policy_rejection_count: 0,
+                updated_at: now()?,
+            }),
+            provider_telemetry: Vec::<ProviderTelemetrySnapshot>::new(),
+            transport_telemetry: Some(TransportTelemetrySnapshot {
+                network_id: network_id.to_string(),
+                queue_depth: queued + active,
+                dropped_payload_count: 0,
+                throttled_payload_count: 0,
+                bytes_in_flight: 0,
+                updated_at: now()?,
+            }),
+            checkpoint_telemetry: None,
+            recovery_telemetry: Some(RecoveryTelemetrySnapshot {
+                network_id: network_id.to_string(),
+                inflight_recoveries: 0,
+                failed_recoveries: 0,
+                cooldown_count: 0,
+                recent_role_loss_count: 0,
+                updated_at: now()?,
+            }),
+            observability_events: Vec::<StructuredEvent>::new(),
+        })
+    }
+
+    pub fn job_scheduler_status(&self, job_id: &str) -> Result<JobSchedulerStatusResponse> {
+        let job = self.job_status(job_id)?;
+        let scheduler = self.scheduler_status(&job.network_id)?;
+        Ok(JobSchedulerStatusResponse {
+            success: true,
+            observability_manifest_version: scheduler.observability_manifest_version,
+            job_id: job.job_id,
+            network_id: job.network_id,
+            model_version_id: job.model_version_id,
+            workload_kind: job.workload_kind,
+            status: job.status,
+            active_segment_id: None,
+            processed_items: job.processed_items,
+            updated_at: now()?,
+            metrics: scheduler.metrics,
+            readiness: scheduler.readiness,
+            work_queue: scheduler.work_queue,
+            role_groups: scheduler.role_groups,
+            state_residency: scheduler.state_residency,
+            recovery_events: scheduler
+                .recovery_events
+                .into_iter()
+                .filter(|event| event.job_id == job_id)
+                .collect(),
+            scheduler_events: scheduler
+                .scheduler_events
+                .into_iter()
+                .filter(|event| event.job_id.as_deref() == Some(job_id))
+                .collect(),
+            job_telemetry: job.job_telemetry,
+            planner_telemetry: scheduler.planner_telemetry,
+            scheduler_telemetry: scheduler.scheduler_telemetry,
+            provider_telemetry: scheduler.provider_telemetry,
+            transport_telemetry: scheduler.transport_telemetry,
+            checkpoint_telemetry: scheduler.checkpoint_telemetry,
+            recovery_telemetry: scheduler.recovery_telemetry,
+            observability_events: scheduler.observability_events,
+        })
+    }
+
+    fn validate_submit_request(&self, request: &SubmitWorkRequest) -> Result<()> {
+        if request.required_roles.is_empty() {
+            return Err(ControlPlaneError::rejected(
+                "missing_required_roles",
+                "job submission requires explicit required roles",
+            ));
+        }
+        match request.workload_kind {
+            WorkloadKind::Sft
+            | WorkloadKind::AdapterSft
+            | WorkloadKind::RewardModel
+            | WorkloadKind::SyncTrain => {
+                if request.dataset_shard_ids.is_empty() {
+                    return Err(ControlPlaneError::rejected(
+                        "dataset_required",
+                        "dataset-backed workloads require published dataset shards",
+                    ));
+                }
+            }
+            WorkloadKind::Dpo
+            | WorkloadKind::Orpo
+            | WorkloadKind::OnlineDpo
+            | WorkloadKind::RlLearn
+            | WorkloadKind::AsyncTrain => {
+                if request.replay_trace_ids.is_empty() {
+                    return Err(ControlPlaneError::rejected(
+                        "replay_required",
+                        "replay-backed workloads require published replay traces",
+                    ));
+                }
+            }
+            WorkloadKind::Evaluation => {
+                if request.dataset_shard_ids.is_empty() && request.replay_trace_ids.is_empty() {
+                    return Err(ControlPlaneError::rejected(
+                        "evaluation_input_required",
+                        "evaluation requires dataset shards or replay traces",
+                    ));
+                }
+            }
+            WorkloadKind::RlRollout => {}
+        }
+        if request.workload_kind == WorkloadKind::AdapterSft && request.adapter_version_id.is_none()
+        {
+            return Err(ControlPlaneError::rejected(
+                "adapter_required",
+                "adapter_sft requires adapter_version_id",
+            ));
+        }
+        for dataset_id in &request.dataset_shard_ids {
+            if !self.dataset_exists(dataset_id)? {
+                return Err(ControlPlaneError::rejected(
+                    "dataset_missing",
+                    format!("dataset shard {} is not published", dataset_id),
+                ));
+            }
+        }
+        for replay_id in &request.replay_trace_ids {
+            if self.replay_trace(replay_id)?.is_none() {
+                return Err(ControlPlaneError::rejected(
+                    "replay_missing",
+                    format!("replay trace {} is not registered", replay_id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_network_exists(&self, network_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT network_id FROM networks WHERE network_id = ?1",
+                [network_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "network_missing",
+                format!("network {} not found", network_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_device_exists(&self, network_id: &str, device_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT device_id FROM devices WHERE network_id = ?1 AND device_id = ?2",
+                params![network_id, device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "device_missing",
+                format!("device {} not found in network {}", device_id, network_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_device_id_exists(&self, device_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT device_id FROM devices WHERE device_id = ?1",
+                [device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "device_missing",
+                format!("device {} is not registered", device_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_model_exists(&self, model_version_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT model_version_id FROM model_versions WHERE model_version_id = ?1",
+                [model_version_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::rejected(
+                "model_missing",
+                format!("model version {} is not published", model_version_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_adapter_exists(&self, adapter_version_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT adapter_version_id FROM adapter_versions WHERE adapter_version_id = ?1",
+                [adapter_version_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::rejected(
+                "adapter_missing",
+                format!("adapter version {} is not published", adapter_version_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_job_exists(&self, job_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT job_id FROM training_jobs WHERE job_id = ?1",
+                [job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "job_missing",
+                format!("job {} not found", job_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_work_session_exists(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT session_id FROM work_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "session_missing",
+                format!("work session {} not found", session_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_checkpoint_exists(&self, checkpoint_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_id FROM checkpoints WHERE checkpoint_id = ?1",
+                [checkpoint_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "checkpoint_missing",
+                format!("checkpoint {} not found", checkpoint_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_artifact_manifest_exists(&self, manifest_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT manifest_id FROM artifact_manifests WHERE manifest_id = ?1",
+                [manifest_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "artifact_manifest_missing",
+                format!("artifact manifest {} not found", manifest_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_artifact_exists(&self, artifact_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT artifact_id FROM artifact_manifests WHERE artifact_id = ?1 LIMIT 1",
+                [artifact_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "artifact_missing",
+                format!("artifact {} not found", artifact_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn dataset_exists(&self, dataset_shard_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT dataset_shard_id FROM dataset_shards WHERE dataset_shard_id = ?1",
+                [dataset_shard_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    fn network_connectivity_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<NetworkConnectivity> {
+        let payload: String = conn.query_row(
+            "SELECT connectivity_json FROM networks WHERE network_id = ?1",
+            [network_id],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&payload)?)
+    }
+
+    fn job_network_id_locked(&self, conn: &Connection, job_id: &str) -> Result<String> {
+        conn.query_row(
+            "SELECT network_id FROM training_jobs WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    fn insert_artifact_chunk_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+        chunk: &ArtifactChunkRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO artifact_chunks (
+                chunk_id, manifest_id, chunk_index, byte_offset, size_bytes,
+                checksum_algorithm, checksum_value
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chunk.chunk_id,
+                manifest_id,
+                chunk.chunk_index as i64,
+                chunk.byte_offset as i64,
+                chunk.size_bytes as i64,
+                serde_json::to_string(&chunk.checksum.algorithm)?,
+                chunk.checksum.value,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_artifact_tier_location_locked(
+        &self,
+        conn: &Connection,
+        tier_location: ArtifactTierLocationRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO artifact_tier_locations (
+                tier_location_id, manifest_id, tier, storage_uri, content_hash, size_bytes,
+                available, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                tier_location.tier_location_id,
+                tier_location.manifest_id,
+                serde_json::to_string(&tier_location.tier)?,
+                tier_location.storage_uri,
+                tier_location.content_hash,
+                tier_location.size_bytes as i64,
+                tier_location.available,
+                tier_location.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_checkpoint_publication_locked(
+        &self,
+        conn: &Connection,
+        publication: CheckpointPublicationRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO checkpoint_publications (
+                publication_id, checkpoint_id, device_id, network_id, status, publication_uri, publication_tier, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                publication.publication_id,
+                publication.checkpoint_id,
+                publication.device_id,
+                publication.network_id,
+                publication.status,
+                publication.publication_uri,
+                publication.publication_tier,
+                publication.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn checkpoint_publications_locked(
+        &self,
+        conn: &Connection,
+        checkpoint_id: &str,
+    ) -> Result<Vec<CheckpointPublicationRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT publication_id, checkpoint_id, device_id, network_id, status, publication_uri, publication_tier, created_at
+             FROM checkpoint_publications WHERE checkpoint_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([checkpoint_id], |row| {
+            Ok(CheckpointPublicationRecord {
+                publication_id: row.get(0)?,
+                checkpoint_id: row.get(1)?,
+                device_id: row.get(2)?,
+                network_id: row.get(3)?,
+                status: row.get(4)?,
+                publication_uri: row.get(5)?,
+                publication_tier: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn insert_artifact_lineage_locked(
+        &self,
+        conn: &Connection,
+        lineage: ArtifactLineageRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO artifact_lineage (
+                lineage_id, artifact_id, artifact_kind, parent_artifact_id,
+                source_job_id, source_kind, content_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                lineage.lineage_id,
+                lineage.artifact_id,
+                lineage.artifact_kind,
+                lineage.parent_artifact_id,
+                lineage.source_job_id,
+                lineage.source_kind,
+                lineage.content_hash,
+                lineage.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn artifact_lineage_locked(
+        &self,
+        conn: &Connection,
+        artifact_id: &str,
+    ) -> Result<Option<ArtifactLineageRecord>> {
+        conn.query_row(
+            "SELECT lineage_id, artifact_id, artifact_kind, parent_artifact_id,
+                    source_job_id, source_kind, content_hash, created_at
+             FROM artifact_lineage WHERE artifact_id = ?1",
+            [artifact_id],
+            |row| {
+                Ok(ArtifactLineageRecord {
+                    lineage_id: row.get(0)?,
+                    artifact_id: row.get(1)?,
+                    artifact_kind: row.get(2)?,
+                    parent_artifact_id: row.get(3)?,
+                    source_job_id: row.get(4)?,
+                    source_kind: row.get(5)?,
+                    content_hash: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn artifact_manifest_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+    ) -> Result<Option<ArtifactManifestRecord>> {
+        let row = conn.query_row(
+            "SELECT manifest_id, artifact_id, artifact_kind, artifact_format, job_id,
+                    workload_kind, role, model_version_id, adapter_version_id,
+                    created_by_device_id, size_bytes, chunk_size_bytes, checksum_algorithm,
+                    checksum_value, components_json, created_at
+             FROM artifact_manifests WHERE manifest_id = ?1",
+            [manifest_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, String>(15)?,
+                ))
+            },
+        )
+        .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let chunks = self.artifact_chunks_locked(conn, &row.0)?;
+        Ok(Some(ArtifactManifestRecord {
+            manifest_id: row.0,
+            artifact_id: row.1,
+            artifact_kind: parse_json_column(row.2)?,
+            format: parse_json_column(row.3)?,
+            job_id: row.4,
+            workload_kind: parse_json_column(row.5)?,
+            role: parse_json_column(row.6)?,
+            model_version_id: row.7,
+            adapter_version_id: row.8,
+            created_by_device_id: row.9,
+            size_bytes: row.10 as u64,
+            chunk_size_bytes: row.11 as u64,
+            checksum: zipml_shared::ArtifactChecksum {
+                algorithm: parse_json_column(row.12)?,
+                value: row.13,
+            },
+            components: parse_json_column(row.14)?,
+            chunks,
+            tiers: Vec::new(),
+            created_at: row.15,
+        }))
+    }
+
+    fn artifact_chunks_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+    ) -> Result<Vec<ArtifactChunkRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT chunk_id, chunk_index, byte_offset, size_bytes, checksum_algorithm,
+                    checksum_value
+             FROM artifact_chunks WHERE manifest_id = ?1 ORDER BY chunk_index ASC",
+        )?;
+        let rows = stmt.query_map([manifest_id], |row| {
+            Ok(ArtifactChunkRecord {
+                chunk_id: row.get(0)?,
+                chunk_index: row.get::<_, i64>(1)? as u32,
+                byte_offset: row.get::<_, i64>(2)? as u64,
+                size_bytes: row.get::<_, i64>(3)? as u64,
+                checksum: zipml_shared::ArtifactChecksum {
+                    algorithm: parse_json_column(row.get(4)?)?,
+                    value: row.get(5)?,
+                },
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn artifact_tier_locations_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+    ) -> Result<Vec<ArtifactTierLocationRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT tier_location_id, manifest_id, tier, storage_uri, content_hash,
+                    size_bytes, available, updated_at
+             FROM artifact_tier_locations WHERE manifest_id = ?1 ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([manifest_id], |row| {
+            Ok(ArtifactTierLocationRecord {
+                tier_location_id: row.get(0)?,
+                manifest_id: row.get(1)?,
+                tier: parse_json_column(row.get(2)?)?,
+                storage_uri: row.get(3)?,
+                content_hash: row.get(4)?,
+                size_bytes: row.get::<_, i64>(5)? as u64,
+                available: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn artifact_transfer_sessions_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+    ) -> Result<Vec<ArtifactTransferSessionRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT transfer_session_id, artifact_id, checkpoint_id, manifest_id, artifact_kind,
+                    direction, status, source_tier, target_tier, bytes_total,
+                    bytes_transferred, next_chunk_index, resumable, resume_token, started_at,
+                    updated_at, last_error
+             FROM artifact_transfer_sessions WHERE manifest_id = ?1 ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([manifest_id], |row| {
+            Ok(ArtifactTransferSessionRecord {
+                transfer_session_id: row.get(0)?,
+                artifact_id: row.get(1)?,
+                checkpoint_id: row.get(2)?,
+                manifest_id: row.get(3)?,
+                artifact_kind: parse_json_column(row.get(4)?)?,
+                direction: parse_json_column(row.get(5)?)?,
+                status: row.get(6)?,
+                source_tier: parse_json_column_opt(row.get(7)?)?,
+                target_tier: parse_json_column_opt(row.get(8)?)?,
+                bytes_total: row.get::<_, i64>(9)? as u64,
+                bytes_transferred: row.get::<_, i64>(10)? as u64,
+                next_chunk_index: row.get::<_, i64>(11)? as u32,
+                resumable: row.get(12)?,
+                resume_token: row.get(13)?,
+                started_at: row.get(14)?,
+                updated_at: row.get(15)?,
+                last_error: row.get(16)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn restore_operations_for_manifest_locked(
+        &self,
+        conn: &Connection,
+        manifest_id: &str,
+    ) -> Result<Vec<RestoreOperationRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT restore_operation_id, checkpoint_id, manifest_id, session_id, target_device_id,
+                    target_role, status, source_tier, bytes_total, bytes_restored,
+                    verified_chunk_count, require_integrity_verification, started_at,
+                    completed_at, last_error
+             FROM restore_operations WHERE manifest_id = ?1 ORDER BY started_at ASC",
+        )?;
+        let rows = stmt.query_map([manifest_id], |row| {
+            Ok(RestoreOperationRecord {
+                restore_operation_id: row.get(0)?,
+                checkpoint_id: row.get(1)?,
+                manifest_id: row.get(2)?,
+                session_id: row.get(3)?,
+                target_device_id: row.get(4)?,
+                target_role: parse_json_column(row.get(5)?)?,
+                status: row.get(6)?,
+                source_tier: parse_json_column(row.get(7)?)?,
+                bytes_total: row.get::<_, i64>(8)? as u64,
+                bytes_restored: row.get::<_, i64>(9)? as u64,
+                verified_chunk_count: row.get::<_, i64>(10)? as u32,
+                require_integrity_verification: row.get(11)?,
+                started_at: row.get(12)?,
+                completed_at: row.get(13)?,
+                last_error: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn restore_operations_for_checkpoint_locked(
+        &self,
+        conn: &Connection,
+        checkpoint_id: &str,
+    ) -> Result<Vec<RestoreOperationRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT restore_operation_id, checkpoint_id, manifest_id, session_id, target_device_id,
+                    target_role, status, source_tier, bytes_total, bytes_restored,
+                    verified_chunk_count, require_integrity_verification, started_at,
+                    completed_at, last_error
+             FROM restore_operations WHERE checkpoint_id = ?1 ORDER BY started_at ASC",
+        )?;
+        let rows = stmt.query_map([checkpoint_id], |row| {
+            Ok(RestoreOperationRecord {
+                restore_operation_id: row.get(0)?,
+                checkpoint_id: row.get(1)?,
+                manifest_id: row.get(2)?,
+                session_id: row.get(3)?,
+                target_device_id: row.get(4)?,
+                target_role: parse_json_column(row.get(5)?)?,
+                status: row.get(6)?,
+                source_tier: parse_json_column(row.get(7)?)?,
+                bytes_total: row.get::<_, i64>(8)? as u64,
+                bytes_restored: row.get::<_, i64>(9)? as u64,
+                verified_chunk_count: row.get::<_, i64>(10)? as u32,
+                require_integrity_verification: row.get(11)?,
+                started_at: row.get(12)?,
+                completed_at: row.get(13)?,
+                last_error: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn upsert_retention_policy_locked(
+        &self,
+        conn: &Connection,
+        policy: RetentionPolicyRecord,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO retention_policies (
+                policy_id, artifact_id, retention_class, keep_hot_until, keep_warm_until,
+                delete_after, pinned, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(policy_id) DO UPDATE SET
+                retention_class = excluded.retention_class,
+                keep_hot_until = excluded.keep_hot_until,
+                keep_warm_until = excluded.keep_warm_until,
+                delete_after = excluded.delete_after,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at",
+            params![
+                policy.policy_id,
+                policy.artifact_id,
+                serde_json::to_string(&policy.retention_class)?,
+                policy.keep_hot_until,
+                policy.keep_warm_until,
+                policy.delete_after,
+                policy.pinned,
+                policy.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn retention_policies_locked(
+        &self,
+        conn: &Connection,
+        artifact_id: &str,
+    ) -> Result<Vec<RetentionPolicyRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT policy_id, artifact_id, retention_class, keep_hot_until, keep_warm_until,
+                    delete_after, pinned, updated_at
+             FROM retention_policies WHERE artifact_id = ?1 ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([artifact_id], |row| {
+            Ok(RetentionPolicyRecord {
+                policy_id: row.get(0)?,
+                artifact_id: row.get(1)?,
+                retention_class: parse_json_column(row.get(2)?)?,
+                keep_hot_until: row.get(3)?,
+                keep_warm_until: row.get(4)?,
+                delete_after: row.get(5)?,
+                pinned: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn scheduler_events_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<Vec<SchedulerEventStatus>> {
+        let mut stmt = conn.prepare(
+            "SELECT event_id, network_id, job_id, session_id, event_kind, detail, created_at
+             FROM scheduler_events WHERE network_id = ?1 ORDER BY event_id ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(SchedulerEventStatus {
+                event_id: row.get(0)?,
+                network_id: row.get(1)?,
+                job_id: row.get(2)?,
+                session_id: row.get(3)?,
+                device_id: None,
+                segment_id: None,
+                group_id: None,
+                cohort_key: None,
+                event_kind: row.get(4)?,
+                queue_status: None,
+                detail: row.get(5)?,
+                lease_target_worker_count: None,
+                lease_target_batch_size: None,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn recovery_events_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<Vec<RecoveryEventStatus>> {
+        let mut stmt = conn.prepare(
+            "SELECT event_id, session_id, job_id, model_version_id, workload_kind, role,
+                    role_state, failure_kind, group_id, device_id, event_kind, reason,
+                    previous_status, new_status, segment_id, checkpoint_id, stale_work_action,
+                    retry_attempt, cooldown_until, observed_at
+             FROM recovery_events WHERE network_id = ?1 ORDER BY event_id ASC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok(RecoveryEventStatus {
+                event_id: row.get(0)?,
+                session_id: row.get(1)?,
+                job_id: row.get(2)?,
+                network_id: network_id.to_string(),
+                model_version_id: row.get(3)?,
+                workload_kind: parse_json_column::<WorkloadKind>(row.get(4)?)?,
+                role: parse_json_column::<RoleKind>(row.get(5)?)?,
+                role_state: parse_json_column::<RecoveryRoleState>(row.get(6)?)?,
+                failure_kind: parse_json_column::<RecoveryFailureKind>(row.get(7)?)?,
+                group_id: row.get(8)?,
+                device_id: row.get(9)?,
+                event_kind: row.get(10)?,
+                reason: row.get(11)?,
+                previous_status: row.get(12)?,
+                new_status: row.get(13)?,
+                segment_id: row.get(14)?,
+                checkpoint_id: row.get(15)?,
+                stale_work_action: parse_json_column_opt(row.get(16)?)?,
+                retry_attempt: row.get::<_, Option<i64>>(17)?.map(|value| value as u32),
+                cooldown_until: row.get(18)?,
+                observed_at: row.get(19)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn plan_failover_locked(
+        &self,
+        conn: &Connection,
+        event: &RecoveryEventRecord,
+    ) -> Result<FailoverDecision> {
+        let _session = self.work_session_locked(conn, &event.session_id)?.ok_or_else(|| {
+            ControlPlaneError::not_found(
+                "session_missing",
+                format!("work session {} not found", event.session_id),
+            )
+        })?;
+        let retry_attempt = self.recovery_attempt_count_locked(conn, &event.session_id, event.role)?
+            + 1;
+        let failover_config = FailoverConfig::default();
+        let cooldown_until = OffsetDateTime::now_utc()
+            .checked_add(Duration::seconds(i64::from(failover_config.cooldown_seconds)))
+            .unwrap_or_else(OffsetDateTime::now_utc)
+            .format(&Rfc3339)?;
+        let latest_checkpoint =
+            self.latest_checkpoint_for_session_locked(conn, &event.session_id)?;
+        let replacement_device = self.replacement_device_for_role_locked(
+            conn,
+            &event.network_id,
+            event.role,
+            event.device_id.as_deref(),
+        )?;
+        let (role_state, resume_mode) = recovery_mode_for(event.role, event.failure_kind);
+        let recovery_state = recovery_state_from_role_state(role_state);
+        let checkpoint_required = matches!(
+            resume_mode,
+            ResumeMode::RequiresCheckpointTransfer | ResumeMode::RequiresPartialReplay
+        );
+        let strategy = if let Some(device_id) = replacement_device.clone() {
+            RegroupStrategy::Replace {
+                lost_device_ids: event.device_id.clone().into_iter().collect(),
+                replacement_device_ids: vec![device_id.clone()],
+            }
+        } else if matches!(resume_mode, ResumeMode::Immediate) {
+            RegroupStrategy::Shrink {
+                removed_device_ids: event.device_id.clone().into_iter().collect(),
+            }
+        } else {
+            RegroupStrategy::Fail {
+                lost_device_ids: event.device_id.clone().into_iter().collect(),
+            }
+        };
+        let checkpoint_fallback_reason = checkpoint_required.then_some(match event.failure_kind {
+            RecoveryFailureKind::CheckpointWriteFailed => CheckpointFallbackReason::WriterLost,
+            RecoveryFailureKind::CheckpointRestoreFailed => {
+                CheckpointFallbackReason::RestoreCorruptionDetected
+            }
+            _ => CheckpointFallbackReason::LiveStateUnavailable,
+        });
+        let checkpoint_id = latest_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.checkpoint_id.clone());
+        let source_device_id = latest_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.custody_device_id.clone());
+        let pause_reason = format!(
+            "recovery handling for {:?} {:?}",
+            event.role, event.failure_kind
+        );
+
+        Ok(FailoverDecision {
+            workload_kind: event.workload_kind,
+            role: event.role,
+            failure_kind: event.failure_kind,
+            recovery_state,
+            role_state,
+            strategy,
+            recovery: RecoveryStateMachineStatus {
+                role: event.role,
+                state: role_state,
+                failure_kind: event.failure_kind,
+                lost_device_id: event.device_id.clone(),
+                checkpoint_id: checkpoint_id.clone(),
+            },
+            pause: PausePlan {
+                required: true,
+                session_status: Some("paused".to_string()),
+                work_queue_status: Some("recovery_blocked".to_string()),
+                clear_lease: true,
+                reason: Some(pause_reason.clone()),
+            },
+            resume: ResumePlan {
+                mode: resume_mode,
+                session_status: Some(match recovery_state {
+                    RecoveryState::Healthy => "healthy",
+                    RecoveryState::ResumeReady => "resume_ready",
+                    RecoveryState::Paused => "resume_ready",
+                    RecoveryState::Failed => "failed",
+                }
+                .to_string()),
+                work_queue_status: Some(match resume_mode {
+                    ResumeMode::RequiresPartialReplay => "requeued".to_string(),
+                    ResumeMode::RequiresCheckpointTransfer => "awaiting_checkpoint_restore".to_string(),
+                    ResumeMode::Immediate => "resume_ready".to_string(),
+                    ResumeMode::None => "unchanged".to_string(),
+                    ResumeMode::RequiresLiveStateTransfer => "awaiting_live_state".to_string(),
+                    ResumeMode::ManualIntervention => "manual_intervention".to_string(),
+                }),
+                next_state_owner_device_id: replacement_device.clone(),
+            },
+            stale_work: StaleWorkReclamationPlan {
+                actions: stale_work_actions_for(event.role, event.failure_kind),
+                lease_ids_to_clear: vec![format!("lease:{}", event.session_id)],
+                segment_ids_to_requeue: event.segment_id.clone().into_iter().collect(),
+                transfer_ids_to_abort: checkpoint_required
+                    .then(|| vec![format!("transfer:{}", event.session_id)])
+                    .unwrap_or_default(),
+            },
+            checkpoint_fallback: CheckpointFallbackPlan {
+                required: checkpoint_required,
+                checkpoint_id: checkpoint_id.clone(),
+                source_device_id,
+                target_device_id: replacement_device.clone(),
+                reason: checkpoint_fallback_reason,
+            },
+            telemetry: RecoveryTelemetry {
+                degraded: recovery_state != RecoveryState::Healthy,
+                operator_visible_reason: pause_reason.clone(),
+                retry: RecoveryRetryStatus {
+                    attempt: retry_attempt,
+                    max_attempts: failover_config.max_retry_attempts,
+                    next_retry_after_seconds: failover_config.retry_backoff_seconds,
+                    cooldown_until: Some(cooldown_until.clone()),
+                },
+                timeline: vec![zipml_shared::RecoveryTimelineEvent {
+                    sequence: retry_attempt,
+                    state: role_state,
+                    observed_at: event.observed_at.clone(),
+                    detail: pause_reason.clone(),
+                }],
+            },
+            updated_plan: None,
+            target_group_id: event.group_id.clone(),
+            target_segment_id: event.segment_id.clone(),
+            target_participant_device_ids: replacement_device.clone().into_iter().collect(),
+            transfer_source_device_id: event.device_id.clone(),
+            replica_updates: event
+                .device_id
+                .clone()
+                .into_iter()
+                .map(|device_id| DeviceStatusUpdate {
+                    device_id,
+                    status: "failed".to_string(),
+                    last_error: event.reason.clone(),
+                })
+                .collect(),
+            role_group_updates: replacement_device
+                .clone()
+                .into_iter()
+                .map(|device_id| DeviceStatusUpdate {
+                    device_id,
+                    status: "joining".to_string(),
+                    last_error: None,
+                })
+                .collect(),
+            reason: pause_reason,
+        })
+    }
+
+    fn work_session_locked(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Option<PersistedWorkSessionRecord>> {
+        conn.query_row(
+            "SELECT session_id, job_id, network_id, model_version_id, status, active_segment_id,
+                    state_owner_device_id, state_transfer_policy, state_sequence_position,
+                    last_error, updated_at
+             FROM work_sessions WHERE session_id = ?1",
+            [session_id],
+            |row| {
+                Ok(PersistedWorkSessionRecord {
+                    session_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    network_id: row.get(2)?,
+                    model_version_id: row.get(3)?,
+                    status: row.get(4)?,
+                    active_segment_id: row.get(5)?,
+                    state_owner_device_id: row.get(6)?,
+                    state_transfer_policy: row.get(7)?,
+                    state_sequence_position: row.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+                    last_error: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn latest_checkpoint_for_session_locked(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Option<CheckpointContext>> {
+        conn.query_row(
+            "SELECT checkpoint_id, custody_device_id, created_at
+             FROM checkpoints WHERE session_id = ?1
+             ORDER BY COALESCE(state_sequence_position, 0) DESC, created_at DESC
+             LIMIT 1",
+            [session_id],
+            |row| {
+                Ok(CheckpointContext {
+                    checkpoint_id: row.get(0)?,
+                    custody_device_id: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn replacement_device_for_role_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+        role: RoleKind,
+        exclude_device_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT device_id, status, supported_roles_json
+             FROM devices WHERE network_id = ?1 ORDER BY last_seen_at DESC",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                parse_json_column::<Vec<RoleKind>>(row.get(2)?)?,
+            ))
+        })?;
+        for row in rows {
+            let (device_id, status, roles) = row?;
+            if exclude_device_id == Some(device_id.as_str()) {
+                continue;
+            }
+            if roles.contains(&role) && matches!(status.as_str(), "ready" | "online") {
+                return Ok(Some(device_id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn recovery_attempt_count_locked(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+        role: RoleKind,
+    ) -> Result<u32> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM recovery_events WHERE session_id = ?1 AND role = ?2",
+            params![session_id, serde_json::to_string(&role)?],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
+    fn record_control_plane_event_locked(
+        &self,
+        conn: &Connection,
+        event: EventSeed<'_>,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO control_plane_events (
+                network_id, job_id, session_id, device_id, role, event_kind, detail, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                event.network_id,
+                event.job_id,
+                event.session_id,
+                event.device_id,
+                event
+                    .role
+                    .map(|value| serde_json::to_string(&value))
+                    .transpose()?,
+                event.event_kind,
+                event.detail,
+                now()?,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+struct EventSeed<'a> {
+    network_id: &'a str,
+    job_id: Option<&'a str>,
+    session_id: Option<&'a str>,
+    device_id: Option<&'a str>,
+    role: Option<RoleKind>,
+    event_kind: &'a str,
+    detail: &'a str,
+}
+
+struct CheckpointContext {
+    checkpoint_id: String,
+    custody_device_id: String,
+    #[allow(dead_code)]
+    created_at: String,
+}
+
+fn now() -> Result<String> {
+    Ok(OffsetDateTime::now_utc().format(&Rfc3339)?)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn parse_json_column<T: serde::de::DeserializeOwned>(payload: String) -> rusqlite::Result<T> {
+    serde_json::from_str(&payload).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn parse_json_column_opt<T: serde::de::DeserializeOwned>(
+    payload: Option<String>,
+) -> rusqlite::Result<Option<T>> {
+    payload.map(parse_json_column).transpose()
+}
+
+fn enum_json<T: serde::Serialize>(value: T) -> serde_json::Result<String> {
+    serde_json::to_string(&value)
+}
+
+fn parse_recovery_state(value: String) -> rusqlite::Result<RecoveryState> {
+    match value.as_str() {
+        "healthy" => Ok(RecoveryState::Healthy),
+        "resume_ready" => Ok(RecoveryState::ResumeReady),
+        "paused" => Ok(RecoveryState::Paused),
+        "failed" => Ok(RecoveryState::Failed),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid recovery state {}", value),
+            )),
+        )),
+    }
+}
+
+fn recovery_state_from_role_state(role_state: RecoveryRoleState) -> RecoveryState {
+    match role_state {
+        RecoveryRoleState::Healthy => RecoveryState::Healthy,
+        RecoveryRoleState::ResumeReady => RecoveryState::ResumeReady,
+        RecoveryRoleState::FailedTerminal => RecoveryState::Failed,
+        RecoveryRoleState::CoolingDown
+        | RecoveryRoleState::DetectingFailure
+        | RecoveryRoleState::Quarantined
+        | RecoveryRoleState::ReclaimingStaleWork
+        | RecoveryRoleState::AwaitingReplacement
+        | RecoveryRoleState::AwaitingLiveState
+        | RecoveryRoleState::AwaitingCheckpoint
+        | RecoveryRoleState::ReplayingPartialWork => RecoveryState::Paused,
+    }
+}
+
+fn format_recovery_state(state: RecoveryState) -> &'static str {
+    match state {
+        RecoveryState::Healthy => "healthy",
+        RecoveryState::ResumeReady => "resume_ready",
+        RecoveryState::Paused => "paused",
+        RecoveryState::Failed => "failed",
+    }
+}
+
+fn recovery_mode_for(
+    role: RoleKind,
+    failure_kind: RecoveryFailureKind,
+) -> (RecoveryRoleState, ResumeMode) {
+    match (role, failure_kind) {
+        (RoleKind::Actor, RecoveryFailureKind::HeartbeatLost)
+        | (RoleKind::Actor, RecoveryFailureKind::ProcessExit)
+        | (RoleKind::Actor, RecoveryFailureKind::LeaseExpired) => {
+            (RecoveryRoleState::ReplayingPartialWork, ResumeMode::RequiresPartialReplay)
+        }
+        (RoleKind::Verifier, RecoveryFailureKind::VerifierUnavailable) => {
+            (RecoveryRoleState::AwaitingReplacement, ResumeMode::Immediate)
+        }
+        (RoleKind::Environment, RecoveryFailureKind::EnvironmentUnavailable) => {
+            (RecoveryRoleState::CoolingDown, ResumeMode::Immediate)
+        }
+        (RoleKind::Learner, RecoveryFailureKind::RuntimeRestart)
+        | (RoleKind::Learner, RecoveryFailureKind::CheckpointWriteFailed)
+        | (RoleKind::Learner, RecoveryFailureKind::CheckpointRestoreFailed)
+        | (RoleKind::CheckpointStore, RecoveryFailureKind::CheckpointWriteFailed) => {
+            (
+                RecoveryRoleState::AwaitingCheckpoint,
+                ResumeMode::RequiresCheckpointTransfer,
+            )
+        }
+        (_, RecoveryFailureKind::StateTransferFailed) => {
+            (
+                RecoveryRoleState::AwaitingLiveState,
+                ResumeMode::RequiresLiveStateTransfer,
+            )
+        }
+        _ => (RecoveryRoleState::AwaitingReplacement, ResumeMode::Immediate),
+    }
+}
+
+fn stale_work_actions_for(
+    role: RoleKind,
+    failure_kind: RecoveryFailureKind,
+) -> Vec<StaleWorkAction> {
+    let mut actions = vec![StaleWorkAction::ReleaseLease, StaleWorkAction::RequeueSegment];
+    match role {
+        RoleKind::Actor => actions.push(StaleWorkAction::ReassignReplayShard),
+        RoleKind::Learner => actions.push(StaleWorkAction::ResetBatchWindow),
+        RoleKind::CheckpointStore => actions.push(StaleWorkAction::MarkCheckpointWriterLost),
+        RoleKind::Environment => actions.push(StaleWorkAction::RequeueSegment),
+        _ => {}
+    }
+    if matches!(failure_kind, RecoveryFailureKind::StateTransferFailed) {
+        actions.push(StaleWorkAction::InvalidatePendingTransfer);
+    }
+    actions
+}
+
+#[allow(dead_code)]
+fn _touch_connectivity_state(_: DeviceConnectivityState, _: WorkSessionStatus) {}

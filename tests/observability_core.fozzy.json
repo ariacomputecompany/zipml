@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "observability-core",
+  "steps": [
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "test -f crates/zipml-shared/src/observability.rs && test -f docs/runbooks/scheduler-stalls.md && test -f docs/runbooks/replay-pressure.md && test -f docs/runbooks/checkpoint-pressure.md && test -f docs/runbooks/provider-rejection.md && test -f docs/runbooks/recovery-churn.md && rg -q 'pub mod observability;' crates/zipml-shared/src/lib.rs && rg -q 'pub use observability::\\*;' crates/zipml-shared/src/lib.rs && rg -q 'canonical_observability_manifest' crates/zipml-shared/tests/contracts.rs && echo observability-core-ok"
+      ],
+      "exit_code": 0,
+      "stdout": "observability-core-ok\n",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "name": "observability-core-check",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "test -f crates/zipml-shared/src/observability.rs && test -f docs/runbooks/scheduler-stalls.md && test -f docs/runbooks/replay-pressure.md && test -f docs/runbooks/checkpoint-pressure.md && test -f docs/runbooks/provider-rejection.md && test -f docs/runbooks/recovery-churn.md && rg -q 'pub mod observability;' crates/zipml-shared/src/lib.rs && rg -q 'pub use observability::\\*;' crates/zipml-shared/src/lib.rs && rg -q 'canonical_observability_manifest' crates/zipml-shared/tests/contracts.rs && echo observability-core-ok"
+      ],
+      "expect_exit": 0,
+      "expect_stdout": "observability-core-ok\n"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "name": "environment-strict",
+  "steps": [
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-shared/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-env-fozzy-target",
+        "--test",
+        "contracts",
+        "environment_",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-shared/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-env-fozzy-target",
+        "--test",
+        "contracts",
+        "environment_",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

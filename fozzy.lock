@@ -1,0 +1,12 @@
+{
+  "dependencyGraphHash": "c223da614fc60a9f5b21cfd6ac9edb7f350b8c332b404e69836f1ae40823fc98",
+  "graph": {
+    "deps": [],
+    "package": {
+      "manifestHash": "060b995de322cc4e82f449e4f2c3661123341105521295ac502d526b06de2421",
+      "name": "zipml",
+      "version": "0.1.0"
+    }
+  },
+  "schemaVersion": "fozzylang.lock.v0"
+}

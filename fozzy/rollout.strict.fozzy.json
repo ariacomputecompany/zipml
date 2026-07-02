@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "name": "rollout-strict",
+  "steps": [
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-rollout-fozzy-target",
+        "--test",
+        "e2e",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/zipml-rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/zipml-rollout-fozzy-target",
+        "--test",
+        "e2e",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

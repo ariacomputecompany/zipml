@@ -1,0 +1,942 @@
+use zipml_control_plane::{
+    ArtifactRegistration, CheckpointCustodyRecord, CheckpointRegistration, ControlPlane,
+    ErrorCode, VersionPublicationKind, VersionPublicationRecord,
+};
+use zipml_shared::{
+    AdapterVersion, ArtifactChecksum, ArtifactChunkRecord, ArtifactCleanupRecord,
+    ArtifactFormat, ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
+    ArtifactTierLocationRecord, ArtifactTransferDirection, ArtifactTransferSessionRecord,
+    BackendContractDescriptor, CheckpointPublicationRecord, ConnectivityPath, ConnectivityStatus,
+    CreateNetworkRequest, DatasetShard, DeviceCapabilities, DeviceConnectivityState,
+    DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
+    ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest, IntegrityAlgorithm,
+    MemoryModel, ModelVersion, NetworkConnectivity, PersistedCheckpointRecord,
+    PersistedWorkSessionRecord, RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState,
+    RegisterDeviceRequest, ReplayTrace, RestoreOperationRecord, RestoreTargetKind,
+    RetentionClass, RetentionPolicyRecord, RoleKind, SchedulerEventRecord, SubmitWorkRequest,
+    Tier, TransportPolicy, WorkSchedulingPolicy, WorkloadKind,
+};
+
+fn sample_capabilities() -> DeviceCapabilities {
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    DeviceCapabilities {
+        tier: Tier::Tier3,
+        cpu_cores: 10,
+        ram_mb: 32768,
+        gpu_present: true,
+        gpu_vram_mb: Some(24576),
+        os: "macos".to_string(),
+        arch: "arm64".to_string(),
+        execution_providers: vec![ExecutionProviderInfo {
+            kind: ExecutionProviderKind::Metal,
+            available: true,
+            reason: None,
+            contract: contract.clone(),
+        }],
+        default_execution_provider: ExecutionProviderKind::Metal,
+        provider_contracts: vec![contract.clone()],
+        default_provider_contract_hash: contract.contract_hash,
+        memory_model: MemoryModel::UnifiedMemory,
+    }
+}
+
+fn sample_direct_candidate() -> DirectPeerCandidate {
+    DirectPeerCandidate {
+        endpoint: "/ip4/127.0.0.1/udp/4100/quic-v1".to_string(),
+        transport: DirectCandidateTransport::Quic,
+        scope: DirectCandidateScope::Private,
+        source: DirectCandidateSource::LocalListen,
+        priority: 1,
+        last_updated_ms: 1_720_000_000,
+    }
+}
+
+#[test]
+fn engineer_two_flow_is_durable_and_queryable() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "zipml-prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![
+                RoleKind::Learner,
+                RoleKind::Actor,
+                RoleKind::CheckpointStore,
+            ],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+
+    control_plane
+        .heartbeat(
+            "net-1",
+            "device-1",
+            HeartbeatRequest {
+                connectivity_state: DeviceConnectivityState {
+                    active_path: ConnectivityPath::Direct,
+                    active_endpoint: Some("/ip4/127.0.0.1/tcp/4100".to_string()),
+                    status: ConnectivityStatus::Connected,
+                },
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/4100".to_string()],
+                direct_candidates: vec![sample_direct_candidate()],
+            },
+        )
+        .expect("heartbeat");
+
+    control_plane
+        .publish_version(VersionPublicationRecord {
+            publication_id: "policy-pub-1".to_string(),
+            network_id: "net-1".to_string(),
+            publication_kind: VersionPublicationKind::Policy,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            published_by_device_id: "device-1".to_string(),
+            created_at: "2026-07-01T00:06:00Z".to_string(),
+        })
+        .expect("publish policy");
+
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "ready".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(32),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    control_plane
+        .register_replay_trace(ReplayTrace {
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 512,
+            token_count: 65_536,
+            storage_uri: "s3://zipml/replay/trace-1".to_string(),
+            content_hash: "trace-hash".to_string(),
+            created_at: "2026-07-01T00:10:00Z".to_string(),
+        })
+        .expect("register replay trace");
+
+    control_plane
+        .register_checkpoint(CheckpointRegistration {
+            checkpoint: PersistedCheckpointRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                job_id: "job-1".to_string(),
+                session_id: "session-1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                state_sequence_position: Some(32),
+                size_bytes: 8192,
+                content_hash: "ckpt-hash".to_string(),
+                storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
+                artifact_manifest_id: None,
+                storage_tier: Some("warm".to_string()),
+                checksum_algorithm: Some("sha256".to_string()),
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            custody: CheckpointCustodyRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                custody_device_id: "device-1".to_string(),
+                retention_class: "warm".to_string(),
+                retain_until: Some("2026-08-01T00:00:00Z".to_string()),
+                updated_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            lineage: Some(ArtifactLineageRecord {
+                lineage_id: "lineage-1".to_string(),
+                artifact_id: "ckpt-1".to_string(),
+                artifact_kind: "checkpoint".to_string(),
+                parent_artifact_id: Some("base-model".to_string()),
+                source_job_id: "job-1".to_string(),
+                source_kind: "adapter_sft".to_string(),
+                content_hash: "ckpt-hash".to_string(),
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            }),
+            publications: vec![CheckpointPublicationRecord {
+                publication_id: "pub-1".to_string(),
+                checkpoint_id: "ckpt-1".to_string(),
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                status: "published".to_string(),
+                publication_uri: Some("s3://zipml/public/ckpt-1".to_string()),
+                publication_tier: Some("warm".to_string()),
+                created_at: "2026-07-01T00:12:00Z".to_string(),
+            }],
+        })
+        .expect("register checkpoint");
+
+    control_plane
+        .record_scheduler_event(SchedulerEventRecord {
+            event_id: 0,
+            network_id: "net-1".to_string(),
+            job_id: Some("job-1".to_string()),
+            session_id: Some("session-1".to_string()),
+            event_kind: "job_queued".to_string(),
+            detail: Some("awaiting planner admission".to_string()),
+            created_at: "2026-07-01T00:13:00Z".to_string(),
+        })
+        .expect("scheduler event");
+
+    control_plane
+        .record_recovery_event(RecoveryEventRecord {
+            event_id: 0,
+            network_id: "net-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            role: RoleKind::Learner,
+            role_state: RecoveryRoleState::Healthy,
+            failure_kind: RecoveryFailureKind::OperatorPaused,
+            event_kind: "checkpoint_published".to_string(),
+            reason: Some("steady-state checkpoint".to_string()),
+            device_id: Some("device-1".to_string()),
+            group_id: Some("group-1".to_string()),
+            segment_id: Some("segment-1".to_string()),
+            checkpoint_id: Some("ckpt-1".to_string()),
+            stale_work_action: None,
+            retry_attempt: Some(0),
+            cooldown_until: None,
+            observed_at: "2026-07-01T00:14:00Z".to_string(),
+        })
+        .expect("recovery event");
+
+    assert_eq!(
+        control_plane
+            .pool_status("net-1")
+            .expect("pool")
+            .online_workers,
+        1
+    );
+    assert_eq!(
+        control_plane
+            .role_status("net-1", RoleKind::Learner)
+            .expect("role status")
+            .registered_workers,
+        1
+    );
+    assert_eq!(
+        control_plane
+            .planner_status("job-1")
+            .expect("planner status")
+            .planner_status,
+        "pending"
+    );
+    assert_eq!(
+        control_plane
+            .recovery_status("job-1")
+            .expect("recovery status")
+            .recovery_state,
+        zipml_shared::RecoveryState::Healthy
+    );
+    assert_eq!(
+        control_plane
+            .job_status("job-1")
+            .expect("job status")
+            .status,
+        "queued"
+    );
+    assert_eq!(
+        control_plane
+            .scheduler_status("net-1")
+            .expect("scheduler status")
+            .scheduler_events
+            .len(),
+        1
+    );
+    assert_eq!(
+        control_plane
+            .checkpoint_lineage("job-1")
+            .expect("checkpoint lineage")
+            .len(),
+        1
+    );
+    assert!(control_plane.event_history("net-1").expect("history").len() >= 5);
+    assert_eq!(
+        control_plane
+            .replay_trace("trace-1")
+            .expect("trace lookup")
+            .expect("trace present")
+            .token_count,
+        65_536
+    );
+}
+
+#[test]
+fn false_or_incomplete_submissions_are_rejected() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "zipml-prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: Vec::new(),
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner],
+            contributed_memory: None,
+        })
+        .expect("register device");
+
+    let error = control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-bad".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: Vec::new(),
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect_err("submission must reject");
+
+    assert_eq!(error.as_detail().code, ErrorCode::Rejected);
+}
+
+#[test]
+fn artifact_registry_tracks_manifest_transfer_restore_and_retention() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "zipml-prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+    for (device_id, peer_id) in [("device-1", "peer-1"), ("device-2", "peer-2")] {
+        control_plane
+            .register_device(RegisterDeviceRequest {
+                device_id: device_id.to_string(),
+                network_id: "net-1".to_string(),
+                name: format!("worker-{device_id}"),
+                public_key: vec![1, 2, 3, 4],
+                peer_id: peer_id.to_string(),
+                capabilities: sample_capabilities(),
+                supported_roles: vec![
+                    RoleKind::Learner,
+                    RoleKind::Actor,
+                    RoleKind::CheckpointStore,
+                ],
+                contributed_memory: Some(16 * 1024 * 1024 * 1024),
+            })
+            .expect("register device");
+    }
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "train-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 2048,
+            size_bytes: 32_768,
+            content_hash: "sha256:dataset-1".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:30Z".to_string(),
+        })
+        .expect("register dataset");
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "running".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(64),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert session");
+    control_plane
+        .register_checkpoint(CheckpointRegistration {
+            checkpoint: PersistedCheckpointRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                job_id: "job-1".to_string(),
+                session_id: "session-1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                state_sequence_position: Some(64),
+                size_bytes: 16_384,
+                content_hash: "sha256:ckpt-1".to_string(),
+                storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
+                artifact_manifest_id: Some("manifest-1".to_string()),
+                storage_tier: Some("warm".to_string()),
+                checksum_algorithm: Some("sha256".to_string()),
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            custody: CheckpointCustodyRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                custody_device_id: "device-1".to_string(),
+                retention_class: "published_version".to_string(),
+                retain_until: Some("2026-08-01T00:00:00Z".to_string()),
+                updated_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            lineage: Some(ArtifactLineageRecord {
+                lineage_id: "lineage-ckpt-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                artifact_kind: "model_checkpoint".to_string(),
+                parent_artifact_id: Some("base-model".to_string()),
+                source_job_id: "job-1".to_string(),
+                source_kind: "rl_learn".to_string(),
+                content_hash: "sha256:artifact-1".to_string(),
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            }),
+            publications: vec![CheckpointPublicationRecord {
+                publication_id: "ckpt-pub-1".to_string(),
+                checkpoint_id: "ckpt-1".to_string(),
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                status: "published".to_string(),
+                publication_uri: Some("s3://zipml/public/ckpt-1".to_string()),
+                publication_tier: Some("warm".to_string()),
+                created_at: "2026-07-01T00:12:00Z".to_string(),
+            }],
+        })
+        .expect("register checkpoint");
+
+    control_plane
+        .register_artifact(ArtifactRegistration {
+            manifest: ArtifactManifestRecord {
+                manifest_id: "manifest-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                artifact_kind: ArtifactKind::ModelCheckpoint,
+                format: ArtifactFormat::Safetensors,
+                job_id: "job-1".to_string(),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                created_by_device_id: "device-1".to_string(),
+                size_bytes: 16_384,
+                chunk_size_bytes: 4_096,
+                checksum: ArtifactChecksum {
+                    algorithm: IntegrityAlgorithm::Sha256,
+                    value: "sha256:artifact-1".to_string(),
+                },
+                components: Vec::new(),
+                chunks: vec![
+                    ArtifactChunkRecord {
+                        chunk_id: "chunk-1".to_string(),
+                        chunk_index: 0,
+                        byte_offset: 0,
+                        size_bytes: 4_096,
+                        checksum: ArtifactChecksum {
+                            algorithm: IntegrityAlgorithm::Sha256,
+                            value: "sha256:chunk-1".to_string(),
+                        },
+                    },
+                    ArtifactChunkRecord {
+                        chunk_id: "chunk-2".to_string(),
+                        chunk_index: 1,
+                        byte_offset: 4_096,
+                        size_bytes: 4_096,
+                        checksum: ArtifactChecksum {
+                            algorithm: IntegrityAlgorithm::Sha256,
+                            value: "sha256:chunk-2".to_string(),
+                        },
+                    },
+                ],
+                tiers: Vec::new(),
+                created_at: "2026-07-01T00:12:30Z".to_string(),
+            },
+            tier_locations: vec![
+                ArtifactTierLocationRecord {
+                    tier_location_id: "tier-hot-1".to_string(),
+                    manifest_id: "manifest-1".to_string(),
+                    tier: ArtifactTier::Hot,
+                    storage_uri: "file:///tmp/ckpt-1".to_string(),
+                    content_hash: "sha256:artifact-1".to_string(),
+                    size_bytes: 16_384,
+                    available: true,
+                    updated_at: "2026-07-01T00:12:31Z".to_string(),
+                },
+                ArtifactTierLocationRecord {
+                    tier_location_id: "tier-warm-1".to_string(),
+                    manifest_id: "manifest-1".to_string(),
+                    tier: ArtifactTier::Warm,
+                    storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
+                    content_hash: "sha256:artifact-1".to_string(),
+                    size_bytes: 16_384,
+                    available: true,
+                    updated_at: "2026-07-01T00:12:32Z".to_string(),
+                },
+            ],
+            lineage: Some(ArtifactLineageRecord {
+                lineage_id: "lineage-artifact-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                artifact_kind: "model_checkpoint".to_string(),
+                parent_artifact_id: Some("ckpt-0".to_string()),
+                source_job_id: "job-1".to_string(),
+                source_kind: "checkpoint_materialization".to_string(),
+                content_hash: "sha256:artifact-1".to_string(),
+                created_at: "2026-07-01T00:12:33Z".to_string(),
+            }),
+            retention_policies: vec![RetentionPolicyRecord {
+                policy_id: "ret-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                retention_class: RetentionClass::PublishedVersion,
+                keep_hot_until: Some("2026-07-02T00:00:00Z".to_string()),
+                keep_warm_until: Some("2026-07-09T00:00:00Z".to_string()),
+                delete_after: "2026-08-01T00:00:00Z".to_string(),
+                pinned: true,
+                updated_at: "2026-07-01T00:12:34Z".to_string(),
+            }],
+        })
+        .expect("register artifact");
+
+    control_plane
+        .upsert_artifact_transfer_session(ArtifactTransferSessionRecord {
+            transfer_session_id: "transfer-1".to_string(),
+            artifact_id: "artifact-1".to_string(),
+            checkpoint_id: Some("ckpt-1".to_string()),
+            manifest_id: "manifest-1".to_string(),
+            artifact_kind: ArtifactKind::ModelCheckpoint,
+            direction: ArtifactTransferDirection::Download,
+            status: "streaming".to_string(),
+            source_tier: Some(ArtifactTier::Warm),
+            target_tier: Some(ArtifactTier::Hot),
+            bytes_total: 16_384,
+            bytes_transferred: 8_192,
+            next_chunk_index: 2,
+            resumable: true,
+            resume_token: Some("resume-1".to_string()),
+            started_at: Some("2026-07-01T00:13:00Z".to_string()),
+            updated_at: "2026-07-01T00:13:30Z".to_string(),
+            last_error: None,
+        })
+        .expect("record transfer");
+
+    control_plane
+        .record_restore_operation(RestoreOperationRecord {
+            restore_operation_id: "restore-1".to_string(),
+            checkpoint_id: "ckpt-1".to_string(),
+            manifest_id: "manifest-1".to_string(),
+            session_id: Some("session-1".to_string()),
+            target_device_id: "device-2".to_string(),
+            target_role: RestoreTargetKind::Learner,
+            status: "verifying".to_string(),
+            source_tier: ArtifactTier::Warm,
+            bytes_total: 16_384,
+            bytes_restored: 12_288,
+            verified_chunk_count: 3,
+            require_integrity_verification: true,
+            started_at: "2026-07-01T00:14:00Z".to_string(),
+            completed_at: None,
+            last_error: None,
+        })
+        .expect("record restore");
+
+    control_plane
+        .upsert_retention_policy(RetentionPolicyRecord {
+            policy_id: "ret-2".to_string(),
+            artifact_id: "artifact-1".to_string(),
+            retention_class: RetentionClass::Audit,
+            keep_hot_until: None,
+            keep_warm_until: Some("2026-07-16T00:00:00Z".to_string()),
+            delete_after: "2026-09-01T00:00:00Z".to_string(),
+            pinned: false,
+            updated_at: "2026-07-01T00:14:30Z".to_string(),
+        })
+        .expect("upsert retention");
+
+    control_plane
+        .record_artifact_cleanup(ArtifactCleanupRecord {
+            cleanup_run_id: "cleanup-1".to_string(),
+            scope: "checkpoint-tiering".to_string(),
+            status: "complete".to_string(),
+            candidate_count: 3,
+            deleted_count: 1,
+            reclaimed_bytes: 4_096,
+            started_at: "2026-07-01T00:15:00Z".to_string(),
+            completed_at: Some("2026-07-01T00:16:00Z".to_string()),
+            last_error: None,
+        })
+        .expect("record cleanup");
+
+    let inventory = control_plane
+        .artifact_inventory("manifest-1")
+        .expect("artifact inventory query")
+        .expect("artifact inventory present");
+    let transfers = control_plane
+        .artifact_transfer_sessions("manifest-1")
+        .expect("transfer sessions");
+    let restores = control_plane
+        .restore_operations("ckpt-1")
+        .expect("restore operations");
+    let retentions = control_plane
+        .retention_policies("artifact-1")
+        .expect("retentions");
+    let cleanup_runs = control_plane
+        .artifact_cleanup_runs("checkpoint-tiering")
+        .expect("cleanup runs");
+
+    assert_eq!(inventory.manifest.artifact_id, "artifact-1");
+    assert_eq!(inventory.manifest.chunks.len(), 2);
+    assert_eq!(inventory.tier_locations.len(), 2);
+    assert_eq!(inventory.transfer_sessions.len(), 1);
+    assert_eq!(inventory.restore_operations.len(), 1);
+    assert_eq!(transfers[0].bytes_transferred, 8_192);
+    assert_eq!(restores[0].verified_chunk_count, 3);
+    assert_eq!(retentions.len(), 2);
+    assert!(retentions.iter().any(|policy| policy.pinned));
+    assert_eq!(cleanup_runs[0].deleted_count, 1);
+}
+
+#[test]
+fn role_loss_generates_failover_decision_and_updates_recovery_status() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "zipml-prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "train-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 2048,
+            size_bytes: 32_768,
+            content_hash: "sha256:dataset-1".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register primary learner");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-2".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-2".to_string(),
+            public_key: vec![5, 6, 7, 8],
+            peer_id: "peer-2".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register replacement learner");
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "running".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(128),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert session");
+    control_plane
+        .register_checkpoint(CheckpointRegistration {
+            checkpoint: PersistedCheckpointRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                job_id: "job-1".to_string(),
+                session_id: "session-1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                state_sequence_position: Some(128),
+                size_bytes: 16_384,
+                content_hash: "sha256:ckpt-1".to_string(),
+                storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
+                artifact_manifest_id: Some("manifest-1".to_string()),
+                storage_tier: Some("warm".to_string()),
+                checksum_algorithm: Some("sha256".to_string()),
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            custody: CheckpointCustodyRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                custody_device_id: "device-1".to_string(),
+                retention_class: "published_version".to_string(),
+                retain_until: Some("2026-08-01T00:00:00Z".to_string()),
+                updated_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            lineage: None,
+            publications: Vec::new(),
+        })
+        .expect("register checkpoint");
+
+    let decision = control_plane
+        .handle_role_loss(RecoveryEventRecord {
+            event_id: 0,
+            network_id: "net-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            role: RoleKind::Learner,
+            role_state: RecoveryRoleState::DetectingFailure,
+            failure_kind: RecoveryFailureKind::RuntimeRestart,
+            group_id: Some("group-1".to_string()),
+            device_id: Some("device-1".to_string()),
+            event_kind: "role_loss_detected".to_string(),
+            reason: Some("learner restarted unexpectedly".to_string()),
+            segment_id: Some("segment-1".to_string()),
+            checkpoint_id: None,
+            stale_work_action: None,
+            retry_attempt: None,
+            cooldown_until: None,
+            observed_at: "2026-07-01T00:12:00Z".to_string(),
+        })
+        .expect("plan failover");
+
+    assert_eq!(decision.role_state, RecoveryRoleState::AwaitingCheckpoint);
+    assert_eq!(
+        decision.resume.mode,
+        zipml_shared::ResumeMode::RequiresCheckpointTransfer
+    );
+    assert_eq!(
+        decision.resume.next_state_owner_device_id.as_deref(),
+        Some("device-2")
+    );
+    assert_eq!(
+        decision.checkpoint_fallback.checkpoint_id.as_deref(),
+        Some("ckpt-1")
+    );
+    assert!(matches!(decision.strategy, zipml_shared::RegroupStrategy::Replace { .. }));
+
+    let recovery = control_plane
+        .recovery_status("job-1")
+        .expect("recovery status after failover");
+    assert_eq!(recovery.recovery_state, zipml_shared::RecoveryState::Paused);
+
+    let scheduler = control_plane
+        .scheduler_status("net-1")
+        .expect("scheduler status with recovery event");
+    let event = scheduler
+        .recovery_events
+        .last()
+        .expect("recovery event present");
+    assert_eq!(event.role_state, RecoveryRoleState::AwaitingCheckpoint);
+    assert_eq!(event.checkpoint_id.as_deref(), Some("ckpt-1"));
+    assert_eq!(event.retry_attempt, Some(1));
+}

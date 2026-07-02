@@ -1,0 +1,779 @@
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+use serde::{Deserialize, Serialize};
+use zipml_shared::{
+    ActorLifecycleState, ActorMode, FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode,
+    RewardAttachment, RoleKind, RolloutPrompt, RolloutRecoveryPoint, RolloutSampleTrace,
+    RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope, VerifierAttachment,
+};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionDisposition {
+    Completed,
+    InterruptedForRecovery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolloutError {
+    UnsupportedActorMode {
+        actor_device_id: String,
+        actor_mode: ActorMode,
+        shard_mode: ActorMode,
+    },
+    PolicyNotActivated {
+        actor_device_id: String,
+        required_policy_sequence: u64,
+    },
+    StalePolicy {
+        actor_device_id: String,
+        active_policy_sequence: u64,
+        required_policy_sequence: u64,
+    },
+    VersionSkew {
+        actor_device_id: String,
+        active_policy_sequence: u64,
+        shard_policy_sequence: u64,
+    },
+    PolicyMismatchOnRecovery {
+        rollout_shard_id: String,
+        recovery_policy_sequence: u64,
+        shard_policy_sequence: u64,
+    },
+    ActorDeviceMismatch {
+        runtime_actor_device_id: String,
+        shard_actor_device_id: String,
+    },
+    MissingRewardVersion {
+        rollout_shard_id: String,
+    },
+    MissingVerifierVersion {
+        rollout_shard_id: String,
+    },
+    UnknownActor {
+        actor_device_id: String,
+    },
+    UnsupportedFailoverRole {
+        role: RoleKind,
+    },
+    MissingRecoveryPoint {
+        rollout_shard_id: String,
+    },
+    MissingReplacementActor {
+        role: RoleKind,
+    },
+    UnsupportedResumeMode {
+        role: RoleKind,
+        resume_mode: ResumeMode,
+    },
+}
+
+impl fmt::Display for RolloutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedActorMode {
+                actor_device_id,
+                actor_mode,
+                shard_mode,
+            } => write!(
+                f,
+                "actor {} in mode {:?} cannot execute shard mode {:?}",
+                actor_device_id, actor_mode, shard_mode
+            ),
+            Self::PolicyNotActivated {
+                actor_device_id,
+                required_policy_sequence,
+            } => write!(
+                f,
+                "actor {} has not activated required policy sequence {}",
+                actor_device_id, required_policy_sequence
+            ),
+            Self::StalePolicy {
+                actor_device_id,
+                active_policy_sequence,
+                required_policy_sequence,
+            } => write!(
+                f,
+                "actor {} is stale at policy sequence {} and requires {}",
+                actor_device_id, active_policy_sequence, required_policy_sequence
+            ),
+            Self::VersionSkew {
+                actor_device_id,
+                active_policy_sequence,
+                shard_policy_sequence,
+            } => write!(
+                f,
+                "actor {} is ahead at policy sequence {} for shard sequence {}",
+                actor_device_id, active_policy_sequence, shard_policy_sequence
+            ),
+            Self::PolicyMismatchOnRecovery {
+                rollout_shard_id,
+                recovery_policy_sequence,
+                shard_policy_sequence,
+            } => write!(
+                f,
+                "recovery point for shard {} used policy {} but shard requires {}",
+                rollout_shard_id, recovery_policy_sequence, shard_policy_sequence
+            ),
+            Self::ActorDeviceMismatch {
+                runtime_actor_device_id,
+                shard_actor_device_id,
+            } => write!(
+                f,
+                "runtime actor {} cannot execute shard assigned to {}",
+                runtime_actor_device_id, shard_actor_device_id
+            ),
+            Self::MissingRewardVersion { rollout_shard_id } => {
+                write!(
+                    f,
+                    "rollout shard {} is missing reward version",
+                    rollout_shard_id
+                )
+            }
+            Self::MissingVerifierVersion { rollout_shard_id } => {
+                write!(
+                    f,
+                    "rollout shard {} is missing verifier version",
+                    rollout_shard_id
+                )
+            }
+            Self::UnknownActor { actor_device_id } => {
+                write!(f, "unknown actor {}", actor_device_id)
+            }
+            Self::UnsupportedFailoverRole { role } => {
+                write!(f, "rollout failover does not support runtime role {:?}", role)
+            }
+            Self::MissingRecoveryPoint { rollout_shard_id } => write!(
+                f,
+                "rollout shard {} cannot resume without a recovery point",
+                rollout_shard_id
+            ),
+            Self::MissingReplacementActor { role } => {
+                write!(f, "missing replacement actor for failover role {:?}", role)
+            }
+            Self::UnsupportedResumeMode { role, resume_mode } => write!(
+                f,
+                "unsupported resume mode {:?} for rollout failover role {:?}",
+                resume_mode, role
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RolloutError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchExecutionPolicy {
+    pub max_batch_size: usize,
+    pub slow_verifier_threshold_ms: u64,
+}
+
+impl Default for BatchExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            max_batch_size: 4,
+            slow_verifier_threshold_ms: 250,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActorRuntimeConfig {
+    pub actor_device_id: String,
+    pub actor_mode: ActorMode,
+    pub tokens_per_second: u32,
+    pub fixed_overhead_ms_per_batch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RewardResult {
+    pub prompt_id: String,
+    pub score_micros: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifierResult {
+    pub prompt_id: String,
+    pub verdict: String,
+}
+
+pub trait RewardModelClient {
+    fn score_batch(
+        &self,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<RewardResult>, u64), RolloutError>;
+}
+
+pub trait VerifierClient {
+    fn verify_batch(
+        &self,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<VerifierResult>, u64), RolloutError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionControl {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_batches: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutExecutionOutcome {
+    pub disposition: ExecutionDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_trace: Option<ReplayTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_envelope: Option<RolloutTraceEnvelope>,
+    pub recovery_point: RolloutRecoveryPoint,
+    pub telemetry: RolloutTelemetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoordinatorTelemetry {
+    pub actor_count: u32,
+    pub shard_count: u32,
+    pub total_samples: u64,
+    pub total_tokens: u64,
+    pub total_batches: u32,
+    pub total_wall_time_ms: u64,
+    pub aggregate_samples_per_second_micros: u64,
+    pub aggregate_tokens_per_second_micros: u64,
+    #[serde(default)]
+    pub per_actor: Vec<RolloutTelemetry>,
+}
+
+pub struct ActorRuntime {
+    config: ActorRuntimeConfig,
+    lifecycle_state: ActorLifecycleState,
+    active_policy: Option<PolicyPublication>,
+    last_error: Option<String>,
+}
+
+impl ActorRuntime {
+    pub fn new(config: ActorRuntimeConfig) -> Self {
+        Self {
+            config,
+            lifecycle_state: ActorLifecycleState::Registering,
+            active_policy: None,
+            last_error: None,
+        }
+    }
+
+    pub fn activate_policy(&mut self, publication: PolicyPublication) {
+        self.lifecycle_state = ActorLifecycleState::ActivatingPolicy;
+        self.active_policy = Some(publication);
+        self.last_error = None;
+        self.lifecycle_state = ActorLifecycleState::Ready;
+    }
+
+    pub fn mark_failed(&mut self, error: impl Into<String>) {
+        self.last_error = Some(error.into());
+        self.lifecycle_state = ActorLifecycleState::Failed;
+    }
+
+    pub fn recover(&mut self) {
+        self.lifecycle_state = ActorLifecycleState::Recovering;
+        self.lifecycle_state = if self.active_policy.is_some() {
+            ActorLifecycleState::Ready
+        } else {
+            ActorLifecycleState::WaitingForPolicy
+        };
+        if self.active_policy.is_some() {
+            self.last_error = None;
+        }
+    }
+
+    fn validate_execution(
+        &self,
+        shard: &RolloutShardSpec,
+        recovery_point: Option<&RolloutRecoveryPoint>,
+    ) -> Result<(), RolloutError> {
+        if shard.actor_device_id != self.config.actor_device_id {
+            return Err(RolloutError::ActorDeviceMismatch {
+                runtime_actor_device_id: self.config.actor_device_id.clone(),
+                shard_actor_device_id: shard.actor_device_id.clone(),
+            });
+        }
+
+        if self.config.actor_mode == ActorMode::EvaluationOnly
+            && shard.actor_mode != ActorMode::EvaluationOnly
+        {
+            return Err(RolloutError::UnsupportedActorMode {
+                actor_device_id: self.config.actor_device_id.clone(),
+                actor_mode: self.config.actor_mode,
+                shard_mode: shard.actor_mode,
+            });
+        }
+
+        let active_policy =
+            self.active_policy
+                .as_ref()
+                .ok_or_else(|| RolloutError::PolicyNotActivated {
+                    actor_device_id: self.config.actor_device_id.clone(),
+                    required_policy_sequence: shard.policy.policy_sequence,
+                })?;
+
+        if active_policy.policy_sequence < shard.policy.policy_sequence {
+            return Err(RolloutError::StalePolicy {
+                actor_device_id: self.config.actor_device_id.clone(),
+                active_policy_sequence: active_policy.policy_sequence,
+                required_policy_sequence: shard.policy.policy_sequence,
+            });
+        }
+
+        if active_policy.policy_sequence > shard.policy.policy_sequence {
+            return Err(RolloutError::VersionSkew {
+                actor_device_id: self.config.actor_device_id.clone(),
+                active_policy_sequence: active_policy.policy_sequence,
+                shard_policy_sequence: shard.policy.policy_sequence,
+            });
+        }
+
+        if let Some(recovery_point) = recovery_point {
+            if recovery_point.policy_sequence != shard.policy.policy_sequence {
+                return Err(RolloutError::PolicyMismatchOnRecovery {
+                    rollout_shard_id: shard.rollout_shard_id.clone(),
+                    recovery_policy_sequence: recovery_point.policy_sequence,
+                    shard_policy_sequence: shard.policy.policy_sequence,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn execute_shard(
+        &mut self,
+        shard: &RolloutShardSpec,
+        reward_model: Option<&dyn RewardModelClient>,
+        verifier: Option<&dyn VerifierClient>,
+        recovery_point: Option<&RolloutRecoveryPoint>,
+        batch_policy: &BatchExecutionPolicy,
+        execution_control: &ExecutionControl,
+    ) -> Result<RolloutExecutionOutcome, RolloutError> {
+        self.validate_execution(shard, recovery_point)?;
+        self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
+
+        let completed_ids: BTreeSet<String> = recovery_point
+            .map(|point| point.completed_prompt_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut prompts: Vec<RolloutPrompt> = shard
+            .prompts
+            .iter()
+            .filter(|prompt| !completed_ids.contains(&prompt.prompt_id))
+            .cloned()
+            .collect();
+
+        let mut batch_count = 0_u32;
+        let mut sample_count = recovery_point
+            .map(|point| point.emitted_sample_count as u32)
+            .unwrap_or(0);
+        let mut token_count = 0_u64;
+        let mut actor_compute_ms = 0_u64;
+        let mut reward_latency_ms = 0_u64;
+        let mut verifier_latency_ms = 0_u64;
+        let mut slow_verifier_batches = 0_u32;
+        let mut samples = recovery_point
+            .map(|point| point.completed_samples.clone())
+            .unwrap_or_default();
+        let mut completed_prompt_ids = recovery_point
+            .map(|point| point.completed_prompt_ids.clone())
+            .unwrap_or_default();
+
+        let max_batches = execution_control.max_batches.unwrap_or(usize::MAX);
+
+        while !prompts.is_empty() && (batch_count as usize) < max_batches {
+            let take = prompts.len().min(batch_policy.max_batch_size);
+            let batch: Vec<RolloutPrompt> = prompts.drain(..take).collect();
+            batch_count += 1;
+
+            let batch_tokens: u64 = batch
+                .iter()
+                .map(|prompt| u64::from(prompt.input_token_count + prompt.max_output_tokens))
+                .sum();
+            token_count += batch_tokens;
+            actor_compute_ms += self.config.fixed_overhead_ms_per_batch
+                + ceil_div(
+                    batch_tokens * 1_000,
+                    u64::from(self.config.tokens_per_second),
+                );
+
+            let reward_results = if let Some(reward_model) = reward_model {
+                let (results, latency_ms) = reward_model.score_batch(shard, &batch)?;
+                reward_latency_ms += latency_ms;
+                results
+            } else {
+                Vec::new()
+            };
+            let reward_by_prompt: BTreeMap<_, _> = reward_results
+                .into_iter()
+                .map(|result| (result.prompt_id.clone(), result))
+                .collect();
+
+            let verifier_results = if let Some(verifier) = verifier {
+                self.lifecycle_state = ActorLifecycleState::WaitingForVerifier;
+                let (results, latency_ms) = verifier.verify_batch(shard, &batch)?;
+                verifier_latency_ms += latency_ms;
+                if latency_ms >= batch_policy.slow_verifier_threshold_ms {
+                    slow_verifier_batches += 1;
+                }
+                results
+            } else {
+                Vec::new()
+            };
+            let verifier_by_prompt: BTreeMap<_, _> = verifier_results
+                .into_iter()
+                .map(|result| (result.prompt_id.clone(), result))
+                .collect();
+            if verifier.is_some() {
+                self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
+            }
+
+            for prompt in batch {
+                let reward = if reward_model.is_some() {
+                    let result = reward_by_prompt
+                        .get(&prompt.prompt_id)
+                        .expect("reward result should exist for every prompt");
+                    Some(RewardAttachment {
+                        reward_model_version_id: shard.reward_model_version_id.clone().ok_or_else(
+                            || RolloutError::MissingRewardVersion {
+                                rollout_shard_id: shard.rollout_shard_id.clone(),
+                            },
+                        )?,
+                        score_micros: result.score_micros,
+                        latency_ms: reward_latency_ms,
+                    })
+                } else {
+                    None
+                };
+
+                let verifier = if verifier.is_some() {
+                    let result = verifier_by_prompt
+                        .get(&prompt.prompt_id)
+                        .expect("verifier result should exist for every prompt");
+                    Some(VerifierAttachment {
+                        verifier_model_version_id: shard
+                            .verifier_model_version_id
+                            .clone()
+                            .ok_or_else(|| RolloutError::MissingVerifierVersion {
+                                rollout_shard_id: shard.rollout_shard_id.clone(),
+                            })?,
+                        verdict: result.verdict.clone(),
+                        latency_ms: verifier_latency_ms,
+                    })
+                } else {
+                    None
+                };
+
+                samples.push(RolloutSampleTrace {
+                    prompt_id: prompt.prompt_id.clone(),
+                    input_token_count: prompt.input_token_count,
+                    output_token_count: prompt.max_output_tokens,
+                    total_token_count: prompt.input_token_count + prompt.max_output_tokens,
+                    completion_text: format!(
+                        "policy:{} prompt:{} output:{}",
+                        shard.policy.policy_sequence, prompt.prompt_id, prompt.max_output_tokens
+                    ),
+                    actor_model_version_id: shard.policy.model_version_id.clone(),
+                    policy_sequence: shard.policy.policy_sequence,
+                    reference_model_version_id: shard.reference_model_version_id.clone(),
+                    reward,
+                    verifier,
+                });
+                completed_prompt_ids.push(prompt.prompt_id);
+                sample_count += 1;
+            }
+        }
+
+        let wall_time_ms = actor_compute_ms + reward_latency_ms + verifier_latency_ms;
+        let telemetry = RolloutTelemetry {
+            actor_device_id: self.config.actor_device_id.clone(),
+            rollout_shard_id: shard.rollout_shard_id.clone(),
+            batch_count,
+            sample_count,
+            token_count,
+            actor_compute_ms,
+            reward_latency_ms,
+            verifier_latency_ms,
+            wall_time_ms,
+            samples_per_second_micros: rate_micros(u64::from(sample_count), wall_time_ms),
+            tokens_per_second_micros: rate_micros(token_count, wall_time_ms),
+            stale_policy_events: 0,
+            version_skew_events: 0,
+            slow_verifier_batches,
+        };
+
+        let recovery_point = RolloutRecoveryPoint {
+            rollout_shard_id: shard.rollout_shard_id.clone(),
+            policy_sequence: shard.policy.policy_sequence,
+            completed_prompt_ids,
+            completed_samples: samples.clone(),
+            emitted_sample_count: u64::from(sample_count),
+            updated_at: shard
+                .policy
+                .activated_at
+                .clone()
+                .unwrap_or_else(|| shard.policy.created_at.clone()),
+        };
+
+        if recovery_point.completed_prompt_ids.len() < shard.prompts.len() {
+            self.lifecycle_state = ActorLifecycleState::Ready;
+            return Ok(RolloutExecutionOutcome {
+                disposition: ExecutionDisposition::InterruptedForRecovery,
+                replay_trace: None,
+                trace_envelope: None,
+                recovery_point,
+                telemetry,
+            });
+        }
+
+        self.lifecycle_state = ActorLifecycleState::EmittingTrace;
+        let trace_envelope = build_trace_envelope(
+            &self.config.actor_device_id,
+            shard,
+            samples,
+            token_count,
+            sample_count,
+        );
+        let replay_trace = build_replay_trace(&trace_envelope);
+        self.lifecycle_state = ActorLifecycleState::Ready;
+
+        Ok(RolloutExecutionOutcome {
+            disposition: ExecutionDisposition::Completed,
+            replay_trace: Some(replay_trace),
+            trace_envelope: Some(trace_envelope),
+            recovery_point,
+            telemetry,
+        })
+    }
+}
+
+pub struct DistributedRolloutCoordinator {
+    actors: BTreeMap<String, ActorRuntime>,
+}
+
+impl DistributedRolloutCoordinator {
+    pub fn new(actors: Vec<ActorRuntime>) -> Self {
+        let actors = actors
+            .into_iter()
+            .map(|actor| (actor.config.actor_device_id.clone(), actor))
+            .collect();
+        Self { actors }
+    }
+
+    pub fn activate_policy_all(&mut self, publication: PolicyPublication) {
+        for actor in self.actors.values_mut() {
+            actor.activate_policy(publication.clone());
+        }
+    }
+
+    pub fn execute_assignments(
+        &mut self,
+        assignments: &[ActorAssignment<'_>],
+        reward_model: Option<&dyn RewardModelClient>,
+        verifier: Option<&dyn VerifierClient>,
+        batch_policy: &BatchExecutionPolicy,
+    ) -> Result<CoordinatorTelemetry, RolloutError> {
+        let mut total_samples = 0_u64;
+        let mut total_tokens = 0_u64;
+        let mut total_batches = 0_u32;
+        let mut total_wall_time_ms = 0_u64;
+        let mut per_actor = Vec::new();
+
+        for assignment in assignments {
+            let actor = self
+                .actors
+                .get_mut(assignment.actor_device_id)
+                .ok_or_else(|| RolloutError::UnknownActor {
+                    actor_device_id: assignment.actor_device_id.to_string(),
+                })?;
+            let outcome = actor.execute_shard(
+                assignment.shard,
+                reward_model,
+                verifier,
+                assignment.recovery_point,
+                batch_policy,
+                &ExecutionControl { max_batches: None },
+            )?;
+            total_samples += u64::from(outcome.telemetry.sample_count);
+            total_tokens += outcome.telemetry.token_count;
+            total_batches += outcome.telemetry.batch_count;
+            total_wall_time_ms += outcome.telemetry.wall_time_ms;
+            per_actor.push(outcome.telemetry);
+        }
+
+        Ok(CoordinatorTelemetry {
+            actor_count: self.actors.len() as u32,
+            shard_count: assignments.len() as u32,
+            total_samples,
+            total_tokens,
+            total_batches,
+            total_wall_time_ms,
+            aggregate_samples_per_second_micros: rate_micros(total_samples, total_wall_time_ms),
+            aggregate_tokens_per_second_micros: rate_micros(total_tokens, total_wall_time_ms),
+            per_actor,
+        })
+    }
+
+    pub fn resume_assignment_with_failover(
+        &mut self,
+        assignment: FailoverAssignment<'_>,
+        reward_model: Option<&dyn RewardModelClient>,
+        verifier: Option<&dyn VerifierClient>,
+        batch_policy: &BatchExecutionPolicy,
+    ) -> Result<RolloutExecutionOutcome, RolloutError> {
+        match assignment.decision.role {
+            RoleKind::Actor | RoleKind::Verifier => {}
+            other => return Err(RolloutError::UnsupportedFailoverRole { role: other }),
+        }
+
+        let target_actor_device_id = assignment
+            .decision
+            .resume
+            .next_state_owner_device_id
+            .as_deref()
+            .or_else(|| {
+                assignment
+                    .decision
+                    .target_participant_device_ids
+                    .first()
+                    .map(String::as_str)
+            })
+            .ok_or(RolloutError::MissingReplacementActor {
+                role: assignment.decision.role,
+            })?;
+
+        let actor = self
+            .actors
+            .get_mut(target_actor_device_id)
+            .ok_or_else(|| RolloutError::UnknownActor {
+                actor_device_id: target_actor_device_id.to_string(),
+            })?;
+        actor.recover();
+
+        let mut resumed_shard = assignment.shard.clone();
+        resumed_shard.actor_device_id = target_actor_device_id.to_string();
+
+        match (assignment.decision.role, assignment.decision.resume.mode) {
+            (RoleKind::Actor, ResumeMode::RequiresPartialReplay)
+            | (RoleKind::Actor, ResumeMode::Immediate)
+            | (RoleKind::Verifier, ResumeMode::Immediate)
+            | (RoleKind::Verifier, ResumeMode::RequiresPartialReplay) => actor.execute_shard(
+                &resumed_shard,
+                reward_model,
+                verifier,
+                Some(assignment.recovery_point),
+                batch_policy,
+                &ExecutionControl { max_batches: None },
+            ),
+            (_, other) => Err(RolloutError::UnsupportedResumeMode {
+                role: assignment.decision.role,
+                resume_mode: other,
+            }),
+        }
+    }
+}
+
+pub struct ActorAssignment<'a> {
+    pub actor_device_id: &'a str,
+    pub shard: &'a RolloutShardSpec,
+    pub recovery_point: Option<&'a RolloutRecoveryPoint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailoverAssignment<'a> {
+    pub shard: &'a RolloutShardSpec,
+    pub recovery_point: &'a RolloutRecoveryPoint,
+    pub decision: &'a FailoverDecision,
+}
+
+fn build_trace_envelope(
+    actor_device_id: &str,
+    shard: &RolloutShardSpec,
+    samples: Vec<RolloutSampleTrace>,
+    token_count: u64,
+    sample_count: u32,
+) -> RolloutTraceEnvelope {
+    let replay_trace_id = format!(
+        "trace-{}-{}-{}",
+        shard.rollout_session_id, shard.rollout_shard_id, shard.policy.policy_sequence
+    );
+    RolloutTraceEnvelope {
+        replay_trace_id,
+        rollout_shard_id: shard.rollout_shard_id.clone(),
+        job_id: shard.job_id.clone(),
+        rollout_session_id: shard.rollout_session_id.clone(),
+        actor_device_id: actor_device_id.to_string(),
+        actor_mode: shard.actor_mode,
+        actor_model_version_id: shard.policy.model_version_id.clone(),
+        policy_sequence: shard.policy.policy_sequence,
+        reference_model_version_id: shard.reference_model_version_id.clone(),
+        reward_model_version_id: shard.reward_model_version_id.clone(),
+        verifier_model_version_id: shard.verifier_model_version_id.clone(),
+        sample_count: u64::from(sample_count),
+        token_count,
+        started_at: shard.policy.created_at.clone(),
+        completed_at: shard
+            .policy
+            .activated_at
+            .clone()
+            .unwrap_or_else(|| shard.policy.created_at.clone()),
+        samples,
+    }
+}
+
+fn build_replay_trace(trace: &RolloutTraceEnvelope) -> ReplayTrace {
+    let content_hash = content_hash(trace);
+    ReplayTrace {
+        replay_trace_id: trace.replay_trace_id.clone(),
+        job_id: trace.job_id.clone(),
+        rollout_session_id: trace.rollout_session_id.clone(),
+        actor_model_version_id: trace.actor_model_version_id.clone(),
+        reference_model_version_id: trace.reference_model_version_id.clone(),
+        reward_model_version_id: trace.reward_model_version_id.clone(),
+        verifier_model_version_id: trace.verifier_model_version_id.clone(),
+        sample_count: trace.sample_count,
+        token_count: trace.token_count,
+        storage_uri: format!(
+            "replay://{}/{}",
+            trace.rollout_session_id, trace.rollout_shard_id
+        ),
+        content_hash,
+        created_at: trace.completed_at.clone(),
+    }
+}
+
+fn content_hash(trace: &RolloutTraceEnvelope) -> String {
+    let mut hasher = DefaultHasher::new();
+    trace.replay_trace_id.hash(&mut hasher);
+    trace.rollout_shard_id.hash(&mut hasher);
+    trace.job_id.hash(&mut hasher);
+    trace.rollout_session_id.hash(&mut hasher);
+    trace.actor_device_id.hash(&mut hasher);
+    trace.actor_model_version_id.hash(&mut hasher);
+    trace.policy_sequence.hash(&mut hasher);
+    for sample in &trace.samples {
+        sample.prompt_id.hash(&mut hasher);
+        sample.total_token_count.hash(&mut hasher);
+        sample.completion_text.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+fn ceil_div(numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 {
+        return 0;
+    }
+    numerator.div_ceil(denominator)
+}
+
+fn rate_micros(units: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    units.saturating_mul(1_000_000) / elapsed_ms
+}

@@ -1,0 +1,372 @@
+pub const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS networks (
+    network_id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    connectivity_json TEXT NOT NULL,
+    scheduling_policy_json TEXT NOT NULL,
+    transport_policy_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    public_key_hex TEXT NOT NULL,
+    status TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL,
+    supported_roles_json TEXT NOT NULL,
+    contributed_memory INTEGER,
+    last_seen_at TEXT NOT NULL,
+    connectivity_state_json TEXT,
+    listen_addrs_json TEXT NOT NULL,
+    direct_candidates_json TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS model_versions (
+    model_version_id TEXT PRIMARY KEY,
+    model_family TEXT NOT NULL,
+    base_model TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    tokenizer_revision TEXT NOT NULL,
+    parameter_count INTEGER NOT NULL,
+    precision TEXT NOT NULL,
+    sequence_length INTEGER NOT NULL,
+    tags_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adapter_versions (
+    adapter_version_id TEXT PRIMARY KEY,
+    model_version_id TEXT NOT NULL,
+    adapter_kind TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    alpha INTEGER NOT NULL,
+    target_modules_json TEXT NOT NULL,
+    parameter_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(model_version_id) REFERENCES model_versions(model_version_id)
+);
+
+CREATE TABLE IF NOT EXISTS version_publications (
+    publication_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    publication_kind TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    adapter_version_id TEXT,
+    published_by_device_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(adapter_version_id) REFERENCES adapter_versions(adapter_version_id),
+    FOREIGN KEY(published_by_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS dataset_shards (
+    dataset_shard_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    split TEXT NOT NULL,
+    format TEXT NOT NULL,
+    sample_count INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS training_jobs (
+    job_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    submitter_device_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    adapter_version_id TEXT,
+    dataset_shard_ids_json TEXT NOT NULL,
+    replay_trace_ids_json TEXT NOT NULL,
+    required_roles_json TEXT NOT NULL,
+    target_global_batch_size INTEGER NOT NULL,
+    target_micro_batch_size INTEGER NOT NULL,
+    gradient_accumulation_steps INTEGER NOT NULL,
+    max_steps INTEGER,
+    max_samples INTEGER,
+    processed_items INTEGER NOT NULL DEFAULT 0,
+    execution_time_ms INTEGER NOT NULL DEFAULT 0,
+    output TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(submitter_device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(adapter_version_id) REFERENCES adapter_versions(adapter_version_id)
+);
+
+CREATE TABLE IF NOT EXISTS replay_traces (
+    replay_trace_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    rollout_session_id TEXT NOT NULL,
+    actor_model_version_id TEXT NOT NULL,
+    reference_model_version_id TEXT,
+    reward_model_version_id TEXT,
+    verifier_model_version_id TEXT,
+    sample_count INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    storage_uri TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id)
+);
+
+CREATE TABLE IF NOT EXISTS planner_status (
+    job_id TEXT PRIMARY KEY,
+    planner_status TEXT NOT NULL,
+    planner_intent TEXT,
+    plan_id TEXT,
+    reason TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id)
+);
+
+CREATE TABLE IF NOT EXISTS recovery_status (
+    job_id TEXT PRIMARY KEY,
+    recovery_state TEXT NOT NULL,
+    reason TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_sessions (
+    session_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_segment_id TEXT,
+    state_owner_device_id TEXT NOT NULL,
+    state_transfer_policy TEXT NOT NULL,
+    state_sequence_position INTEGER,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    adapter_version_id TEXT,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    state_sequence_position INTEGER,
+    size_bytes INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    artifact_manifest_id TEXT,
+    storage_tier TEXT,
+    checksum_algorithm TEXT,
+    custody_device_id TEXT NOT NULL,
+    retention_class TEXT NOT NULL,
+    retain_until TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(custody_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_publications (
+    publication_id TEXT PRIMARY KEY,
+    checkpoint_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    publication_uri TEXT,
+    publication_tier TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(checkpoint_id) REFERENCES checkpoints(checkpoint_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_lineage (
+    lineage_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
+    artifact_kind TEXT NOT NULL,
+    parent_artifact_id TEXT,
+    source_job_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(source_job_id) REFERENCES training_jobs(job_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_manifests (
+    manifest_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
+    artifact_kind TEXT NOT NULL,
+    artifact_format TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    adapter_version_id TEXT,
+    created_by_device_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    chunk_size_bytes INTEGER NOT NULL,
+    checksum_algorithm TEXT NOT NULL,
+    checksum_value TEXT NOT NULL,
+    components_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(adapter_version_id) REFERENCES adapter_versions(adapter_version_id),
+    FOREIGN KEY(created_by_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    manifest_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    checksum_algorithm TEXT NOT NULL,
+    checksum_value TEXT NOT NULL,
+    FOREIGN KEY(manifest_id) REFERENCES artifact_manifests(manifest_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_tier_locations (
+    tier_location_id TEXT PRIMARY KEY,
+    manifest_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    available INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(manifest_id) REFERENCES artifact_manifests(manifest_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_transfer_sessions (
+    transfer_session_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
+    checkpoint_id TEXT,
+    manifest_id TEXT NOT NULL,
+    artifact_kind TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source_tier TEXT,
+    target_tier TEXT,
+    bytes_total INTEGER NOT NULL,
+    bytes_transferred INTEGER NOT NULL,
+    next_chunk_index INTEGER NOT NULL,
+    resumable INTEGER NOT NULL,
+    resume_token TEXT,
+    started_at TEXT,
+    updated_at TEXT NOT NULL,
+    last_error TEXT,
+    FOREIGN KEY(checkpoint_id) REFERENCES checkpoints(checkpoint_id),
+    FOREIGN KEY(manifest_id) REFERENCES artifact_manifests(manifest_id)
+);
+
+CREATE TABLE IF NOT EXISTS restore_operations (
+    restore_operation_id TEXT PRIMARY KEY,
+    checkpoint_id TEXT NOT NULL,
+    manifest_id TEXT NOT NULL,
+    session_id TEXT,
+    target_device_id TEXT NOT NULL,
+    target_role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source_tier TEXT NOT NULL,
+    bytes_total INTEGER NOT NULL,
+    bytes_restored INTEGER NOT NULL,
+    verified_chunk_count INTEGER NOT NULL,
+    require_integrity_verification INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    last_error TEXT,
+    FOREIGN KEY(checkpoint_id) REFERENCES checkpoints(checkpoint_id),
+    FOREIGN KEY(manifest_id) REFERENCES artifact_manifests(manifest_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(target_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS retention_policies (
+    policy_id TEXT PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
+    retention_class TEXT NOT NULL,
+    keep_hot_until TEXT,
+    keep_warm_until TEXT,
+    delete_after TEXT NOT NULL,
+    pinned INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifact_cleanup_runs (
+    cleanup_run_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    candidate_count INTEGER NOT NULL,
+    deleted_count INTEGER NOT NULL,
+    reclaimed_bytes INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS scheduler_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_id TEXT NOT NULL,
+    job_id TEXT,
+    session_id TEXT,
+    event_kind TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recovery_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    role_state TEXT NOT NULL,
+    failure_kind TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    device_id TEXT,
+    event_kind TEXT NOT NULL,
+    reason TEXT,
+    previous_status TEXT,
+    new_status TEXT,
+    segment_id TEXT,
+    checkpoint_id TEXT,
+    stale_work_action TEXT,
+    retry_attempt INTEGER,
+    cooldown_until TEXT,
+    observed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS control_plane_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_id TEXT NOT NULL,
+    job_id TEXT,
+    session_id TEXT,
+    device_id TEXT,
+    role TEXT,
+    event_kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"#];

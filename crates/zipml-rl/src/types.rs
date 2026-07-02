@@ -1,0 +1,145 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+
+use zipml_shared::{
+    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
+    RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
+    TrainingJob, WorkloadKind,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RlRuntimeConfig {
+    pub max_replay_traces_per_update: usize,
+    pub min_replay_traces_per_update: usize,
+}
+
+impl Default for RlRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_replay_traces_per_update: usize::MAX,
+            min_replay_traces_per_update: 1,
+        }
+    }
+}
+
+impl RlRuntimeConfig {
+    pub fn validate(self) -> Result<Self, RlRuntimeError> {
+        if self.max_replay_traces_per_update == 0 {
+            return Err(RlRuntimeError::InvalidReplayWindow(
+                "max_replay_traces_per_update must be positive".to_string(),
+            ));
+        }
+        if self.min_replay_traces_per_update == 0 {
+            return Err(RlRuntimeError::InvalidReplayWindow(
+                "min_replay_traces_per_update must be positive".to_string(),
+            ));
+        }
+        if self.min_replay_traces_per_update > self.max_replay_traces_per_update {
+            return Err(RlRuntimeError::InvalidReplayWindow(
+                "min_replay_traces_per_update cannot exceed max_replay_traces_per_update"
+                    .to_string(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RlRuntimeSeed {
+    pub job: TrainingJob,
+    pub assignment: RoleAssignment,
+    pub contract: RlLearnWorkloadContract,
+    pub replay_catalog: Vec<ReplayTrace>,
+    pub replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    pub actor_states: Vec<RlActorVersionState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RlRuntimeIdentity {
+    pub job: TrainingJob,
+    pub assignment: RoleAssignment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RlLearnerCheckpoint {
+    pub record: PersistedCheckpointRecord,
+    pub publication: CheckpointPublicationRecord,
+    pub backend_state_reference: String,
+    pub committed_step: u64,
+    pub policy_sequence: u64,
+    pub admitted_replay_trace_ids: Vec<String>,
+    pub applied_replay_trace_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RlRuntimeMetrics {
+    pub updates_started: u64,
+    pub updates_committed: u64,
+    pub updates_published: u64,
+    pub replay_traces_admitted: u64,
+    pub replay_traces_rejected: u64,
+    pub checkpoints_written: u64,
+    pub restarts: u32,
+    pub blocked_updates: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RlUpdateReport {
+    pub status: RlLearnerStatusSnapshot,
+    pub update_state: Option<RlLearnerUpdateState>,
+    pub blocked_reason: Option<RlLearnerBlockedReason>,
+    pub admitted_replay_trace_ids: Vec<String>,
+    pub rejected_replay_trace_ids: Vec<String>,
+    pub checkpoint: Option<RlLearnerCheckpoint>,
+    pub commit: Option<RlLearnerCommitRecord>,
+    pub publication: Option<RlPolicyPublicationRecord>,
+    pub metrics: RlRuntimeMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RlRuntimeError {
+    UnsupportedWorkload(WorkloadKind),
+    AssignmentWorkloadMismatch,
+    AssignmentRoleMismatch,
+    AssignmentReplayMismatch,
+    ContractJobMismatch,
+    InvalidReplayWindow(String),
+    UnknownReplayTrace(String),
+    UnsupportedProvider { provider: String },
+    NoActiveRecoveryState,
+    RecoveryAborted(String),
+    Backend(String),
+}
+
+impl Display for RlRuntimeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedWorkload(kind) => {
+                write!(f, "unsupported workload for RL runtime: {kind:?}")
+            }
+            Self::AssignmentWorkloadMismatch => {
+                write!(f, "assignment workload does not match the RL job")
+            }
+            Self::AssignmentRoleMismatch => {
+                write!(f, "assignment role must be learner for RL execution")
+            }
+            Self::AssignmentReplayMismatch => {
+                write!(f, "assignment replay bindings do not match the RL workload")
+            }
+            Self::ContractJobMismatch => write!(f, "rl learner contract does not match the job"),
+            Self::InvalidReplayWindow(message) => write!(f, "{message}"),
+            Self::UnknownReplayTrace(replay_trace_id) => {
+                write!(f, "unknown replay trace {replay_trace_id}")
+            }
+            Self::UnsupportedProvider { provider } => {
+                write!(f, "provider {provider} does not support RL learner execution")
+            }
+            Self::NoActiveRecoveryState => write!(f, "no interrupted RL update is available"),
+            Self::RecoveryAborted(message) => write!(f, "{message}"),
+            Self::Backend(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl Error for RlRuntimeError {}

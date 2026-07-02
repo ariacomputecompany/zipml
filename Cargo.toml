@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/zipml-cli",
+    "crates/zipml-control-plane",
+    "crates/zipml-preference",
+    "crates/zipml-rl",
+    "crates/zipml-rollout",
+    "crates/zipml-shared",
+    "crates/zipml-sft",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"

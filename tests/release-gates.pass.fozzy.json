@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "name": "zipml-release-gates-pass",
+  "steps": [
+    { "type": "trace_event", "name": "release-readiness-gates" },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "DeterministicScenarioSuite|TraceCaptureAndReplay|HostBackedEndToEnd|FailureInjectionRecovery|PerformanceReadiness|SoakReadiness|scenario_id: \\\"adapter-sft-resume\\\"|scenario_id: \\\"rl-learner-restart\\\"|tests/sft_runtime.pass.fozzy.json|sft-runtime.trace.fozzy",
+        "crates/zipml-shared/src/verification.rs",
+        "VERIFICATION.md",
+        ".github/workflows/verification.yml"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "DeterministicScenarioSuite|TraceCaptureAndReplay|HostBackedEndToEnd|FailureInjectionRecovery|PerformanceReadiness|SoakReadiness|scenario_id: \\\"adapter-sft-resume\\\"|scenario_id: \\\"rl-learner-restart\\\"|tests/sft_runtime.pass.fozzy.json|sft-runtime.trace.fozzy",
+        "crates/zipml-shared/src/verification.rs",
+        "VERIFICATION.md",
+        ".github/workflows/verification.yml"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

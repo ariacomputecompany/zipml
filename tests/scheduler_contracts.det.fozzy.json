@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "scheduler-contracts-deterministic",
+  "steps": [
+    { "type": "trace_event", "name": "scheduler-contracts-start" },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments",
+        "crates/zipml-shared/src/scheduler.rs"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments",
+        "crates/zipml-shared/src/scheduler.rs"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "rg -q 'waiting_for_checkpoint|fairness_workload_cap|stale_policy|restart_required' crates/zipml-shared/src/observability.rs && rg -q 'waiting_for_checkpoint|fairness_workload_cap|stale_policy|restart_required' docs/runbooks/scheduler-stalls.md && echo scheduler-observability-ok"
+      ],
+      "exit_code": 0,
+      "stdout": "scheduler-observability-ok\n",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "rg -q 'waiting_for_checkpoint|fairness_workload_cap|stale_policy|restart_required' crates/zipml-shared/src/observability.rs && rg -q 'waiting_for_checkpoint|fairness_workload_cap|stale_policy|restart_required' docs/runbooks/scheduler-stalls.md && echo scheduler-observability-ok"
+      ],
+      "expect_exit": 0,
+      "expect_stdout": "scheduler-observability-ok\n"
+    }
+  ]
+}

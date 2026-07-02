@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "zipml-host-ci-pass",
+  "steps": [
+    { "type": "trace_event", "name": "host-backed-validation" },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host-ci.pass.fozzy.json",
+        "VERIFICATION.md"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host-ci.pass.fozzy.json",
+        "VERIFICATION.md"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "Host-backed trace capture|Trace verification|Trace replay|Trace CI bundle",
+        ".github/workflows/verification.yml"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "Host-backed trace capture|Trace verification|Trace replay|Trace CI bundle",
+        ".github/workflows/verification.yml"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}
