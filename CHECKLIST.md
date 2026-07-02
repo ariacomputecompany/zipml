@@ -2,6 +2,7 @@
 
 - Standardize all real learner execution on Rust-supervised PyTorch worker processes with an explicit backend protocol over IPC or RPC; do not embed Python in the Rust process and do not rely on ad hoc script invocation.
 - Standardize all Python environment creation, dependency locking, dependency installation, and trainer worker launch on `uv` only; do not support `pip`, `poetry`, `conda`, or mixed environment managers.
+- Keep the high-hyperparallel performance plane in Rust: scheduling, worker supervision, queueing, transport, replay flow, checkpoint orchestration, and rollout-to-learner overlap should be optimized there so heterogeneous CPU and GPU resources stay saturated without Python becoming the control-path bottleneck.
 - Implement a native PyTorch SFT backend behind `LocalTrainerBackend` with tokenizer loading, prompt/response masking, packed sequence construction, gradient accumulation, mixed precision, optimizer stepping, gradient clipping, scheduler support, checkpoint save/restore, merged export publication, and deterministic resume.
 - Implement native parameter-efficient training support for LoRA, QLoRA, and adapter merge/unmerge inside the SFT backend rather than delegating the hot path to an external trainer stack.
 - Implement native full-weight fine-tuning support with BF16 first, then FP8 and quantization-aware follow-ons once the BF16 path is stable and verified.
@@ -57,6 +58,7 @@
 - Implement native placement logic for colocated and disaggregated layouts across heterogeneous devices, including role-pairing constraints for learner, actor, reward, verifier, and environment groups.
 - Implement native async coordination primitives for rollout-to-learner queues, replay admission, and partial-rollout recycling so throughput gains from added nodes are realized in the actual hot path.
 - Implement native multi-node launch and recovery flows outside of tests, including durable runtime identity, host-local state under `~/.zipml`, and restart-safe session restoration.
+- Add explicit performance gates for dispatch overhead, queue latency, learner starvation, CPU utilization, GPU utilization, and node-scaling efficiency so the Rust control plane is measured on the throughput work it is meant to own.
 
 ## Checkpointing, Artifacts, And Model IO
 
