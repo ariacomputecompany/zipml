@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::architecture::{ExternalTrainerBackend, RuntimeFamily, RuntimeOwnershipMode};
+use crate::domain::TrainingJob;
 use crate::runtime::{ExecutionPlan, RoleKind, RuntimeMode, WorkSegment, WorkloadKind};
 use crate::status::{WorkLeaseStatus, WorkSchedulerQueueState, WorkSessionMetadata};
+use crate::RoleAssignment;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitWorkRequest {
@@ -94,6 +96,13 @@ pub struct WorkExecutionLease {
     pub execution_plan: ExecutionPlan,
     pub active_segment: WorkSegment,
     pub session: WorkSessionLease,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingAssignmentBundle {
+    pub job: TrainingJob,
+    pub assignment: RoleAssignment,
+    pub lease: WorkExecutionLease,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

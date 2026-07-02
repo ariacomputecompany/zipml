@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use shared::{
     ExternalTrainerBackend, PythonRuntimeManager, RestartPolicy, RoleKind, TrainerWorkerFramework,
-    TrainerWorkerLaunchSpec, TrainerWorkerProtocol, TrainingJob, WorkExecutionLease,
-    WorkerProcessRecord, WorkerProcessSpec,
+    TrainerWorkerLaunchSpec, TrainerWorkerProtocol, TrainingAssignmentBundle, TrainingJob,
+    WorkExecutionLease, WorkerProcessRecord, WorkerProcessSpec,
 };
 
 use crate::{RuntimeHome, WorkerRuntimeError};
@@ -59,6 +59,36 @@ pub enum TrainingAssignmentLaunchOutcome {
 }
 
 impl TrainingAssignmentLaunchRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bundle(
+        bundle: TrainingAssignmentBundle,
+        worker_id: impl Into<String>,
+        project_root: PathBuf,
+        artifact_root: PathBuf,
+        python_module: impl Into<String>,
+        python_path: Option<PathBuf>,
+        poll_interval_ms: u64,
+        heartbeat_ttl_ms: u64,
+        restart_policy: RestartPolicy,
+        capacity_units: u32,
+        frozen_lockfile: bool,
+    ) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            project_root,
+            artifact_root,
+            python_module: python_module.into(),
+            python_path,
+            poll_interval_ms,
+            heartbeat_ttl_ms,
+            restart_policy,
+            capacity_units,
+            frozen_lockfile,
+            job: bundle.job,
+            lease: bundle.lease,
+        }
+    }
+
     pub fn plan(self) -> Result<TrainingAssignmentLaunchPlan, WorkerRuntimeError> {
         validate_launch_request(&self)?;
         let bootstrap = TrainingAssignmentBootstrap {
@@ -237,7 +267,7 @@ mod tests {
 
     use shared::{
         ExecutionPlan, ExternalTrainerBackend, RoleGroup, RuntimeFamily, RuntimeMode,
-        RuntimeOwnershipMode, WorkSegment, WorkSessionLease, WorkloadKind,
+        RuntimeOwnershipMode, WorkSegment, WorkloadKind,
     };
 
     use super::*;
@@ -300,6 +330,35 @@ mod tests {
             .contains("is not part of the active segment"));
     }
 
+    #[test]
+    fn launch_request_can_be_built_from_assignment_bundle() {
+        let bundle = TrainingAssignmentBundle {
+            job: sample_job(ExternalTrainerBackend::PytorchWorker),
+            assignment: sample_assignment(),
+            lease: sample_lease(),
+        };
+        let request = TrainingAssignmentLaunchRequest::from_bundle(
+            bundle,
+            "worker-from-bundle",
+            std::env::temp_dir(),
+            PathBuf::from("/tmp/zipml-artifacts"),
+            "zipml_torch_worker",
+            None,
+            20,
+            1_000,
+            RestartPolicy {
+                max_restarts: 0,
+                restart_backoff_ms: 0,
+                restart_on_clean_exit: false,
+            },
+            2,
+            false,
+        );
+        assert_eq!(request.worker_id, "worker-from-bundle");
+        assert_eq!(request.job.job_id, "job-train-1");
+        assert_eq!(request.lease.lease_id, "lease-1");
+    }
+
     fn launch_request(
         project_root: PathBuf,
         trainer_backend: ExternalTrainerBackend,
@@ -352,6 +411,29 @@ mod tests {
     }
 
     fn sample_lease() -> WorkExecutionLease {
+        let assignment = sample_assignment();
+        let segment = assignment.active_segment.clone();
+        WorkExecutionLease {
+            lease_id: "lease-1".to_string(),
+            job_id: "job-train-1".to_string(),
+            network_id: "net-1".to_string(),
+            device_id: "device-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            lease_expires_at: "2026-07-02T00:05:00Z".to_string(),
+            execution_plan: assignment.execution_plan,
+            active_segment: segment,
+            session: shared::WorkSessionLease {
+                session_id: "session-1".to_string(),
+                status: "running".to_string(),
+                active_segment_id: Some("segment-1".to_string()),
+                state_owner_device_id: "device-1".to_string(),
+                updated_at: "2026-07-02T00:00:00Z".to_string(),
+            },
+        }
+    }
+
+    fn sample_assignment() -> shared::RoleAssignment {
         let segment = WorkSegment {
             segment_id: "segment-1".to_string(),
             session_id: "session-1".to_string(),
@@ -364,14 +446,13 @@ mod tests {
             replay_trace_ids: Vec::new(),
             participant_device_ids: vec!["device-1".to_string()],
         };
-        WorkExecutionLease {
-            lease_id: "lease-1".to_string(),
+        shared::RoleAssignment {
+            assignment_id: "assignment-1".to_string(),
             job_id: "job-train-1".to_string(),
             network_id: "net-1".to_string(),
             device_id: "device-1".to_string(),
-            model_version_id: "model-v1".to_string(),
-            adapter_version_id: Some("adapter-v1".to_string()),
-            lease_expires_at: "2026-07-02T00:05:00Z".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            role: RoleKind::Learner,
             execution_plan: ExecutionPlan {
                 plan_id: "plan-1".to_string(),
                 runtime_mode: RuntimeMode::ThroughputFirst,
@@ -396,13 +477,6 @@ mod tests {
                 initial_segment_id: "segment-1".to_string(),
             },
             active_segment: segment,
-            session: WorkSessionLease {
-                session_id: "session-1".to_string(),
-                status: "running".to_string(),
-                active_segment_id: Some("segment-1".to_string()),
-                state_owner_device_id: "device-1".to_string(),
-                updated_at: "2026-07-02T00:00:00Z".to_string(),
-            },
         }
     }
 }

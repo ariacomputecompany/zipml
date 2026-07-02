@@ -12,18 +12,19 @@ use shared::{
     CreateNetworkRequest, DataCursorKind, DataLeaseState, DataRequeueReason,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DeviceCapabilities,
     DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
-    DirectPeerCandidate, ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend,
-    HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
-    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
-    PersistedWorkSessionRecord, ProviderCompatibilityClass, RecoveryEventRecord,
-    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
-    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
-    RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
-    RolloutDeterminismMode, RolloutEngineMemoryRegionStatus, RolloutMemoryRegion,
-    RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
-    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportCapabilityTier,
-    TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
+    DirectPeerCandidate, ExecutionPlan, ExecutionProviderInfo, ExecutionProviderKind,
+    ExternalTrainerBackend, HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion,
+    NetworkConnectivity, PeerConnectivityPolicyRecord, PersistedCheckpointRecord,
+    PersistedRolloutEngineStatusRecord, PersistedWorkSessionRecord, ProviderCompatibilityClass,
+    RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest,
+    ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord,
+    RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleAssignment, RoleKind,
+    RolePermissionPolicyRecord, RolloutDeterminismMode, RolloutEngineMemoryRegionStatus,
+    RolloutMemoryRegion, RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode,
+    RuntimeOwnershipMode, SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
+    TransportCapabilityTier, TransportPolicy, WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord,
+    WorkSchedulingPolicy, WorkSegment, WorkerTrustRecord, WorkloadKind,
 };
 use tempfile::tempdir;
 
@@ -626,7 +627,7 @@ CREATE TABLE rollout_engine_status_snapshots (
             row.get(0)
         })
         .expect("latest schema migration version");
-    assert_eq!(latest_version, 7);
+    assert_eq!(latest_version, 8);
 }
 
 #[test]
@@ -2661,4 +2662,203 @@ fn agent_training_status_assembles_agentic_stack_gates_from_live_state() {
         .gate_results
         .iter()
         .all(|gate| gate.status == shared::GateStatus::Passing));
+}
+
+#[test]
+fn training_assignment_bundle_round_trips_persisted_job_assignment_and_lease() {
+    let tempdir = tempdir().expect("tempdir");
+    let db_path = tempdir.path().join("control-plane.sqlite");
+    let control_plane = ControlPlane::open(&db_path).expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            owner_user_id: "user-1".to_string(),
+            name: "Net".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "qwen".to_string(),
+            base_model: "qwen/base".to_string(),
+            revision: "rev-1".to_string(),
+            tokenizer_revision: "tok-1".to_string(),
+            parameter_count: 2_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["train".to_string()],
+            created_at: "2026-07-02T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string()],
+            parameter_count: 10_000_000,
+            created_at: "2026-07-02T00:00:01Z".to_string(),
+        })
+        .expect("publish adapter");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "Device".to_string(),
+            public_key: vec![0xab, 0xcd],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(4096),
+        })
+        .expect("register device");
+    authorize_device(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+        &["claim_role", "write_artifact"],
+    );
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-02T00:00:02Z".to_string(),
+        })
+        .expect("register dataset");
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::ThroughputFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::PytorchWorker,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "running".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "co_located".to_string(),
+            state_sequence_position: Some(1),
+            last_error: None,
+            updated_at: "2026-07-02T00:00:10Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    let active_segment = WorkSegment {
+        segment_id: "segment-1".to_string(),
+        session_id: "session-1".to_string(),
+        role_group_id: "group-learner".to_string(),
+        execution_island_id: "island-1".to_string(),
+        workload_kind: WorkloadKind::AdapterSft,
+        role: RoleKind::Learner,
+        model_version_id: "model-v1".to_string(),
+        dataset_shard_ids: vec!["dataset-1".to_string()],
+        replay_trace_ids: Vec::new(),
+        participant_device_ids: vec!["device-1".to_string()],
+    };
+    let assignment = RoleAssignment {
+        assignment_id: "assignment-1".to_string(),
+        job_id: "job-1".to_string(),
+        network_id: "net-1".to_string(),
+        device_id: "device-1".to_string(),
+        workload_kind: WorkloadKind::AdapterSft,
+        role: RoleKind::Learner,
+        execution_plan: ExecutionPlan {
+            plan_id: "plan-1".to_string(),
+            runtime_mode: RuntimeMode::ThroughputFirst,
+            role_groups: Vec::new(),
+            auxiliary_groups: Vec::new(),
+            segments: vec![active_segment.clone()],
+            initial_segment_id: "segment-1".to_string(),
+        },
+        active_segment: active_segment.clone(),
+    };
+    control_plane
+        .upsert_work_assignment(
+            WorkAssignmentRecord {
+                assignment_id: "assignment-1".to_string(),
+                job_id: "job-1".to_string(),
+                session_id: "session-1".to_string(),
+                network_id: "net-1".to_string(),
+                device_id: "device-1".to_string(),
+                segment_id: "segment-1".to_string(),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                claim_mode: WorkClaimMode::Learner,
+                status: "leased".to_string(),
+                created_at: "2026-07-02T00:00:11Z".to_string(),
+                assigned_at: "2026-07-02T00:00:12Z".to_string(),
+                lease_expires_at: Some("2026-07-02T00:05:00Z".to_string()),
+            },
+            assignment.clone(),
+        )
+        .expect("upsert work assignment");
+    control_plane
+        .upsert_work_lease(WorkLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            segment_id: "segment-1".to_string(),
+            network_id: "net-1".to_string(),
+            device_id: "device-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            role: RoleKind::Learner,
+            status: "active".to_string(),
+            lease_target_worker_count: Some(1),
+            lease_target_batch_size: Some(8),
+            lease_expires_at: Some("2026-07-02T00:05:00Z".to_string()),
+            updated_at: "2026-07-02T00:00:13Z".to_string(),
+        })
+        .expect("upsert work lease");
+
+    let bundle = control_plane
+        .training_assignment_bundle("assignment-1", "lease-1")
+        .expect("training assignment bundle");
+
+    assert_eq!(bundle.job.job_id, "job-1");
+    assert_eq!(
+        bundle.job.trainer_backend,
+        ExternalTrainerBackend::PytorchWorker
+    );
+    assert_eq!(bundle.assignment.assignment_id, "assignment-1");
+    assert_eq!(bundle.assignment.active_segment.segment_id, "segment-1");
+    assert_eq!(bundle.lease.lease_id, "lease-1");
+    assert_eq!(bundle.lease.device_id, "device-1");
+    assert_eq!(bundle.lease.execution_plan.plan_id, "plan-1");
+    assert_eq!(
+        bundle.lease.session.active_segment_id.as_deref(),
+        Some("segment-1")
+    );
 }

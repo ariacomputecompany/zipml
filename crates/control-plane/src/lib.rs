@@ -34,9 +34,10 @@ use shared::{
     SchedulerReadinessStatus, SchedulerReadinessThresholds, SchedulerTelemetrySnapshot,
     SecuredResourceKind, SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
     StaleWorkAction, StaleWorkReclamationPlan, StateTransferPolicy, StructuredEvent,
-    SubmitWorkRequest, SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot,
-    TransportTrafficClass, WorkJobStatusResponse, WorkQueueEntryStatus, WorkSchedulingPolicy,
-    WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
+    SubmitWorkRequest, SubmitWorkResponse, TrainingAssignmentBundle, TrainingJob,
+    TransportTelemetrySnapshot, TransportTrafficClass, WorkAssignmentRecord, WorkJobStatusResponse,
+    WorkLeaseRecord, WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus,
+    WorkerTrustRecord, WorkloadKind,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -952,6 +953,183 @@ impl ControlPlane {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_work_assignment(
+        &self,
+        assignment: WorkAssignmentRecord,
+        snapshot: shared::RoleAssignment,
+    ) -> Result<()> {
+        self.ensure_job_exists(&assignment.job_id)?;
+        self.ensure_work_session_exists(&assignment.session_id)?;
+        self.ensure_network_exists(&assignment.network_id)?;
+        self.ensure_device_id_exists(&assignment.device_id)?;
+        validate_assignment_snapshot(&assignment, &snapshot)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO work_assignments (
+                assignment_id, job_id, session_id, network_id, device_id, segment_id,
+                workload_kind, role, claim_mode, status, execution_plan_json,
+                active_segment_json, created_at, assigned_at, lease_expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(assignment_id) DO UPDATE SET
+                job_id = excluded.job_id,
+                session_id = excluded.session_id,
+                network_id = excluded.network_id,
+                device_id = excluded.device_id,
+                segment_id = excluded.segment_id,
+                workload_kind = excluded.workload_kind,
+                role = excluded.role,
+                claim_mode = excluded.claim_mode,
+                status = excluded.status,
+                execution_plan_json = excluded.execution_plan_json,
+                active_segment_json = excluded.active_segment_json,
+                created_at = excluded.created_at,
+                assigned_at = excluded.assigned_at,
+                lease_expires_at = excluded.lease_expires_at",
+            params![
+                assignment.assignment_id,
+                assignment.job_id,
+                assignment.session_id,
+                assignment.network_id,
+                assignment.device_id,
+                assignment.segment_id,
+                serde_json::to_string(&assignment.workload_kind)?,
+                serde_json::to_string(&assignment.role)?,
+                serde_json::to_string(&assignment.claim_mode)?,
+                assignment.status,
+                serde_json::to_string(&snapshot.execution_plan)?,
+                serde_json::to_string(&snapshot.active_segment)?,
+                assignment.created_at,
+                assignment.assigned_at,
+                assignment.lease_expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_work_lease(&self, lease: WorkLeaseRecord) -> Result<()> {
+        self.ensure_job_exists(&lease.job_id)?;
+        self.ensure_work_session_exists(&lease.session_id)?;
+        self.ensure_network_exists(&lease.network_id)?;
+        self.ensure_device_id_exists(&lease.device_id)?;
+        self.ensure_work_assignment_exists(&lease.assignment_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO work_leases (
+                lease_id, job_id, session_id, assignment_id, segment_id, network_id, device_id,
+                workload_kind, role, status, lease_target_worker_count, lease_target_batch_size,
+                lease_expires_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(lease_id) DO UPDATE SET
+                job_id = excluded.job_id,
+                session_id = excluded.session_id,
+                assignment_id = excluded.assignment_id,
+                segment_id = excluded.segment_id,
+                network_id = excluded.network_id,
+                device_id = excluded.device_id,
+                workload_kind = excluded.workload_kind,
+                role = excluded.role,
+                status = excluded.status,
+                lease_target_worker_count = excluded.lease_target_worker_count,
+                lease_target_batch_size = excluded.lease_target_batch_size,
+                lease_expires_at = excluded.lease_expires_at,
+                updated_at = excluded.updated_at",
+            params![
+                lease.lease_id,
+                lease.job_id,
+                lease.session_id,
+                lease.assignment_id,
+                lease.segment_id,
+                lease.network_id,
+                lease.device_id,
+                serde_json::to_string(&lease.workload_kind)?,
+                serde_json::to_string(&lease.role)?,
+                lease.status,
+                lease.lease_target_worker_count.map(i64::from),
+                lease.lease_target_batch_size.map(i64::from),
+                lease.lease_expires_at,
+                lease.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn training_assignment_bundle(
+        &self,
+        assignment_id: &str,
+        lease_id: &str,
+    ) -> Result<TrainingAssignmentBundle> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let job = self.training_job_locked(&conn, assignment_id, lease_id)?;
+        let (assignment_record, assignment) = self
+            .work_assignment_locked(&conn, assignment_id)?
+            .ok_or_else(|| {
+                ControlPlaneError::not_found(
+                    "work_assignment_missing",
+                    format!("assignment {assignment_id} not found"),
+                )
+            })?;
+        let lease = self.work_lease_locked(&conn, lease_id)?.ok_or_else(|| {
+            ControlPlaneError::not_found(
+                "work_lease_missing",
+                format!("lease {lease_id} not found"),
+            )
+        })?;
+        if lease.assignment_id != assignment_id {
+            return Err(ControlPlaneError::invalid(
+                "work_lease_assignment_mismatch",
+                format!(
+                    "lease {} belongs to assignment {}, expected {}",
+                    lease.lease_id, lease.assignment_id, assignment_id
+                ),
+            ));
+        }
+        if lease.segment_id != assignment.active_segment.segment_id
+            || assignment_record.segment_id != assignment.active_segment.segment_id
+        {
+            return Err(ControlPlaneError::invalid(
+                "work_segment_mismatch",
+                format!(
+                    "assignment {} active segment {} does not match persisted segment {}",
+                    assignment_id,
+                    assignment.active_segment.segment_id,
+                    assignment_record.segment_id
+                ),
+            ));
+        }
+        let session = self
+            .work_session_locked(&conn, &assignment_record.session_id)?
+            .ok_or_else(|| {
+                ControlPlaneError::not_found(
+                    "work_session_missing",
+                    format!("session {} not found", assignment_record.session_id),
+                )
+            })?;
+        Ok(TrainingAssignmentBundle {
+            job: job.clone(),
+            assignment: assignment.clone(),
+            lease: shared::WorkExecutionLease {
+                lease_id: lease.lease_id,
+                job_id: assignment.job_id.clone(),
+                network_id: assignment.network_id.clone(),
+                device_id: lease.device_id,
+                model_version_id: job.model_version_id.clone(),
+                adapter_version_id: job.adapter_version_id.clone(),
+                lease_expires_at: lease
+                    .lease_expires_at
+                    .unwrap_or_else(|| session.updated_at.clone()),
+                execution_plan: assignment.execution_plan,
+                active_segment: assignment.active_segment,
+                session: shared::WorkSessionLease {
+                    session_id: session.session_id,
+                    status: session.status,
+                    active_segment_id: session.active_segment_id,
+                    state_owner_device_id: session.state_owner_device_id,
+                    updated_at: session.updated_at,
+                },
+            },
+        })
     }
 
     pub fn upsert_rollout_engine_status(
@@ -3004,6 +3182,24 @@ impl ControlPlane {
         Ok(())
     }
 
+    fn ensure_work_assignment_exists(&self, assignment_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT assignment_id FROM work_assignments WHERE assignment_id = ?1",
+                [assignment_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(ControlPlaneError::not_found(
+                "work_assignment_missing",
+                format!("work assignment {} not found", assignment_id),
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_checkpoint_exists(&self, checkpoint_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("control plane mutex poisoned");
         let exists: Option<String> = conn
@@ -3797,6 +3993,147 @@ impl ControlPlane {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    fn work_assignment_locked(
+        &self,
+        conn: &Connection,
+        assignment_id: &str,
+    ) -> Result<Option<(WorkAssignmentRecord, shared::RoleAssignment)>> {
+        conn.query_row(
+            "SELECT assignment_id, job_id, session_id, network_id, device_id, segment_id,
+                    workload_kind, role, claim_mode, status, execution_plan_json,
+                    active_segment_json, created_at, assigned_at, lease_expires_at
+             FROM work_assignments WHERE assignment_id = ?1",
+            [assignment_id],
+            |row| {
+                let record = WorkAssignmentRecord {
+                    assignment_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    network_id: row.get(3)?,
+                    device_id: row.get(4)?,
+                    segment_id: row.get(5)?,
+                    workload_kind: parse_json_column(row.get(6)?)?,
+                    role: parse_json_column(row.get(7)?)?,
+                    claim_mode: parse_json_column(row.get(8)?)?,
+                    status: row.get(9)?,
+                    created_at: row.get(12)?,
+                    assigned_at: row.get(13)?,
+                    lease_expires_at: row.get(14)?,
+                };
+                let execution_plan = parse_json_column(row.get(10)?)?;
+                let active_segment = parse_json_column(row.get(11)?)?;
+                let assignment = shared::RoleAssignment {
+                    assignment_id: record.assignment_id.clone(),
+                    job_id: record.job_id.clone(),
+                    network_id: record.network_id.clone(),
+                    device_id: record.device_id.clone(),
+                    workload_kind: record.workload_kind,
+                    role: record.role,
+                    execution_plan,
+                    active_segment,
+                };
+                Ok((record, assignment))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn work_lease_locked(
+        &self,
+        conn: &Connection,
+        lease_id: &str,
+    ) -> Result<Option<WorkLeaseRecord>> {
+        conn.query_row(
+            "SELECT lease_id, job_id, session_id, assignment_id, segment_id, network_id,
+                    device_id, workload_kind, role, status, lease_target_worker_count,
+                    lease_target_batch_size, lease_expires_at, updated_at
+             FROM work_leases WHERE lease_id = ?1",
+            [lease_id],
+            |row| {
+                Ok(WorkLeaseRecord {
+                    lease_id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    assignment_id: row.get(3)?,
+                    segment_id: row.get(4)?,
+                    network_id: row.get(5)?,
+                    device_id: row.get(6)?,
+                    workload_kind: parse_json_column(row.get(7)?)?,
+                    role: parse_json_column(row.get(8)?)?,
+                    status: row.get(9)?,
+                    lease_target_worker_count: row
+                        .get::<_, Option<i64>>(10)?
+                        .map(|value| value as u32),
+                    lease_target_batch_size: row
+                        .get::<_, Option<i64>>(11)?
+                        .map(|value| value as u32),
+                    lease_expires_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn training_job_locked(
+        &self,
+        conn: &Connection,
+        assignment_id: &str,
+        lease_id: &str,
+    ) -> Result<TrainingJob> {
+        conn.query_row(
+            "SELECT job_id, network_id, workload_kind, runtime_family, runtime_mode,
+                    ownership_mode, trainer_backend, status, model_version_id,
+                    adapter_version_id, dataset_shard_ids_json, replay_trace_ids_json,
+                    required_roles_json, target_global_batch_size, target_micro_batch_size,
+                    gradient_accumulation_steps, max_steps, max_samples, created_at, updated_at
+             FROM training_jobs
+             WHERE job_id = (
+                SELECT job_id FROM work_assignments WHERE assignment_id = ?1
+             )
+             AND job_id = (
+                SELECT job_id FROM work_leases WHERE lease_id = ?2
+             )",
+            params![assignment_id, lease_id],
+            |row| {
+                Ok(TrainingJob {
+                    job_id: row.get(0)?,
+                    network_id: row.get(1)?,
+                    workload_kind: parse_json_column(row.get(2)?)?,
+                    runtime_family: parse_json_column(row.get(3)?)?,
+                    runtime_mode: parse_json_column(row.get(4)?)?,
+                    ownership_mode: parse_json_column(row.get(5)?)?,
+                    trainer_backend: parse_json_column(row.get(6)?)?,
+                    status: row.get(7)?,
+                    model_version_id: row.get(8)?,
+                    adapter_version_id: row.get(9)?,
+                    dataset_shard_ids: parse_json_column(row.get(10)?)?,
+                    replay_trace_ids: parse_json_column(row.get(11)?)?,
+                    required_roles: parse_json_column(row.get(12)?)?,
+                    target_global_batch_size: row.get::<_, i64>(13)? as u32,
+                    target_micro_batch_size: row.get::<_, i64>(14)? as u32,
+                    gradient_accumulation_steps: row.get::<_, i64>(15)? as u32,
+                    max_steps: row.get::<_, Option<i64>>(16)?.map(|value| value as u64),
+                    max_samples: row.get::<_, Option<i64>>(17)?.map(|value| value as u64),
+                    created_at: row.get(18)?,
+                    updated_at: row.get(19)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            ControlPlaneError::not_found(
+                "training_job_missing_for_assignment",
+                format!(
+                    "no training job found for assignment {} and lease {}",
+                    assignment_id, lease_id
+                ),
+            )
+        })
     }
 
     fn latest_work_session_for_job_locked(
@@ -5098,6 +5435,76 @@ fn access_mode_allows(policy_mode: &str, requested_mode: ArtifactAccessMode) -> 
             | ("read_write", ArtifactAccessMode::Write)
             | ("admin", _)
     )
+}
+
+fn validate_assignment_snapshot(
+    assignment: &WorkAssignmentRecord,
+    snapshot: &shared::RoleAssignment,
+) -> Result<()> {
+    if assignment.assignment_id != snapshot.assignment_id {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_id_mismatch",
+            format!(
+                "assignment record {} does not match snapshot {}",
+                assignment.assignment_id, snapshot.assignment_id
+            ),
+        ));
+    }
+    if assignment.job_id != snapshot.job_id {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_job_mismatch",
+            format!(
+                "assignment record job {} does not match snapshot {}",
+                assignment.job_id, snapshot.job_id
+            ),
+        ));
+    }
+    if assignment.network_id != snapshot.network_id {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_network_mismatch",
+            format!(
+                "assignment record network {} does not match snapshot {}",
+                assignment.network_id, snapshot.network_id
+            ),
+        ));
+    }
+    if assignment.device_id != snapshot.device_id {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_device_mismatch",
+            format!(
+                "assignment record device {} does not match snapshot {}",
+                assignment.device_id, snapshot.device_id
+            ),
+        ));
+    }
+    if assignment.workload_kind != snapshot.workload_kind {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_workload_mismatch",
+            format!(
+                "assignment record workload {:?} does not match snapshot {:?}",
+                assignment.workload_kind, snapshot.workload_kind
+            ),
+        ));
+    }
+    if assignment.role != snapshot.role {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_role_mismatch",
+            format!(
+                "assignment record role {:?} does not match snapshot {:?}",
+                assignment.role, snapshot.role
+            ),
+        ));
+    }
+    if assignment.segment_id != snapshot.active_segment.segment_id {
+        return Err(ControlPlaneError::invalid(
+            "assignment_snapshot_segment_mismatch",
+            format!(
+                "assignment record segment {} does not match snapshot {}",
+                assignment.segment_id, snapshot.active_segment.segment_id
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_recovery_state(value: String) -> rusqlite::Result<RecoveryState> {

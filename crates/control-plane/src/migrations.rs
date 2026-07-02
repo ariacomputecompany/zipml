@@ -875,6 +875,51 @@ CREATE TABLE IF NOT EXISTS curriculum_stages (
 -- rollout engine status schema expansion is applied programmatically to support
 -- upgrades from pre-existing sqlite files without duplicating columns on fresh databases.
 "#,
+    r#"
+CREATE TABLE IF NOT EXISTS work_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    claim_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    execution_plan_json TEXT NOT NULL,
+    active_segment_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    assigned_at TEXT NOT NULL,
+    lease_expires_at TEXT,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_leases (
+    lease_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    lease_target_worker_count INTEGER,
+    lease_target_batch_size INTEGER,
+    lease_expires_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(assignment_id) REFERENCES work_assignments(assignment_id)
+);
+"#,
 ];
 
 pub fn apply_post_migration_steps(conn: &Connection, version: i64) -> rusqlite::Result<()> {
