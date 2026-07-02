@@ -21,6 +21,7 @@ use shared::{
     TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
     WorkSessionMetadata, WorkerLogStatusResponse, WorkerRuntimeStatusResponse, WorkloadKind,
 };
+use worker::{read_persisted_worker_logs, read_persisted_worker_runtime_status, RuntimeHome};
 
 #[derive(Parser)]
 #[command(
@@ -196,11 +197,27 @@ struct StatusCommand {
 
 #[derive(Subcommand)]
 enum StatusSubcommand {
-    Planner { input: PathBuf },
-    Scheduler { input: PathBuf },
-    RoleHealth { input: PathBuf },
-    Recovery { input: PathBuf },
-    WorkerRuntime { input: PathBuf },
+    Planner {
+        input: PathBuf,
+    },
+    Scheduler {
+        input: PathBuf,
+    },
+    RoleHealth {
+        input: PathBuf,
+    },
+    Recovery {
+        input: PathBuf,
+    },
+    WorkerRuntime {
+        input: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        network_id: Option<String>,
+    },
 }
 
 #[derive(Parser)]
@@ -244,7 +261,19 @@ enum InspectSubcommand {
         job_id: Option<String>,
     },
     WorkerLogs {
-        input: PathBuf,
+        input: Option<PathBuf>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        network_id: Option<String>,
+        #[arg(long)]
+        worker_id: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, default_value_t = 4096)]
+        max_bytes: usize,
     },
 }
 
@@ -394,108 +423,155 @@ fn run() -> Result<()> {
                 let payload: RecoverySnapshot = load_json(&input)?;
                 render_recovery(&payload, format)?
             }
-            StatusSubcommand::WorkerRuntime { input } => {
-                let payload: WorkerRuntimeStatusResponse = load_json(&input)?;
+            StatusSubcommand::WorkerRuntime {
+                input,
+                home,
+                node_id,
+                network_id,
+            } => {
+                let payload: WorkerRuntimeStatusResponse = match input {
+                    Some(input) => load_json(&input)?,
+                    None => {
+                        let home = runtime_home_from_option(home)?;
+                        let node_id = node_id.ok_or_else(|| {
+                            anyhow!("status worker-runtime requires --node-id when using --home")
+                        })?;
+                        let network_id = network_id.ok_or_else(|| {
+                            anyhow!("status worker-runtime requires --network-id when using --home")
+                        })?;
+                        read_persisted_worker_runtime_status(&home, &node_id, &network_id)?
+                    }
+                };
                 render_worker_runtime_status(&payload, format)?
             }
         },
-        Command::Inspect(command) => {
-            match command.command {
-                InspectSubcommand::Manifest => {
-                    let payload = canonical_observability_manifest();
-                    render_observability_manifest(&payload, format)?
-                }
-                InspectSubcommand::Events {
-                    input,
-                    db,
-                    network_id,
-                    limit,
-                    job_id,
-                    session_id,
-                    device_id,
-                    event_kind,
-                } => {
-                    let mut events = match input {
-                        Some(input) => {
-                            let payload: ItemList<EventHistoryItemSnapshot> = load_json(&input)?;
-                            payload.into_items()
-                        }
-                        None => {
-                            let db = db.ok_or_else(|| {
-                            anyhow!("inspect events requires either <input> or --db with --network-id")
+        Command::Inspect(command) => match command.command {
+            InspectSubcommand::Manifest => {
+                let payload = canonical_observability_manifest();
+                render_observability_manifest(&payload, format)?
+            }
+            InspectSubcommand::Events {
+                input,
+                db,
+                network_id,
+                limit,
+                job_id,
+                session_id,
+                device_id,
+                event_kind,
+            } => {
+                let mut events = match input {
+                    Some(input) => {
+                        let payload: ItemList<EventHistoryItemSnapshot> = load_json(&input)?;
+                        payload.into_items()
+                    }
+                    None => {
+                        let db = db.ok_or_else(|| {
+                            anyhow!(
+                                "inspect events requires either <input> or --db with --network-id"
+                            )
                         })?;
-                            let network_id = network_id.ok_or_else(|| {
-                                anyhow!("inspect events requires --network-id when using --db")
-                            })?;
-                            let control_plane = ControlPlane::open(db)?;
-                            control_plane
-                                .event_history(&network_id)?
-                                .into_iter()
-                                .map(event_history_snapshot_from_live)
-                                .collect()
-                        }
-                    };
-                    if let Some(job_id) = job_id.as_deref() {
-                        events.retain(|event| event.job_id.as_deref() == Some(job_id));
+                        let network_id = network_id.ok_or_else(|| {
+                            anyhow!("inspect events requires --network-id when using --db")
+                        })?;
+                        let control_plane = ControlPlane::open(db)?;
+                        control_plane
+                            .event_history(&network_id)?
+                            .into_iter()
+                            .map(event_history_snapshot_from_live)
+                            .collect()
                     }
-                    if let Some(session_id) = session_id.as_deref() {
-                        events.retain(|event| event.session_id.as_deref() == Some(session_id));
-                    }
-                    if let Some(device_id) = device_id.as_deref() {
-                        events.retain(|event| event.device_id.as_deref() == Some(device_id));
-                    }
-                    if let Some(event_kind) = event_kind.as_deref() {
-                        events.retain(|event| event.event_kind == event_kind);
-                    }
-                    if let Some(limit) = limit {
-                        if events.len() > limit {
-                            events = events[events.len() - limit..].to_vec();
-                        }
-                    }
-                    render_event_history(&events, format)?
+                };
+                if let Some(job_id) = job_id.as_deref() {
+                    events.retain(|event| event.job_id.as_deref() == Some(job_id));
                 }
-                InspectSubcommand::Scheduler {
-                    input,
-                    db,
-                    network_id,
-                } => {
-                    let payload = match input {
-                        Some(input) => load_json(&input)?,
-                        None => {
-                            let db = db.ok_or_else(|| {
+                if let Some(session_id) = session_id.as_deref() {
+                    events.retain(|event| event.session_id.as_deref() == Some(session_id));
+                }
+                if let Some(device_id) = device_id.as_deref() {
+                    events.retain(|event| event.device_id.as_deref() == Some(device_id));
+                }
+                if let Some(event_kind) = event_kind.as_deref() {
+                    events.retain(|event| event.event_kind == event_kind);
+                }
+                if let Some(limit) = limit {
+                    if events.len() > limit {
+                        events = events[events.len() - limit..].to_vec();
+                    }
+                }
+                render_event_history(&events, format)?
+            }
+            InspectSubcommand::Scheduler {
+                input,
+                db,
+                network_id,
+            } => {
+                let payload = match input {
+                    Some(input) => load_json(&input)?,
+                    None => {
+                        let db = db.ok_or_else(|| {
                             anyhow!("inspect scheduler requires either <input> or --db with --network-id")
                         })?;
-                            let network_id = network_id.ok_or_else(|| {
-                                anyhow!("inspect scheduler requires --network-id when using --db")
-                            })?;
-                            let control_plane = ControlPlane::open(db)?;
-                            control_plane.scheduler_status(&network_id)?
-                        }
-                    };
-                    render_scheduler_status(&payload, format)?
-                }
-                InspectSubcommand::Job { input, db, job_id } => {
-                    let payload: JobSchedulerStatusResponse = match input {
-                        Some(input) => load_json(&input)?,
-                        None => {
-                            let db = db.ok_or_else(|| {
-                                anyhow!("inspect job requires either <input> or --db with --job-id")
-                            })?;
-                            let job_id = job_id.ok_or_else(|| {
-                                anyhow!("inspect job requires --job-id when using --db")
-                            })?;
-                            let control_plane = ControlPlane::open(db)?;
-                            control_plane.job_scheduler_status(&job_id)?
-                        }
-                    };
-                    render_job_scheduler_status(&payload, format)?
-                }
-                InspectSubcommand::WorkerLogs { input } => {
-                    let payload: WorkerLogStatusResponse = load_json(&input)?;
-                    render_worker_log_status(&payload, format)?
-                }
+                        let network_id = network_id.ok_or_else(|| {
+                            anyhow!("inspect scheduler requires --network-id when using --db")
+                        })?;
+                        let control_plane = ControlPlane::open(db)?;
+                        control_plane.scheduler_status(&network_id)?
+                    }
+                };
+                render_scheduler_status(&payload, format)?
             }
-        }
+            InspectSubcommand::Job { input, db, job_id } => {
+                let payload: JobSchedulerStatusResponse = match input {
+                    Some(input) => load_json(&input)?,
+                    None => {
+                        let db = db.ok_or_else(|| {
+                            anyhow!("inspect job requires either <input> or --db with --job-id")
+                        })?;
+                        let job_id = job_id.ok_or_else(|| {
+                            anyhow!("inspect job requires --job-id when using --db")
+                        })?;
+                        let control_plane = ControlPlane::open(db)?;
+                        control_plane.job_scheduler_status(&job_id)?
+                    }
+                };
+                render_job_scheduler_status(&payload, format)?
+            }
+            InspectSubcommand::WorkerLogs {
+                input,
+                home,
+                node_id,
+                network_id,
+                worker_id,
+                offset,
+                max_bytes,
+            } => {
+                let payload: WorkerLogStatusResponse = match input {
+                    Some(input) => load_json(&input)?,
+                    None => {
+                        let home = runtime_home_from_option(home)?;
+                        let node_id = node_id.ok_or_else(|| {
+                            anyhow!("inspect worker-logs requires --node-id when using --home")
+                        })?;
+                        let network_id = network_id.ok_or_else(|| {
+                            anyhow!("inspect worker-logs requires --network-id when using --home")
+                        })?;
+                        let worker_id = worker_id.ok_or_else(|| {
+                            anyhow!("inspect worker-logs requires --worker-id when using --home")
+                        })?;
+                        read_persisted_worker_logs(
+                            &home,
+                            &node_id,
+                            &network_id,
+                            &worker_id,
+                            offset,
+                            max_bytes,
+                        )?
+                    }
+                };
+                render_worker_log_status(&payload, format)?
+            }
+        },
         Command::Doctor(command) => {
             let payload: DoctorSnapshot = match command.input {
                 Some(input) => load_json(&input)?,
@@ -563,6 +639,13 @@ fn build_live_doctor_snapshot(db: &PathBuf, network_id: &str) -> Result<DoctorSn
         }),
         recovery: None,
     })
+}
+
+fn runtime_home_from_option(home: Option<PathBuf>) -> Result<RuntimeHome> {
+    match home {
+        Some(home) => Ok(RuntimeHome::new(home)),
+        None => RuntimeHome::discover().map_err(|error| anyhow!(error.to_string())),
+    }
 }
 
 fn work_session_metadata_from_status(

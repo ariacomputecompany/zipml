@@ -86,6 +86,13 @@ impl RuntimeHome {
             .join(format!("{worker_id}.log"))
     }
 
+    pub fn worker_runtime_status_path(&self, node_id: &str, network_id: &str) -> PathBuf {
+        self.node_dir(node_id)
+            .join("networks")
+            .join(network_id)
+            .join("runtime-status.json")
+    }
+
     pub fn ensure_worker_dirs(
         &self,
         node_id: &str,
@@ -93,6 +100,15 @@ impl RuntimeHome {
     ) -> Result<(), WorkerRuntimeError> {
         fs::create_dir_all(self.worker_dir(node_id, worker_id))?;
         fs::create_dir_all(self.logs_dir().join(node_id))?;
+        Ok(())
+    }
+
+    pub fn ensure_network_dirs(
+        &self,
+        node_id: &str,
+        network_id: &str,
+    ) -> Result<(), WorkerRuntimeError> {
+        fs::create_dir_all(self.node_dir(node_id).join("networks").join(network_id))?;
         Ok(())
     }
 

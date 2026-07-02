@@ -1,3 +1,5 @@
+use artifact::plan_restore;
+use artifact::RestorePlanRequest;
 use std::collections::BTreeMap;
 
 use time::format_description::well_known::Rfc3339;
@@ -15,6 +17,7 @@ use crate::{
     PreferenceSession, PreferenceSessionSeed, PreparedPreferenceStep, RuntimeCheckpoint,
 };
 use shared::WorkloadKind;
+use shared::{ArtifactTier, RestoreTargetKind};
 
 pub trait PreferenceWindowSource {
     fn load_window(
@@ -224,6 +227,22 @@ impl<S: PreferenceWindowSource, B: PreferenceTrainerBackend> PreferenceLearnerRu
             seed: self.seed.clone(),
         })?;
         if let Some(checkpoint) = self.checkpoints.last() {
+            plan_restore(&RestorePlanRequest {
+                checkpoint: checkpoint.checkpoint_record.clone(),
+                manifest: checkpoint.artifact_manifest.clone(),
+                target_device_id: self.seed.owner_device_id.clone(),
+                target_role: RestoreTargetKind::Learner,
+                target_parallelism_layout: shared::ParallelismLayout::single_process(),
+                preferred_source_tier: ArtifactTier::Hot,
+                require_integrity_verification: true,
+                session_id: Some(session.session_id.clone()),
+                started_at: now_rfc3339(),
+            })
+            .map_err(|error| {
+                PreferenceRuntimeError::Backend(format!(
+                    "preference restore plan failed: {error:?}"
+                ))
+            })?;
             self.backend.restore_checkpoint(&session, checkpoint)?;
         }
         self.backend_session = Some(session);
@@ -356,6 +375,14 @@ mod tests {
             .metric_publications
             .iter()
             .all(|publication| !publication.backend_state_reference.is_empty()));
+        assert!(report
+            .checkpoints
+            .iter()
+            .all(|checkpoint| checkpoint.checkpoint_record.artifact_manifest_id.is_some()));
+        assert!(report
+            .checkpoints
+            .iter()
+            .all(|checkpoint| !checkpoint.optimizer_state_shards.is_empty()));
     }
 
     #[test]
@@ -383,5 +410,9 @@ mod tests {
             first_report.final_state.windows_committed
         );
         assert!(resumed_report.metrics.restarts >= 1);
+        assert!(resumed_report
+            .checkpoints
+            .iter()
+            .all(|checkpoint| !checkpoint.tier_locations.is_empty()));
     }
 }

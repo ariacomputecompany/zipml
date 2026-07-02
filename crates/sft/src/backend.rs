@@ -639,13 +639,25 @@ impl NativeSftTrainerBackend {
             &checkpoint.optimizer_state_shards,
         )?;
         write_json(
+            directory.join("transfer_session.json"),
+            &checkpoint.transfer_session,
+        )?;
+        write_json(
+            directory.join("retention_policy.json"),
+            &checkpoint.retention_policy,
+        )?;
+        write_json(
+            directory.join("artifact_lineage.json"),
+            &checkpoint.artifact_lineage,
+        )?;
+        write_json(
             directory.join("checkpoint_envelope.json"),
             &NativeCheckpointEnvelope {
                 checkpoint_id: checkpoint.record.checkpoint_id.clone(),
                 manifest_id: checkpoint.artifact_manifest.manifest_id.clone(),
-                transfer_session_id: format!("{}-transfer", checkpoint.record.checkpoint_id),
-                retention_policy_id: format!("{}-retention", checkpoint.record.checkpoint_id),
-                lineage_id: format!("{}-lineage", checkpoint.record.checkpoint_id),
+                transfer_session_id: checkpoint.transfer_session.transfer_session_id.clone(),
+                retention_policy_id: checkpoint.retention_policy.policy_id.clone(),
+                lineage_id: checkpoint.artifact_lineage.lineage_id.clone(),
             },
         )?;
         Ok(())

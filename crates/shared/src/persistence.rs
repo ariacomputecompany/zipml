@@ -946,7 +946,7 @@ pub type PersistedDestructiveActionPolicyRecord = DestructiveActionPolicyRecord;
 
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 8,
+        schema_version: 9,
         tables: vec![
             table(
                 "networks",

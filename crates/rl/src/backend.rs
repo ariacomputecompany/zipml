@@ -149,9 +149,11 @@ pub struct NativeRlUpdateSummary {
     pub update_id: String,
     pub algorithm: NativeRlAlgorithm,
     pub optimizer_step: u64,
+    pub optimizer_steps_applied: u64,
     pub admitted_replay_count: usize,
     pub sample_count: usize,
     pub minibatch_count: usize,
+    pub effective_learning_rate: f64,
     pub policy_loss: f64,
     pub value_loss: f64,
     pub kl_penalty: f64,
@@ -194,6 +196,11 @@ struct PersistedNativeRlCheckpointState {
     session_id: String,
     backend_state_reference: String,
     job_id: String,
+    model_version_id: String,
+    adapter_version_id: Option<String>,
+    reference_model_version_id: Option<String>,
+    reward_model_version_id: Option<String>,
+    verifier_model_version_id: Option<String>,
     policy_sequence: u64,
     optimizer_step: u64,
     snapshot: NativeRlSessionSnapshot,
@@ -342,6 +349,11 @@ impl NativeRlTrainerBackend {
             session_id: snapshot.session_id.clone(),
             backend_state_reference: checkpoint.backend_state_reference.clone(),
             job_id: snapshot.job_id.clone(),
+            model_version_id: self.assets.model_version_id.clone(),
+            adapter_version_id: self.assets.adapter_version_id.clone(),
+            reference_model_version_id: self.assets.reference_model_version_id.clone(),
+            reward_model_version_id: self.assets.reward_model_version_id.clone(),
+            verifier_model_version_id: self.assets.verifier_model_version_id.clone(),
             policy_sequence: checkpoint.policy_sequence,
             optimizer_step: checkpoint.committed_step,
             snapshot: snapshot.clone(),
@@ -378,6 +390,17 @@ impl NativeRlTrainerBackend {
                 checkpoint.record.checkpoint_id, checkpoint.record.job_id, bundle.job_id
             )));
         }
+        if bundle.model_version_id != self.assets.model_version_id
+            || bundle.adapter_version_id != self.assets.adapter_version_id
+            || bundle.reference_model_version_id != self.assets.reference_model_version_id
+            || bundle.reward_model_version_id != self.assets.reward_model_version_id
+            || bundle.verifier_model_version_id != self.assets.verifier_model_version_id
+        {
+            return Err(RlRuntimeError::Backend(format!(
+                "checkpoint {} assets do not match current native rl backend assets",
+                checkpoint.record.checkpoint_id
+            )));
+        }
         Ok(bundle)
     }
 
@@ -406,14 +429,22 @@ impl NativeRlTrainerBackend {
         let mut samples = Vec::new();
         for replay in admitted_replays {
             if let Some(envelope) = load_rollout_envelope(replay) {
-                let mut envelope_samples =
-                    samples_from_envelope(replay, &envelope, target_policy_sequence);
+                let mut envelope_samples = samples_from_envelope(
+                    replay,
+                    &envelope,
+                    target_policy_sequence,
+                    self.config.off_policy_clip_micros,
+                );
                 if !envelope_samples.is_empty() {
                     samples.append(&mut envelope_samples);
                     continue;
                 }
             }
-            samples.extend(samples_from_metadata(replay, target_policy_sequence));
+            samples.extend(samples_from_metadata(
+                replay,
+                target_policy_sequence,
+                self.config.off_policy_clip_micros,
+            ));
         }
         samples
     }
@@ -424,6 +455,7 @@ impl NativeRlTrainerBackend {
         samples: &[SurrogateSample],
         admitted_replay_count: usize,
         optimizer_step: u64,
+        optimizer_steps_applied: u64,
         value_bias: f64,
     ) -> NativeRlUpdateSummary {
         let reward_mean = mean(samples.iter().map(|sample| sample.reward));
@@ -439,6 +471,8 @@ impl NativeRlTrainerBackend {
         let value_coef = micros_to_unit(self.config.value_loss_coef_micros);
         let kl_coef = micros_to_unit(self.config.kl_coef_micros);
         let entropy_coef = micros_to_unit(self.config.entropy_coef_micros);
+        let effective_learning_rate = micros_to_unit(self.config.learning_rate_micros)
+            / self.config.gradient_accumulation_steps as f64;
 
         let mut policy_loss = 0.0;
         let mut value_loss = 0.0;
@@ -501,9 +535,11 @@ impl NativeRlTrainerBackend {
             update_id: update_id.to_string(),
             algorithm: self.config.algorithm,
             optimizer_step,
+            optimizer_steps_applied,
             admitted_replay_count,
             sample_count: samples.len(),
             minibatch_count,
+            effective_learning_rate,
             policy_loss,
             value_loss,
             kl_penalty,
@@ -598,32 +634,39 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
         }
 
         let minibatch_target_samples = self.config.minibatch_target_samples;
+        let gradient_accumulation_steps = self.config.gradient_accumulation_steps as u64;
         let (current_optimizer_step, current_value_bias) = {
             let session_state = self.session_mut(session)?;
             (session_state.optimizer_step, session_state.value_bias)
         };
-        let next_optimizer_step = current_optimizer_step
-            .saturating_add(samples.len().max(1).div_ceil(minibatch_target_samples) as u64);
+        let minibatch_count = samples.len().max(1).div_ceil(minibatch_target_samples) as u64;
+        let optimizer_steps_applied = minibatch_count.div_ceil(gradient_accumulation_steps).max(1);
+        let next_optimizer_step = current_optimizer_step.saturating_add(optimizer_steps_applied);
         let mut summary = self.summarize_batch(
             &request.update_id,
             &samples,
             request.admitted_replays.len(),
             next_optimizer_step,
+            optimizer_steps_applied,
             current_value_bias,
         );
         let session_state = self.session_mut(session)?;
+        let effective_learning_rate = summary.effective_learning_rate;
 
-        session_state.optimizer_momentum =
-            (session_state.optimizer_momentum * 0.85) + (summary.clipped_gradient_norm * 0.15);
-        session_state.value_bias = (session_state.value_bias * 0.8) + (summary.reward_mean * 0.2);
+        session_state.optimizer_momentum = (session_state.optimizer_momentum
+            * (1.0 - effective_learning_rate))
+            + (summary.clipped_gradient_norm * effective_learning_rate);
+        session_state.value_bias = (session_state.value_bias * (1.0 - effective_learning_rate))
+            + (summary.reward_mean * effective_learning_rate);
         session_state.running_reward_mean =
             (session_state.running_reward_mean * 0.7) + (summary.reward_mean * 0.3);
         session_state.running_reward_variance =
             (session_state.running_reward_variance * 0.7) + (summary.reward_stddev.powi(2) * 0.3);
         session_state.running_kl_mean =
             (session_state.running_kl_mean * 0.7) + (summary.kl_penalty * 0.3);
-        session_state.loss_scale =
-            (session_state.loss_scale * 0.98).max(1.0) + (summary.entropy_bonus * 0.02);
+        session_state.loss_scale = ((session_state.loss_scale * (1.0 - effective_learning_rate))
+            .max(1.0))
+            + (summary.entropy_bonus * effective_learning_rate);
         session_state.optimizer_step = next_optimizer_step;
         session_state.policy_sequence = request.target_policy_sequence;
         session_state.processed_replay_count += request.admitted_replays.len() as u64;
@@ -709,9 +752,10 @@ fn samples_from_envelope(
     replay: &ReplayTrace,
     envelope: &RolloutTraceEnvelope,
     target_policy_sequence: u64,
+    off_policy_clip_micros: u64,
 ) -> Vec<SurrogateSample> {
     if envelope.samples.is_empty() {
-        return samples_from_metadata(replay, target_policy_sequence);
+        return samples_from_metadata(replay, target_policy_sequence, off_policy_clip_micros);
     }
 
     envelope
@@ -723,7 +767,11 @@ fn samples_from_envelope(
             value_target: value_target_from_rollout_sample(sample),
             kl_proxy: kl_proxy_from_rollout_sample(sample, replay, target_policy_sequence),
             entropy_proxy: entropy_proxy_from_rollout_sample(sample),
-            importance_weight: importance_weight_from_rollout_sample(sample, replay),
+            importance_weight: importance_weight_from_rollout_sample(
+                sample,
+                replay,
+                off_policy_clip_micros,
+            ),
         })
         .collect()
 }
@@ -731,6 +779,7 @@ fn samples_from_envelope(
 fn samples_from_metadata(
     replay: &ReplayTrace,
     target_policy_sequence: u64,
+    off_policy_clip_micros: u64,
 ) -> Vec<SurrogateSample> {
     let synthetic_count = replay.sample_count.clamp(1, 8) as usize;
     let reward_seed = stable_fraction(&replay.content_hash);
@@ -739,8 +788,9 @@ fn samples_from_metadata(
     let value_target = (replay.token_count as f64 / replay.sample_count.max(1) as f64) / 128.0;
     let kl_proxy = (replay.max_logprob_drift_micros as f64 / 1_000_000.0)
         + (target_policy_sequence as f64 * 0.0);
-    let importance_weight = (1.0 - (kl_proxy * 0.1))
-        .clamp(1.0 - micros_to_unit(250_000), 1.0 + micros_to_unit(250_000));
+    let off_policy_clip = micros_to_unit(off_policy_clip_micros);
+    let importance_weight =
+        (1.0 - (kl_proxy * 0.1)).clamp(1.0 - off_policy_clip, 1.0 + off_policy_clip);
 
     (0..synthetic_count)
         .map(|index| {
@@ -809,20 +859,25 @@ fn entropy_proxy_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
     (0.1 + length_ratio).min(1.0)
 }
 
-fn importance_weight_from_rollout_sample(sample: &RolloutSampleTrace, replay: &ReplayTrace) -> f64 {
+fn importance_weight_from_rollout_sample(
+    sample: &RolloutSampleTrace,
+    replay: &ReplayTrace,
+    off_policy_clip_micros: u64,
+) -> f64 {
+    let off_policy_clip = micros_to_unit(off_policy_clip_micros);
     if let (Some(policy), Some(reference)) = (
         sample.policy_logprob_micros,
         sample.reference_logprob_micros,
     ) {
         let ratio = ((policy - reference) as f64 / 1_000_000.0).exp();
-        return ratio.clamp(0.75, 1.25);
+        return ratio.clamp(1.0 - off_policy_clip, 1.0 + off_policy_clip);
     }
     let drift = sample
         .observed_logprob_drift_micros
         .unwrap_or(replay.max_logprob_drift_micros) as f64
         / 1_000_000.0;
     let raw = 1.0 - drift.min(0.5);
-    raw.clamp(0.75, 1.25)
+    raw.clamp(1.0 - off_policy_clip, 1.0 + off_policy_clip)
 }
 
 fn verifier_reward(verdict: Option<&str>) -> f64 {
@@ -1061,6 +1116,107 @@ mod tests {
             })
             .expect_err("mismatched model should fail");
         assert!(error.to_string().contains("does not match job model"));
+    }
+
+    #[test]
+    fn native_backend_rejects_restore_when_assets_drift() {
+        let root = artifact_root("restore-drift");
+        let mut writer = build_backend(&root).expect("writer backend");
+        let session = writer
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("session");
+        let replay = replay_with_trace_file("replay-restore-drift", 7, 240_000, "pass");
+        let result = writer
+            .run_update(
+                &session,
+                &BackendUpdateRequest {
+                    update_id: "update-restore-drift".to_string(),
+                    target_policy_sequence: 7,
+                    admitted_replays: vec![replay],
+                },
+            )
+            .expect("update");
+        let checkpoint = checkpoint(
+            "ckpt-restore-drift",
+            &result.backend_state_reference,
+            result.committed_step,
+        );
+        writer
+            .write_checkpoint(&session, &checkpoint)
+            .expect("checkpoint");
+
+        let mut reader = NativeRlTrainerBackend::new(
+            NativeRlTrainerAssets {
+                reward_model_version_id: Some("reward-v2".to_string()),
+                ..trainer_assets()
+            },
+            NativeRlConfig {
+                artifact_root: root,
+                ..NativeRlConfig::default()
+            },
+        )
+        .expect("reader backend");
+        let resumed = reader
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("resumed session");
+        let error = reader
+            .restore_checkpoint(&resumed, &checkpoint)
+            .expect_err("asset drift should fail");
+        assert!(error
+            .to_string()
+            .contains("assets do not match current native rl backend assets"));
+    }
+
+    #[test]
+    fn native_backend_applies_gradient_accumulation_and_off_policy_clipping() {
+        let root = artifact_root("config-driven");
+        let mut backend = NativeRlTrainerBackend::new(
+            trainer_assets(),
+            NativeRlConfig {
+                algorithm: NativeRlAlgorithm::Ppo,
+                minibatch_target_samples: 1,
+                gradient_accumulation_steps: 4,
+                off_policy_clip_micros: 50_000,
+                artifact_root: root,
+                ..NativeRlConfig::default()
+            },
+        )
+        .expect("config valid");
+        let session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("session");
+        let replay = replay_with_trace_file("replay-config", 7, 300_000, "pass");
+
+        let result = backend
+            .run_update(
+                &session,
+                &BackendUpdateRequest {
+                    update_id: "update-config".to_string(),
+                    target_policy_sequence: 7,
+                    admitted_replays: vec![replay],
+                },
+            )
+            .expect("update");
+
+        assert_eq!(result.committed_step, 1);
+        let snapshot = backend
+            .session_snapshot(&session.session_id)
+            .expect("snapshot");
+        let update = snapshot.last_update.as_ref().expect("update summary");
+        assert_eq!(update.minibatch_count, 2);
+        assert_eq!(update.optimizer_steps_applied, 1);
+        assert!(update.effective_learning_rate > 0.0);
+        assert!(update.importance_weight_mean <= 1.05);
+        assert!(update.importance_weight_mean >= 0.95);
     }
 
     fn build_backend(root: &Path) -> Result<NativeRlTrainerBackend, RlRuntimeError> {

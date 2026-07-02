@@ -1,3 +1,4 @@
+use artifact::{materialize_checkpoint, CheckpointMaterializationRequest, TrainerStateComponent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
@@ -8,15 +9,16 @@ pub mod runtime;
 pub mod types;
 
 use shared::{
-    authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactTier, AuthorizationDeniedReason,
+    authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactFormat, ArtifactKind,
+    ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, CheckpointRecord, CheckpointRestoreCompatibility,
     DataLeaseState, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
-    EvaluationResult, PreferenceOptimizationMethod, PreferenceShard, PreferenceShardSourceKind,
-    PreferenceVersionBinding, PreferenceWindowContract, PreferenceWorkloadContract,
-    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
-    ReplayTraceState, RoleKind, RolePermissionPolicyRecord, RuntimeFamily, RuntimeMode,
-    RuntimeOwnershipMode, RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent,
-    SensitiveActionKind, TrainingJob, WorkerTrustRecord, WorkloadKind,
+    EvaluationResult, IntegrityAlgorithm, OptimizerStateShardRecord, PreferenceOptimizationMethod,
+    PreferenceShard, PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
+    PreferenceWorkloadContract, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, RoleKind, RolePermissionPolicyRecord,
+    RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, RuntimeSecuritySnapshot, SecuredResourceKind,
+    SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkerTrustRecord, WorkloadKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +342,11 @@ pub struct PreferenceCheckpointState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeCheckpoint {
     pub checkpoint_record: CheckpointRecord,
+    pub artifact_manifest: ArtifactManifestRecord,
+    #[serde(default)]
+    pub tier_locations: Vec<ArtifactTierLocationRecord>,
+    #[serde(default)]
+    pub optimizer_state_shards: Vec<OptimizerStateShardRecord>,
     pub runtime_state: PreferenceCheckpointState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_state_reference: Option<String>,
@@ -570,40 +577,63 @@ impl PreferenceSession {
     }
 
     pub fn checkpoint(&self, checkpoint_id: &str, created_at: &str) -> RuntimeCheckpoint {
+        let checkpoint_record = CheckpointRecord {
+            checkpoint_id: checkpoint_id.to_string(),
+            job_id: self.seed.job.job_id.clone(),
+            model_version_id: self
+                .seed
+                .contract
+                .version_binding
+                .policy_model_version_id
+                .clone(),
+            adapter_version_id: self
+                .seed
+                .contract
+                .version_binding
+                .policy_adapter_version_id
+                .clone(),
+            workload_kind: self.seed.contract.workload_kind,
+            step: self.state.optimizer_steps,
+            global_sample_count: self.state.pairs_consumed,
+            size_bytes: self.state.pairs_consumed.saturating_mul(256).max(4_096),
+            storage_uri: format!(
+                "checkpoint://preference/{}/{}",
+                self.seed.job.job_id, checkpoint_id
+            ),
+            content_hash: format!(
+                "binding:{}:window:{}:step:{}",
+                self.state.binding_id, self.state.next_window_index, self.state.optimizer_steps
+            ),
+            artifact_manifest_id: None,
+            storage_tier: Some(ArtifactTier::Hot),
+            parallelism_layout: Some(shared::ParallelismLayout::single_process()),
+            restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
+            created_at: created_at.to_string(),
+        };
+        let materialization = materialize_checkpoint(&CheckpointMaterializationRequest {
+            checkpoint: checkpoint_record.clone(),
+            created_by_device_id: self.seed.owner_device_id.clone(),
+            role: self.seed.role,
+            source_tier: ArtifactTier::Hot,
+            target_tier: ArtifactTier::Warm,
+            chunk_size_bytes: 4_096,
+            resumable: true,
+            retention_class: shared::RetentionClass::Job,
+            keep_hot_until: Some(created_at.to_string()),
+            keep_warm_until: None,
+            delete_after: created_at.to_string(),
+            components: preference_checkpoint_components(self, checkpoint_id),
+        })
+        .expect("preference checkpoint materialization should remain valid");
         RuntimeCheckpoint {
             checkpoint_record: CheckpointRecord {
-                checkpoint_id: checkpoint_id.to_string(),
-                job_id: self.seed.job.job_id.clone(),
-                model_version_id: self
-                    .seed
-                    .contract
-                    .version_binding
-                    .policy_model_version_id
-                    .clone(),
-                adapter_version_id: self
-                    .seed
-                    .contract
-                    .version_binding
-                    .policy_adapter_version_id
-                    .clone(),
-                workload_kind: self.seed.contract.workload_kind,
-                step: self.state.optimizer_steps,
-                global_sample_count: self.state.pairs_consumed,
-                size_bytes: self.state.pairs_consumed.saturating_mul(256),
-                storage_uri: format!(
-                    "checkpoint://preference/{}/{}",
-                    self.seed.job.job_id, checkpoint_id
-                ),
-                content_hash: format!(
-                    "binding:{}:window:{}:step:{}",
-                    self.state.binding_id, self.state.next_window_index, self.state.optimizer_steps
-                ),
-                artifact_manifest_id: None,
-                storage_tier: Some(ArtifactTier::Hot),
-                parallelism_layout: Some(shared::ParallelismLayout::single_process()),
-                restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
-                created_at: created_at.to_string(),
+                artifact_manifest_id: Some(materialization.manifest.manifest_id.clone()),
+                storage_tier: Some(ArtifactTier::Warm),
+                ..checkpoint_record
             },
+            artifact_manifest: materialization.manifest,
+            tier_locations: materialization.tier_locations,
+            optimizer_state_shards: materialization.optimizer_shards,
             runtime_state: self.state.clone(),
             backend_state_reference: None,
         }
@@ -944,6 +974,81 @@ fn method_label(method: PreferenceOptimizationMethod) -> &'static str {
         PreferenceOptimizationMethod::Kto => "kto",
         PreferenceOptimizationMethod::OnlineDpo => "online_dpo",
     }
+}
+
+fn preference_checkpoint_components(
+    session: &PreferenceSession,
+    checkpoint_id: &str,
+) -> Vec<TrainerStateComponent> {
+    let checkpoint_root = format!(
+        "checkpoint://preference/{}/{}",
+        session.seed.job.job_id, checkpoint_id
+    );
+    let checkpoint_kind = if session
+        .seed
+        .contract
+        .version_binding
+        .policy_adapter_version_id
+        .is_some()
+    {
+        ArtifactKind::AdapterCheckpoint
+    } else {
+        ArtifactKind::ModelCheckpoint
+    };
+    vec![
+        TrainerStateComponent {
+            component_id: "preference-state".to_string(),
+            artifact_kind: checkpoint_kind,
+            format: ArtifactFormat::Jsonl,
+            role: Some(session.seed.role),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: session.state.pairs_consumed.saturating_mul(128).max(2_048),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:preference-state"),
+            },
+            storage_uri: format!("{checkpoint_root}/preference-state.json"),
+        },
+        TrainerStateComponent {
+            component_id: "version-binding".to_string(),
+            artifact_kind: checkpoint_kind,
+            format: ArtifactFormat::Jsonl,
+            role: None,
+            shard_key: None,
+            size_bytes: 1_024,
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:binding"),
+            },
+            storage_uri: format!("{checkpoint_root}/version-binding.json"),
+        },
+        TrainerStateComponent {
+            component_id: "optimizer-rank-0".to_string(),
+            artifact_kind: ArtifactKind::OptimizerStateShard,
+            format: ArtifactFormat::Npz,
+            role: Some(session.seed.role),
+            shard_key: Some("rank-0".to_string()),
+            size_bytes: 4_096 + session.state.optimizer_steps.saturating_mul(64),
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:optimizer"),
+            },
+            storage_uri: format!("{checkpoint_root}/optimizer-rank-0.npz"),
+        },
+        TrainerStateComponent {
+            component_id: "replay-bindings".to_string(),
+            artifact_kind: ArtifactKind::ReplayTraceBundle,
+            format: ArtifactFormat::Jsonl,
+            role: None,
+            shard_key: None,
+            size_bytes: 1_024,
+            checksum: shared::ArtifactChecksum {
+                algorithm: IntegrityAlgorithm::Sha256,
+                value: format!("sha256:{checkpoint_id}:replay-bindings"),
+            },
+            storage_uri: format!("{checkpoint_root}/replay-bindings.json"),
+        },
+    ]
 }
 
 fn validate_persisted_inputs(

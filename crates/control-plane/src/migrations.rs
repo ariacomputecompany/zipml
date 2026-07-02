@@ -1,3 +1,7 @@
+use rusqlite::Connection;
+
+pub const ROLLOUT_ENGINE_STATUS_MIGRATION_VERSION: i64 = 7;
+
 pub const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -867,4 +871,68 @@ CREATE TABLE IF NOT EXISTS curriculum_stages (
     FOREIGN KEY(curriculum_id) REFERENCES curriculum_snapshots(curriculum_id)
 );
 "#,
+    r#"
+-- rollout engine status schema expansion is applied programmatically to support
+-- upgrades from pre-existing sqlite files without duplicating columns on fresh databases.
+"#,
 ];
+
+pub fn apply_post_migration_steps(conn: &Connection, version: i64) -> rusqlite::Result<()> {
+    if version == ROLLOUT_ENGINE_STATUS_MIGRATION_VERSION {
+        ensure_rollout_engine_status_columns(conn)?;
+    }
+    Ok(())
+}
+
+fn ensure_rollout_engine_status_columns(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(
+        conn,
+        "rollout_engine_status_snapshots",
+        "bound_tokenizer_id",
+        "ALTER TABLE rollout_engine_status_snapshots ADD COLUMN bound_tokenizer_id TEXT",
+    )?;
+    ensure_column(
+        conn,
+        "rollout_engine_status_snapshots",
+        "active_routing_artifact_id",
+        "ALTER TABLE rollout_engine_status_snapshots ADD COLUMN active_routing_artifact_id TEXT",
+    )?;
+    ensure_column(
+        conn,
+        "rollout_engine_status_snapshots",
+        "active_batch_count",
+        "ALTER TABLE rollout_engine_status_snapshots ADD COLUMN active_batch_count INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "rollout_engine_status_snapshots",
+        "pending_prompt_count",
+        "ALTER TABLE rollout_engine_status_snapshots ADD COLUMN pending_prompt_count INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "rollout_engine_status_snapshots",
+        "draining",
+        "ALTER TABLE rollout_engine_status_snapshots ADD COLUMN draining INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> rusqlite::Result<()> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let existing_name: String = row.get(1)?;
+        if existing_name == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(alter_sql)?;
+    Ok(())
+}

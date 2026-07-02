@@ -185,6 +185,7 @@ dependencies = [
  "serde_json",
  "shared",
  "tempfile",
+ "worker",
 ]
 
 [[package]]
@@ -426,7 +427,9 @@ dependencies = [
 name = "preference"
 version = "0.1.0"
 dependencies = [
+ "artifact",
  "serde",
+ "serde_json",
  "shared",
  "time",
 ]

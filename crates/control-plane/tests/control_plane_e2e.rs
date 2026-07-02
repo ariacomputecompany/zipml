@@ -2,6 +2,7 @@ use control_plane::{
     ArtifactRegistration, CheckpointCustodyRecord, CheckpointRegistration, ControlPlane, ErrorCode,
     VersionPublicationKind, VersionPublicationRecord,
 };
+use rusqlite::Connection;
 use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord,
     ArtifactCleanupRecord, ArtifactFormat, ArtifactKind, ArtifactLineageRecord,
@@ -24,6 +25,7 @@ use shared::{
     SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportCapabilityTier,
     TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
+use tempfile::tempdir;
 
 fn sample_capabilities() -> DeviceCapabilities {
     let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
@@ -544,6 +546,87 @@ fn engineer_two_flow_is_durable_and_queryable() {
             expert_count: Some(16),
         }
     );
+}
+
+#[test]
+fn rollout_engine_status_migration_upgrades_existing_sqlite_files() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("control-plane.sqlite");
+    let conn = Connection::open(&db_path).expect("open sqlite");
+    conn.execute_batch(
+        r#"
+CREATE TABLE schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE rollout_engine_status_snapshots (
+    engine_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    execution_island_id TEXT NOT NULL,
+    model_version_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    ring_position INTEGER NOT NULL,
+    assigned_capacity_units INTEGER NOT NULL,
+    backend_contract_hash TEXT,
+    compatibility_class TEXT NOT NULL,
+    fast_path_eligible INTEGER NOT NULL,
+    island_class TEXT NOT NULL,
+    transport_tier TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    backend_version TEXT NOT NULL,
+    active_weight_version_label TEXT,
+    determinism_mode TEXT NOT NULL,
+    paused_request_count INTEGER NOT NULL,
+    resumed_request_count INTEGER NOT NULL,
+    refit_in_progress INTEGER NOT NULL,
+    refit_method TEXT,
+    refit_propagation_lag_ms INTEGER,
+    memory_regions_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#,
+    )
+    .expect("seed legacy schema");
+    for version in 1..=6_i64 {
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![version, "2026-07-02T00:00:00Z"],
+        )
+        .expect("insert migration row");
+    }
+    drop(conn);
+
+    let control_plane = ControlPlane::open(&db_path).expect("migrate existing db");
+    drop(control_plane);
+
+    let conn = Connection::open(&db_path).expect("reopen sqlite");
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(rollout_engine_status_snapshots)")
+        .expect("prepare pragma");
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query pragma")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect column names");
+
+    assert!(rows.iter().any(|name| name == "bound_tokenizer_id"));
+    assert!(rows.iter().any(|name| name == "active_routing_artifact_id"));
+    assert!(rows.iter().any(|name| name == "active_batch_count"));
+    assert!(rows.iter().any(|name| name == "pending_prompt_count"));
+    assert!(rows.iter().any(|name| name == "draining"));
+
+    let latest_version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .expect("latest schema migration version");
+    assert_eq!(latest_version, 7);
 }
 
 #[test]

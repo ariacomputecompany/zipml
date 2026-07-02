@@ -96,6 +96,12 @@ fn native_backend_packs_response_only_targets_and_publishes_merged_export() {
         .join("checkpoints")
         .join(&report.checkpoints[0].record.checkpoint_id);
     let manifest = fs::read_to_string(checkpoint_root.join("manifest.json")).expect("manifest");
+    let transfer_session = fs::read_to_string(checkpoint_root.join("transfer_session.json"))
+        .expect("transfer session");
+    let retention_policy = fs::read_to_string(checkpoint_root.join("retention_policy.json"))
+        .expect("retention policy");
+    let artifact_lineage = fs::read_to_string(checkpoint_root.join("artifact_lineage.json"))
+        .expect("artifact lineage");
     let publication_repo = fs::read_to_string(
         workspace
             .path()
@@ -115,6 +121,9 @@ fn native_backend_packs_response_only_targets_and_publishes_merged_export() {
     )
     .expect("publication assets");
     assert!(manifest.contains("\"artifact_kind\": \"adapter_checkpoint\""));
+    assert!(transfer_session.contains("\"status\": \"pending\""));
+    assert!(retention_policy.contains("\"retention_class\": \"job\""));
+    assert!(artifact_lineage.contains("\"source_kind\": \"checkpoint_materialization\""));
     assert!(publication_repo.contains("\"repo_id\": \"net-1/model-v1\""));
     assert!(publication_assets.contains("\"asset_kind\": \"tokenizer\""));
 }

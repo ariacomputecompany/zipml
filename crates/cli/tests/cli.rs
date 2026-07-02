@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use control_plane::ControlPlane;
@@ -16,6 +18,10 @@ use shared::{
     WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
 use tempfile::TempDir;
+use worker::{
+    read_persisted_worker_logs, read_persisted_worker_runtime_status, RuntimeHome,
+    WorkerRuntimeHost,
+};
 
 fn bin() -> Command {
     Command::cargo_bin("zipml").expect("zipml binary")
@@ -238,6 +244,81 @@ fn seed_live_control_plane(temp: &TempDir, session_error: Option<&str>) -> PathB
         .expect("record scheduler event");
 
     db
+}
+
+fn seed_live_worker_runtime(temp: &TempDir) -> (PathBuf, String, String) {
+    let home = RuntimeHome::new(temp.path().join("zipml-home"));
+    let mut host = WorkerRuntimeHost::new(
+        "net-worker",
+        home.clone(),
+        shared::SampleTransportConfig::default(),
+        shared::DrainCoordinatorConfig::default(),
+    )
+    .expect("worker host");
+    let node_id = host.node_identity().node_id.clone();
+
+    host.launch_worker(shared::WorkerProcessSpec {
+        worker_id: "worker-live".to_string(),
+        network_id: "net-worker".to_string(),
+        device_id: "device-live".to_string(),
+        role: RoleKind::Actor,
+        workload_kind: WorkloadKind::RlRollout,
+        command: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo live-worker-log".to_string(),
+        ],
+        env: Vec::new(),
+        cwd: None,
+        heartbeat_ttl_ms: 5_000,
+        restart_policy: shared::RestartPolicy {
+            max_restarts: 0,
+            restart_backoff_ms: 0,
+            restart_on_clean_exit: false,
+        },
+        capacity_units: 2,
+    })
+    .expect("launch worker");
+    host.enqueue_sample(shared::SampleEnvelope {
+        sample_id: "sample-live".to_string(),
+        session_id: "session-live".to_string(),
+        payload_bytes: 64,
+    })
+    .expect("enqueue sample");
+    wait_for_worker_log(
+        &home,
+        &node_id,
+        "net-worker",
+        "worker-live",
+        "live-worker-log",
+    );
+    host.persist_status().expect("persist status");
+    let persisted = read_persisted_worker_runtime_status(&home, &node_id, "net-worker")
+        .expect("read persisted status");
+    assert_eq!(persisted.workers.len(), 1);
+    (home.root().to_path_buf(), node_id, "net-worker".to_string())
+}
+
+fn wait_for_worker_log(
+    home: &RuntimeHome,
+    node_id: &str,
+    network_id: &str,
+    worker_id: &str,
+    needle: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let logs = read_persisted_worker_logs(home, node_id, network_id, worker_id, 0, 256)
+            .expect("read persisted worker logs");
+        if logs.log.chunk.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for worker log chunk to contain {needle}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn fixture_topology() -> serde_json::Value {
@@ -859,6 +940,47 @@ fn inspect_worker_logs_renders_streamed_chunk() {
             "worker_log: node=node-1 worker=worker-1",
         ))
         .stdout(predicate::str::contains("worker restarted"));
+}
+
+#[test]
+fn status_worker_runtime_reads_live_home_snapshot() {
+    let temp = TempDir::new().unwrap();
+    let (home, node_id, network_id) = seed_live_worker_runtime(&temp);
+
+    bin()
+        .args(["status", "worker-runtime", "--home"])
+        .arg(home)
+        .args(["--node-id", &node_id, "--network-id", &network_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "worker_runtime: network=net-worker",
+        ))
+        .stdout(predicate::str::contains("worker=worker-live role=Actor"));
+}
+
+#[test]
+fn inspect_worker_logs_reads_live_home_snapshot() {
+    let temp = TempDir::new().unwrap();
+    let (home, node_id, network_id) = seed_live_worker_runtime(&temp);
+
+    bin()
+        .args(["inspect", "worker-logs", "--home"])
+        .arg(home)
+        .args([
+            "--node-id",
+            &node_id,
+            "--network-id",
+            &network_id,
+            "--worker-id",
+            "worker-live",
+            "--max-bytes",
+            "256",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker_log: node="))
+        .stdout(predicate::str::contains("live-worker-log"));
 }
 
 #[test]

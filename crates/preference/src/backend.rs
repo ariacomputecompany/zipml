@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::types::{PreferenceMetricPublication, PreferenceWindowBatch};
 use crate::{
     PreferenceOptimizationMethod, PreferenceRuntimeError, PreferenceSessionSeed,
     PreferenceWindowResult, PreparedPreferenceStep, RuntimeCheckpoint,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSession {
@@ -66,13 +69,14 @@ pub trait PreferenceTrainerBackend {
     ) -> Result<(), PreferenceRuntimeError>;
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NativePreferenceBackend {
+    artifact_root: PathBuf,
     sessions: BTreeMap<String, NativeSessionState>,
     checkpoint_registry: BTreeMap<String, NativeSessionState>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct NativeSessionState {
     method: PreferenceOptimizationMethod,
     optimizer_steps: u64,
@@ -81,6 +85,21 @@ struct NativeSessionState {
     second_moment: f64,
     pending_gradient: f64,
     windows_processed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PersistedPreferenceCheckpointBundle {
+    checkpoint_id: String,
+    session_id: String,
+    backend_state_reference: String,
+    state: NativeSessionState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedPreferencePublicationBundle {
+    publication: PreferenceMetricPublication,
+    session_id: String,
+    backend_name: String,
 }
 
 impl NativeSessionState {
@@ -94,6 +113,66 @@ impl NativeSessionState {
             pending_gradient: 0.0,
             windows_processed: 0,
         }
+    }
+}
+
+impl Default for NativePreferenceBackend {
+    fn default() -> Self {
+        Self::new(std::env::temp_dir().join("zipml-native-preference"))
+            .expect("default preference backend should build")
+    }
+}
+
+impl NativePreferenceBackend {
+    pub fn new(artifact_root: PathBuf) -> Result<Self, PreferenceRuntimeError> {
+        fs::create_dir_all(artifact_root.join("checkpoints")).map_err(io_error)?;
+        fs::create_dir_all(artifact_root.join("metrics")).map_err(io_error)?;
+        Ok(Self {
+            artifact_root,
+            sessions: BTreeMap::new(),
+            checkpoint_registry: BTreeMap::new(),
+        })
+    }
+
+    pub fn checkpoint_bundle_path(&self, checkpoint_id: &str) -> PathBuf {
+        self.artifact_root
+            .join("checkpoints")
+            .join(checkpoint_id)
+            .join("state.json")
+    }
+
+    pub fn metric_publication_path(&self, publication_id: &str) -> PathBuf {
+        self.artifact_root
+            .join("metrics")
+            .join(format!("{publication_id}.json"))
+    }
+
+    fn checkpoint_directory(&self, checkpoint_id: &str) -> PathBuf {
+        self.artifact_root.join("checkpoints").join(checkpoint_id)
+    }
+
+    fn load_checkpoint_bundle(
+        &self,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<PersistedPreferenceCheckpointBundle, PreferenceRuntimeError> {
+        let state_ref = checkpoint.backend_state_reference.as_ref().ok_or_else(|| {
+            PreferenceRuntimeError::InvalidCheckpointReference(
+                "preference checkpoint is missing backend_state_reference".to_string(),
+            )
+        })?;
+        let raw = fs::read_to_string(
+            self.checkpoint_bundle_path(&checkpoint.checkpoint_record.checkpoint_id),
+        )
+        .map_err(io_error)?;
+        let bundle: PersistedPreferenceCheckpointBundle =
+            serde_json::from_str(&raw).map_err(json_error)?;
+        if &bundle.backend_state_reference != state_ref {
+            return Err(PreferenceRuntimeError::InvalidCheckpointReference(format!(
+                "backend state reference {state_ref} does not match persisted {}",
+                bundle.backend_state_reference
+            )));
+        }
+        Ok(bundle)
     }
 }
 
@@ -135,12 +214,22 @@ impl PreferenceTrainerBackend for NativePreferenceBackend {
             .checkpoint_registry
             .get(state_ref)
             .cloned()
+            .map(|state| PersistedPreferenceCheckpointBundle {
+                checkpoint_id: checkpoint.checkpoint_record.checkpoint_id.clone(),
+                session_id: session.session_id.clone(),
+                backend_state_reference: state_ref.clone(),
+                state,
+            })
+            .or_else(|| self.load_checkpoint_bundle(checkpoint).ok())
             .ok_or_else(|| {
                 PreferenceRuntimeError::InvalidCheckpointReference(format!(
                     "backend state reference {state_ref} is not available for restore"
                 ))
             })?;
-        self.sessions.insert(session.session_id.clone(), state);
+        self.checkpoint_registry
+            .insert(state_ref.clone(), state.state.clone());
+        self.sessions
+            .insert(session.session_id.clone(), state.state);
         Ok(())
     }
 
@@ -264,15 +353,52 @@ impl PreferenceTrainerBackend for NativePreferenceBackend {
                 "preference checkpoint is missing backend_state_reference".to_string(),
             )
         })?;
+        let directory = self.checkpoint_directory(&checkpoint.checkpoint_record.checkpoint_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        let bundle = PersistedPreferenceCheckpointBundle {
+            checkpoint_id: checkpoint.checkpoint_record.checkpoint_id.clone(),
+            session_id: session.session_id.clone(),
+            backend_state_reference: state_ref.clone(),
+            state: state.clone(),
+        };
         self.checkpoint_registry.insert(state_ref.clone(), state);
+        write_json(directory.join("state.json"), &bundle)?;
+        write_json(
+            directory.join("checkpoint.json"),
+            &checkpoint.checkpoint_record,
+        )?;
+        write_json(
+            directory.join("manifest.json"),
+            &checkpoint.artifact_manifest,
+        )?;
+        write_json(
+            directory.join("tier_locations.json"),
+            &checkpoint.tier_locations,
+        )?;
+        write_json(
+            directory.join("optimizer_shards.json"),
+            &checkpoint.optimizer_state_shards,
+        )?;
+        write_json(
+            directory.join("runtime_state.json"),
+            &checkpoint.runtime_state,
+        )?;
         Ok(())
     }
 
     fn publish_metrics(
         &mut self,
-        _session: &BackendSession,
-        _publication: &PreferenceMetricPublication,
+        session: &BackendSession,
+        publication: &PreferenceMetricPublication,
     ) -> Result<(), PreferenceRuntimeError> {
+        write_json(
+            self.metric_publication_path(&publication.publication_id),
+            &PersistedPreferencePublicationBundle {
+                publication: publication.clone(),
+                session_id: session.session_id.clone(),
+                backend_name: self.backend_name().to_string(),
+            },
+        )?;
         Ok(())
     }
 }
@@ -328,4 +454,193 @@ fn softplus(value: f64) -> f64 {
 
 fn log_sigmoid(value: f64) -> f64 {
     -softplus(-value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{demo_window_source, PreferenceWindowSource};
+    use crate::{demo_seed, PreferenceSession};
+    use shared::WorkloadKind;
+
+    #[test]
+    fn restores_backend_state_from_written_checkpoint() {
+        let seed = demo_seed(WorkloadKind::Dpo);
+        let session_seed = seed.clone();
+        let mut backend = NativePreferenceBackend::default();
+        let backend_session = backend
+            .start_session(&BackendStartRequest { seed })
+            .expect("start session");
+        let planner = PreferenceSession::open(session_seed.clone()).expect("open session");
+        let step = planner
+            .planned_steps()
+            .expect("planned steps")
+            .into_iter()
+            .next()
+            .expect("first step");
+        let batch = demo_window_source(WorkloadKind::Dpo)
+            .load_window(&step)
+            .expect("load window");
+
+        let result = backend
+            .run_window(
+                &backend_session,
+                &BackendWindowRequest {
+                    step: step.clone(),
+                    method: PreferenceOptimizationMethod::Dpo,
+                    gradient_accumulation_steps: 2,
+                    batch,
+                },
+            )
+            .expect("run window");
+        let mut checkpoint = planner.checkpoint("backend-test", "2026-07-02T00:00:00Z");
+        checkpoint.backend_state_reference = Some(result.backend_state_reference.clone());
+        backend
+            .write_checkpoint(&backend_session, &checkpoint)
+            .expect("write checkpoint");
+
+        let restored_session = backend
+            .start_session(&BackendStartRequest {
+                seed: session_seed.clone(),
+            })
+            .expect("start restored session");
+        backend
+            .restore_checkpoint(&restored_session, &checkpoint)
+            .expect("restore checkpoint");
+
+        let next_step = step.window.clone();
+        let second_batch = demo_window_source(WorkloadKind::Dpo)
+            .load_window(&PreparedPreferenceStep {
+                window: next_step,
+                ..step
+            })
+            .expect("load second batch");
+        let resumed = backend
+            .run_window(
+                &restored_session,
+                &BackendWindowRequest {
+                    step: planner
+                        .planned_steps()
+                        .expect("steps")
+                        .into_iter()
+                        .next()
+                        .expect("first step"),
+                    method: PreferenceOptimizationMethod::Dpo,
+                    gradient_accumulation_steps: 2,
+                    batch: second_batch,
+                },
+            )
+            .expect("resume run");
+
+        assert!(
+            resumed
+                .backend_state_reference
+                .contains(&restored_session.session_id),
+            "restored backend should continue emitting session-scoped state references"
+        );
+    }
+
+    #[test]
+    fn rejects_restore_without_backend_state_reference() {
+        let seed = demo_seed(WorkloadKind::Orpo);
+        let planner = PreferenceSession::open(seed.clone()).expect("open session");
+        let mut backend = NativePreferenceBackend::default();
+        let session = backend
+            .start_session(&BackendStartRequest { seed })
+            .expect("start session");
+        let checkpoint = planner.checkpoint("missing-backend-state", "2026-07-02T00:00:00Z");
+
+        let error = backend
+            .restore_checkpoint(&session, &checkpoint)
+            .expect_err("restore should fail without backend state reference");
+        assert!(matches!(
+            error,
+            PreferenceRuntimeError::InvalidCheckpointReference(_)
+        ));
+    }
+}
+
+fn io_error(error: std::io::Error) -> PreferenceRuntimeError {
+    PreferenceRuntimeError::Backend(error.to_string())
+}
+
+fn json_error(error: serde_json::Error) -> PreferenceRuntimeError {
+    PreferenceRuntimeError::Backend(error.to_string())
+}
+
+fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), PreferenceRuntimeError> {
+    if let Some(parent) = Path::new(&path).parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    fs::write(path, serde_json::to_vec_pretty(value).map_err(json_error)?).map_err(io_error)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use crate::demo_seed;
+    use shared::WorkloadKind;
+
+    #[test]
+    fn native_preference_backend_persists_checkpoint_bundle_and_restores() {
+        let root = std::env::temp_dir().join(format!(
+            "zipml-pref-backend-{}",
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let mut writer = NativePreferenceBackend::new(root.clone()).expect("backend");
+        let seed = demo_seed(WorkloadKind::Dpo);
+        let session = writer
+            .start_session(&BackendStartRequest { seed: seed.clone() })
+            .expect("start session");
+        let checkpoint = crate::PreferenceSession::open(seed.clone())
+            .expect("session")
+            .checkpoint("ckpt-backend-1", "2026-07-02T13:30:00Z");
+        let mut checkpoint = checkpoint;
+        checkpoint.backend_state_reference = Some("backend-ref-1".to_string());
+
+        writer
+            .write_checkpoint(&session, &checkpoint)
+            .expect("write checkpoint");
+        assert!(writer.checkpoint_bundle_path("ckpt-backend-1").exists());
+
+        let mut reader = NativePreferenceBackend::new(root).expect("backend");
+        let restored_session = reader
+            .start_session(&BackendStartRequest { seed })
+            .expect("start session");
+        reader
+            .restore_checkpoint(&restored_session, &checkpoint)
+            .expect("restore checkpoint");
+        assert!(reader.sessions.contains_key(&restored_session.session_id));
+    }
+
+    #[test]
+    fn native_preference_backend_persists_metric_publications() {
+        let root = std::env::temp_dir().join(format!(
+            "zipml-pref-metrics-{}",
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let mut backend = NativePreferenceBackend::new(root.clone()).expect("backend");
+        let seed = demo_seed(WorkloadKind::Kto);
+        let session = backend
+            .start_session(&BackendStartRequest { seed })
+            .expect("start session");
+        let publication = PreferenceMetricPublication {
+            publication_id: "metrics-1".to_string(),
+            job_id: "job-pref-demo".to_string(),
+            workload_kind: WorkloadKind::Kto,
+            method: crate::PreferenceOptimizationMethod::Kto,
+            window_id: "window-1".to_string(),
+            optimizer_steps_completed: 1,
+            windows_committed: 1,
+            mean_loss_micros: 10,
+            mean_reward_margin_micros: 2,
+            chosen_rate_micros: 500_000,
+            backend_state_reference: "state-ref".to_string(),
+            created_at: "2026-07-02T13:31:00Z".to_string(),
+        };
+        backend
+            .publish_metrics(&session, &publication)
+            .expect("publish metrics");
+        assert!(backend.metric_publication_path("metrics-1").exists());
+    }
 }

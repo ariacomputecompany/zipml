@@ -163,6 +163,13 @@ impl WorkerSupervisor {
         self.workers.get(worker_id).map(|managed| &managed.record)
     }
 
+    pub fn worker_records(&self) -> Vec<WorkerProcessRecord> {
+        self.workers
+            .values()
+            .map(|managed| managed.record.clone())
+            .collect()
+    }
+
     pub fn read_logs(
         &self,
         worker_id: &str,

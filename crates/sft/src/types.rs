@@ -5,9 +5,10 @@ use std::fmt::{Display, Formatter};
 
 use shared::{
     ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
-    AuthorizationDeniedReason, CheckpointPublicationRecord, CheckpointRecord, DataLeaseState,
-    OptimizerStateShardRecord, RoleAssignment, RuntimeSecuritySnapshot, SensitiveActionAuditEvent,
-    SensitiveActionKind, TrainingJob, WorkloadKind,
+    ArtifactTransferSessionRecord, AuthorizationDeniedReason, CheckpointPublicationRecord,
+    CheckpointRecord, DataLeaseState, OptimizerStateShardRecord, RetentionPolicyRecord,
+    RoleAssignment, RuntimeSecuritySnapshot, SensitiveActionAuditEvent, SensitiveActionKind,
+    TrainingJob, WorkloadKind,
 };
 
 use crate::dataset::DatasetCursorSnapshot;
@@ -90,6 +91,9 @@ pub struct LearnerCheckpoint {
     pub publication: CheckpointPublicationRecord,
     pub artifact_manifest: ArtifactManifestRecord,
     pub tier_locations: Vec<ArtifactTierLocationRecord>,
+    pub transfer_session: ArtifactTransferSessionRecord,
+    pub retention_policy: RetentionPolicyRecord,
+    pub artifact_lineage: ArtifactLineageRecord,
     pub optimizer_state_shards: Vec<OptimizerStateShardRecord>,
     pub resume_cursor: DatasetCursorSnapshot,
     pub update_mode: LearnerUpdateMode,

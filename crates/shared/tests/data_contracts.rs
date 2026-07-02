@@ -378,7 +378,7 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
         .map(|table| table.table_name.as_str())
         .collect();
 
-    assert_eq!(schema.schema_version, 8);
+    assert_eq!(schema.schema_version, 9);
     assert!(table_names.contains(&"dataset_shard_manifests"));
     assert!(table_names.contains(&"dataset_shard_leases"));
     assert!(table_names.contains(&"dataset_progress_cursors"));

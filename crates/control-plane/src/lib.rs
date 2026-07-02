@@ -96,6 +96,7 @@ impl ControlPlane {
                 if index != 0 {
                     conn.execute_batch(migration)?;
                 }
+                migrations::apply_post_migration_steps(&conn, version)?;
                 conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     params![version, now],
