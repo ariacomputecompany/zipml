@@ -112,6 +112,24 @@ class RlBackend:
                 "match current native rl backend assets"
             )
         state.snapshot = RlSessionSnapshot.from_json(cast(JsonDict, persisted["snapshot"]))
+        state.policy_params = [
+            float(value) for value in persisted.get("policy_params", [0.05, 0.1, -0.02, 0.0])
+        ]
+        state.value_params = [
+            float(value) for value in persisted.get("value_params", [1.0, 0.0, 0.0])
+        ]
+        state.policy_first_moment = [
+            float(value) for value in persisted.get("policy_first_moment", [0.0, 0.0, 0.0, 0.0])
+        ]
+        state.policy_second_moment = [
+            float(value) for value in persisted.get("policy_second_moment", [0.0, 0.0, 0.0, 0.0])
+        ]
+        state.value_first_moment = [
+            float(value) for value in persisted.get("value_first_moment", [0.0, 0.0, 0.0])
+        ]
+        state.value_second_moment = [
+            float(value) for value in persisted.get("value_second_moment", [0.0, 0.0, 0.0])
+        ]
         state.checkpoints[state_ref] = copy.deepcopy(persisted)
         state.session.checkpoint_path = str(
             Path(state.config["artifact_root"])
@@ -218,6 +236,12 @@ class RlBackend:
             "verifier_model_version_id": state.assets.get("verifier_model_version_id"),
             "policy_sequence": checkpoint["policy_sequence"],
             "optimizer_step": checkpoint["committed_step"],
+            "policy_params": list(state.policy_params),
+            "value_params": list(state.value_params),
+            "policy_first_moment": list(state.policy_first_moment),
+            "policy_second_moment": list(state.policy_second_moment),
+            "value_first_moment": list(state.value_first_moment),
+            "value_second_moment": list(state.value_second_moment),
             "snapshot": state.snapshot.to_json(),
         }
         directory = (

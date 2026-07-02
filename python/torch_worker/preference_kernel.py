@@ -27,17 +27,38 @@ class PreferenceKernel:
         examples = batch["examples"]
         pair_count = len(examples)
         beta = self.beta_for_method(state.method)
+        params = torch.tensor(state.model_params, dtype=torch.float32, requires_grad=True)
+        first_moment = torch.tensor(state.optimizer_first_moment_vec, dtype=torch.float32)
+        second_moment = torch.tensor(state.optimizer_second_moment_vec, dtype=torch.float32)
+        pending_gradient = torch.tensor(state.pending_gradient_vec, dtype=torch.float32)
 
         weights = torch.tensor(
-            [max(int(example["preference_weight_micros"]), 1) / 1_000_000.0 for example in examples],
+            [
+                max(int(example["preference_weight_micros"]), 1) / 1_000_000.0
+                for example in examples
+            ],
             dtype=torch.float32,
         )
-        chosen_logprobs = torch.tensor(
-            [self.micros_to_float(int(example["chosen_logprob_micros"])) for example in examples],
+        chosen_features = torch.tensor(
+            [
+                [
+                    self.micros_to_float(int(example["chosen_logprob_micros"])),
+                    float(int(example["chosen_token_count"])) / 128.0,
+                    1.0,
+                ]
+                for example in examples
+            ],
             dtype=torch.float32,
         )
-        rejected_logprobs = torch.tensor(
-            [self.micros_to_float(int(example["rejected_logprob_micros"])) for example in examples],
+        rejected_features = torch.tensor(
+            [
+                [
+                    self.micros_to_float(int(example["rejected_logprob_micros"])),
+                    float(int(example["rejected_token_count"])) / 128.0,
+                    1.0,
+                ]
+                for example in examples
+            ],
             dtype=torch.float32,
         )
         reference_chosen = torch.tensor(
@@ -59,7 +80,9 @@ class PreferenceKernel:
             dtype=torch.float32,
         )
 
-        policy_gap = chosen_logprobs - rejected_logprobs + float(state.policy_bias)
+        chosen_scores = chosen_features @ params
+        rejected_scores = rejected_features @ params
+        policy_gap = chosen_scores - rejected_scores
         reference_gap = reference_chosen - reference_rejected
         reward_margin = policy_gap - reference_gap
         aligned_margin = reward_margin * targets
@@ -85,8 +108,11 @@ class PreferenceKernel:
 
         total_loss = float(losses.sum().item())
         total_margin = float(reward_margin.sum().item())
-        total_gradient = float(gradients.sum().item())
         chosen_wins = int((aligned_margin >= 0.0).sum().item())
+        gradients.sum().backward()
+        if params.grad is None:
+            raise ValueError("preference tensor path did not produce gradients")
+        total_gradient = float(params.grad.detach().sum().item())
 
         return self._finalize_window(
             state=state,
@@ -97,6 +123,13 @@ class PreferenceKernel:
             total_loss=total_loss,
             total_margin=total_margin,
             total_gradient=total_gradient,
+            param_state={
+                "params": params.detach(),
+                "first_moment": first_moment,
+                "second_moment": second_moment,
+                "pending_gradient": pending_gradient,
+                "grad_vector": params.grad.detach(),
+            },
             chosen_wins=chosen_wins,
         )
 
@@ -175,13 +208,17 @@ class PreferenceKernel:
         total_loss: float,
         total_margin: float,
         total_gradient: float,
+        param_state: JsonDict | None = None,
         chosen_wins: int,
     ) -> JsonDict:
-        state.pending_gradient += total_gradient
+        if param_state is not None:
+            self._apply_parameter_update(state, param_state, request, pair_count)
+        else:
+            state.pending_gradient += total_gradient
         state.windows_processed += 1
         accumulation_slot = int(step["window"]["accumulation_slot"])
         grad_accum_steps = int(request["gradient_accumulation_steps"])
-        if accumulation_slot + 1 == grad_accum_steps:
+        if param_state is None and accumulation_slot + 1 == grad_accum_steps:
             pair_count = max(len(batch["examples"]), 1)
             grad = state.pending_gradient / pair_count
             state.first_moment = 0.9 * state.first_moment + 0.1 * grad
@@ -194,6 +231,14 @@ class PreferenceKernel:
             state.pending_gradient = 0.0
             state.optimizer_steps += 1
             state.session.optimizer_step = state.optimizer_steps
+            if len(state.model_params) >= 3:
+                state.model_params[-1] = state.policy_bias
+            if len(state.optimizer_first_moment_vec) >= 3:
+                state.optimizer_first_moment_vec[-1] = state.first_moment
+            if len(state.optimizer_second_moment_vec) >= 3:
+                state.optimizer_second_moment_vec[-1] = state.second_moment
+            if len(state.pending_gradient_vec) >= 3:
+                state.pending_gradient_vec = [0.0 for _ in state.pending_gradient_vec]
         state.session.processed_items += pair_count
 
         safe_pair_count = max(pair_count, 1)
@@ -201,7 +246,8 @@ class PreferenceKernel:
         mean_margin_micros = self.float_to_signed_micros(total_margin / safe_pair_count)
         backend_state_reference = (
             f"{state.session.session_id}:{step['window']['window_id']}:"
-            f"{state.optimizer_steps}:{state.policy_bias:.6f}"
+            f"{state.optimizer_steps}:{state.policy_bias:.6f}:"
+            f"{sum(value * value for value in state.model_params) ** 0.5:.6f}"
         )
         return {
             "window_result": {
@@ -215,10 +261,59 @@ class PreferenceKernel:
             "optimizer_steps_completed": state.optimizer_steps,
         }
 
+    def _apply_parameter_update(
+        self,
+        state: PreferenceSessionState,
+        param_state: JsonDict,
+        request: JsonDict,
+        pair_count: int,
+    ) -> None:
+        torch = torch_module()
+        params = param_state["params"]
+        first_moment = param_state["first_moment"]
+        second_moment = param_state["second_moment"]
+        pending_gradient = param_state["pending_gradient"] + param_state["grad_vector"]
+
+        state.pending_gradient_vec = [float(value) for value in pending_gradient.tolist()]
+        state.pending_gradient = float(pending_gradient.abs().sum().item())
+        accumulation_slot = int(request["step"]["window"]["accumulation_slot"])
+        grad_accum_steps = int(request["gradient_accumulation_steps"])
+        if accumulation_slot + 1 != grad_accum_steps:
+            return
+
+        grad = pending_gradient / max(pair_count, 1)
+        first_moment = (0.9 * first_moment) + (0.1 * grad)
+        second_moment = (0.999 * second_moment) + (0.001 * torch.square(grad))
+        bias_step = state.optimizer_steps + 1
+        m_hat = first_moment / (1.0 - (0.9**bias_step))
+        v_hat = second_moment / (1.0 - (0.999**bias_step))
+        learning_rate = self.learning_rate_for_method(state.method)
+        updated_params = params - (learning_rate * m_hat / (torch.sqrt(v_hat) + 1e-8))
+
+        state.model_params = [float(value) for value in updated_params.tolist()]
+        state.optimizer_first_moment_vec = [float(value) for value in first_moment.tolist()]
+        state.optimizer_second_moment_vec = [float(value) for value in second_moment.tolist()]
+        zero_gradient = torch.zeros_like(pending_gradient)
+        state.pending_gradient_vec = [float(value) for value in zero_gradient.tolist()]
+        state.pending_gradient = 0.0
+        state.optimizer_steps += 1
+        state.session.optimizer_step = state.optimizer_steps
+        state.policy_bias = state.model_params[-1]
+        state.first_moment = sum(state.optimizer_first_moment_vec) / len(
+            state.optimizer_first_moment_vec
+        )
+        state.second_moment = sum(state.optimizer_second_moment_vec) / len(
+            state.optimizer_second_moment_vec
+        )
+
     @staticmethod
     def state_to_json(state: PreferenceSessionState) -> JsonDict:
         return {
             "method": state.method,
+            "model_params": list(state.model_params),
+            "optimizer_first_moment_vec": list(state.optimizer_first_moment_vec),
+            "optimizer_second_moment_vec": list(state.optimizer_second_moment_vec),
+            "pending_gradient_vec": list(state.pending_gradient_vec),
             "optimizer_steps": state.optimizer_steps,
             "policy_bias": state.policy_bias,
             "first_moment": state.first_moment,

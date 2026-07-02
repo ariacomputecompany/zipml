@@ -29,6 +29,30 @@ def _empty_string_list() -> list[str]:
     return []
 
 
+def _default_preference_params() -> list[float]:
+    return [1.0, 0.0, 0.0]
+
+
+def _default_preference_moments() -> list[float]:
+    return [0.0, 0.0, 0.0]
+
+
+def _default_rl_policy_params() -> list[float]:
+    return [0.05, 0.1, -0.02, 0.0]
+
+
+def _default_rl_value_params() -> list[float]:
+    return [1.0, 0.0, 0.0]
+
+
+def _default_rl_policy_moments() -> list[float]:
+    return [0.0, 0.0, 0.0, 0.0]
+
+
+def _default_rl_value_moments() -> list[float]:
+    return [0.0, 0.0, 0.0]
+
+
 @dataclass(slots=True)
 class WorkerPaths:
     home: Path
@@ -486,6 +510,10 @@ class PreferenceSessionState:
     session: WorkerSession
     artifact_root: Path
     method: str
+    model_params: list[float] = field(default_factory=_default_preference_params)
+    optimizer_first_moment_vec: list[float] = field(default_factory=_default_preference_moments)
+    optimizer_second_moment_vec: list[float] = field(default_factory=_default_preference_moments)
+    pending_gradient_vec: list[float] = field(default_factory=_default_preference_moments)
     optimizer_steps: int = 0
     policy_bias: float = 0.0
     first_moment: float = 0.0
@@ -648,4 +676,10 @@ class RlSessionState:
     assets: JsonDict
     config: JsonDict
     snapshot: RlSessionSnapshot
+    policy_params: list[float] = field(default_factory=_default_rl_policy_params)
+    value_params: list[float] = field(default_factory=_default_rl_value_params)
+    policy_first_moment: list[float] = field(default_factory=_default_rl_policy_moments)
+    policy_second_moment: list[float] = field(default_factory=_default_rl_policy_moments)
+    value_first_moment: list[float] = field(default_factory=_default_rl_value_moments)
+    value_second_moment: list[float] = field(default_factory=_default_rl_value_moments)
     checkpoints: dict[str, JsonDict] = field(default_factory=_empty_checkpoint_registry)
