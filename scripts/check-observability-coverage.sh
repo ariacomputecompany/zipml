@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 required_files=(
-  "crates/zipml-shared/src/observability.rs"
+  "crates/shared/src/observability.rs"
   "docs/runbooks/scheduler-stalls.md"
   "docs/runbooks/replay-pressure.md"
   "docs/runbooks/checkpoint-pressure.md"
@@ -23,17 +23,17 @@ for path in "${required_files[@]}"; do
   fi
 done
 
-if ! rg -q 'pub mod observability;' crates/zipml-shared/src/lib.rs; then
+if ! rg -q 'pub mod observability;' crates/shared/src/lib.rs; then
   echo "observability module is not exported from zipml-shared" >&2
   exit 1
 fi
 
-if ! rg -q 'pub use observability::\*;' crates/zipml-shared/src/lib.rs; then
+if ! rg -q 'pub use observability::\*;' crates/shared/src/lib.rs; then
   echo "observability public re-export missing from zipml-shared" >&2
   exit 1
 fi
 
-if ! rg -q 'canonical_observability_manifest' crates/zipml-shared/tests; then
+if ! rg -q 'canonical_observability_manifest' crates/shared/tests; then
   echo "observability contract tests are missing" >&2
   exit 1
 fi

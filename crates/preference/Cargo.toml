@@ -10,4 +10,4 @@ path = "src/bin/preference_e2e.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-zipml-shared = { path = "../zipml-shared" }
+zipml-shared = { path = "../shared" }

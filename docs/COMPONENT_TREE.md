@@ -4,10 +4,10 @@ This document is the canonical component map for the first production build.
 
 ## Repo Layout
 
-- `crates/zipml-shared`
+- `crates/shared`
   Shared wire contracts, persistence manifests, state machines, and architecture
   governance. Every cross-service type lands here first.
-- `crates/zipml-control-plane`
+- `crates/control-plane`
   Durable APIs, migrations, state storage, registration, publication, lineage,
   and operator status surfaces.
 - `services/planner`

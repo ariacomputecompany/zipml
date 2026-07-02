@@ -14,7 +14,7 @@ Engineer 18 owns the verification framework and release gates, so the rules
 ## Canonical Scenario Matrix
 
 The authoritative scenario matrix lives in
-[`verification.rs`](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/verification.rs).
+[`verification.rs`](/Users/deepsaint/Desktop/zipml/crates/shared/src/verification.rs).
 It currently defines production scenarios for:
 
 - environment vector fanout and worker crash recovery

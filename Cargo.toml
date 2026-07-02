@@ -1,13 +1,13 @@
 [workspace]
 members = [
-    "crates/zipml-cli",
-    "crates/zipml-control-plane",
-    "crates/zipml-environment",
-    "crates/zipml-preference",
-    "crates/zipml-rl",
-    "crates/zipml-rollout",
-    "crates/zipml-shared",
-    "crates/zipml-sft",
+    "crates/cli",
+    "crates/control-plane",
+    "crates/environment",
+    "crates/preference",
+    "crates/rl",
+    "crates/rollout",
+    "crates/shared",
+    "crates/sft",
 ]
 resolver = "2"
 

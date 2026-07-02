@@ -6,7 +6,7 @@ This document defines the authoritative ownership boundary for the copied
 ## Shared Crate Authority
 
 The shared crate at
- [/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src)
+ [/Users/deepsaint/Desktop/zipml/crates/shared/src](/Users/deepsaint/Desktop/zipml/crates/shared/src)
  owns all cross-service wire contracts and record shapes.
 
 The rule is simple:

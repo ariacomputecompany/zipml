@@ -2,7 +2,7 @@
 
 ## Decision
 
-All cross-service contracts are governed through `crates/zipml-shared`.
+All cross-service contracts are governed through `crates/shared`.
 
 ## Required Review Stages
 

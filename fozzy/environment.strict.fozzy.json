@@ -8,7 +8,7 @@
       "args": [
         "test",
         "--manifest-path",
-        "crates/zipml-shared/Cargo.toml",
+        "crates/shared/Cargo.toml",
         "--target-dir",
         "/tmp/zipml-env-fozzy-target",
         "--test",
@@ -28,7 +28,7 @@
       "args": [
         "test",
         "--manifest-path",
-        "crates/zipml-shared/Cargo.toml",
+        "crates/shared/Cargo.toml",
         "--target-dir",
         "/tmp/zipml-env-fozzy-target",
         "--test",

@@ -9,7 +9,7 @@ The `zipml-shared` contract surface is now in freeze mode for the first service
   failover, status, persistence, and verification modules
 - JSON field names already present in those modules
 - canonical persistence entity names and table names in
-  [persistence.rs](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/persistence.rs)
+  [persistence.rs](/Users/deepsaint/Desktop/zipml/crates/shared/src/persistence.rs)
 
 ## Allowed Changes
 

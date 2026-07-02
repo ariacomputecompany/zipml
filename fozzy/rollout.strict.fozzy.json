@@ -8,7 +8,7 @@
       "args": [
         "test",
         "--manifest-path",
-        "crates/zipml-rollout/Cargo.toml",
+        "crates/rollout/Cargo.toml",
         "--target-dir",
         "/tmp/zipml-rollout-fozzy-target",
         "--test",
@@ -27,7 +27,7 @@
       "args": [
         "test",
         "--manifest-path",
-        "crates/zipml-rollout/Cargo.toml",
+        "crates/rollout/Cargo.toml",
         "--target-dir",
         "/tmp/zipml-rollout-fozzy-target",
         "--test",

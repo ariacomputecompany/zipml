@@ -9,7 +9,7 @@
       "args": [
         "--line-number",
         "pub fn canonical_scenario_matrix|pub fn canonical_release_readiness_policy",
-        "crates/zipml-shared/src/verification.rs"
+        "crates/shared/src/verification.rs"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,7 +22,7 @@
       "args": [
         "--line-number",
         "pub fn canonical_scenario_matrix|pub fn canonical_release_readiness_policy",
-        "crates/zipml-shared/src/verification.rs"
+        "crates/shared/src/verification.rs"
       ],
       "expect_exit": 0
     },
@@ -32,7 +32,7 @@
       "args": [
         "--line-number",
         "VerificationRunRecord|ReleaseGateReportRecord|verification_runs|release_gate_reports",
-        "crates/zipml-shared/src/persistence.rs"
+        "crates/shared/src/persistence.rs"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -45,7 +45,7 @@
       "args": [
         "--line-number",
         "VerificationRunRecord|ReleaseGateReportRecord|verification_runs|release_gate_reports",
-        "crates/zipml-shared/src/persistence.rs"
+        "crates/shared/src/persistence.rs"
       ],
       "expect_exit": 0
     }

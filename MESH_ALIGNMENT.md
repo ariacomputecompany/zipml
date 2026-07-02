@@ -15,7 +15,7 @@ Mesh source:
 
 Adopted in `zipml`:
 
-- [/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/provider.rs](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/provider.rs)
+- [/Users/deepsaint/Desktop/zipml/crates/shared/src/provider.rs](/Users/deepsaint/Desktop/zipml/crates/shared/src/provider.rs)
 
 Policy:
 
@@ -32,7 +32,7 @@ Mesh source:
 
 Adopted in `zipml`:
 
-- [/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/connectivity.rs](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/connectivity.rs)
+- [/Users/deepsaint/Desktop/zipml/crates/shared/src/connectivity.rs](/Users/deepsaint/Desktop/zipml/crates/shared/src/connectivity.rs)
 
 Policy:
 
@@ -49,7 +49,7 @@ Mesh source:
 
 Adopted in `zipml`:
 
-- [/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/device.rs](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/device.rs)
+- [/Users/deepsaint/Desktop/zipml/crates/shared/src/device.rs](/Users/deepsaint/Desktop/zipml/crates/shared/src/device.rs)
 
 Policy:
 
@@ -65,7 +65,7 @@ Mesh source:
 
 Adopted in `zipml`:
 
-- [/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/runtime.rs](/Users/deepsaint/Desktop/zipml/crates/zipml-shared/src/runtime.rs)
+- [/Users/deepsaint/Desktop/zipml/crates/shared/src/runtime.rs](/Users/deepsaint/Desktop/zipml/crates/shared/src/runtime.rs)
 
 Policy:
 

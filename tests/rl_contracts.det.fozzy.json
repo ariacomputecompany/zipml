@@ -9,7 +9,7 @@
       "args": [
         "--line-number",
         "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
-        "crates/zipml-shared/src/verification.rs"
+        "crates/shared/src/verification.rs"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,7 +22,7 @@
       "args": [
         "--line-number",
         "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
-        "crates/zipml-shared/src/verification.rs"
+        "crates/shared/src/verification.rs"
       ],
       "expect_exit": 0
     }
