@@ -6,7 +6,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .common import atomic_json_write, require_torch, utc_now
-from .models import JsonDict, SftSessionState, WorkerSession
+from .models import (
+    JsonDict,
+    SftFinishOptimizerStepPayload,
+    SftPublishExportPayload,
+    SftRestoreCheckpointPayload,
+    SftRunMicroBatchPayload,
+    SftSessionState,
+    SftStartSessionPayload,
+    SftWriteCheckpointPayload,
+    WorkerSession,
+)
 from .sft_kernel import SftKernel
 from .torch_ops import tensor
 
@@ -19,14 +29,14 @@ class SftBackend:
         self.runtime = runtime
         self.kernel = SftKernel()
 
-    def start_session(self, payload: JsonDict) -> JsonDict:
+    def start_session(self, payload: SftStartSessionPayload) -> JsonDict:
         require_torch()
-        request = payload["request"]
+        request = payload.request
         identity = request["identity"]
         job = identity["job"]
         update_mode = identity["update_mode"]
-        assets = copy.deepcopy(payload["assets"])
-        config = copy.deepcopy(payload["config"])
+        assets = copy.deepcopy(payload.assets)
+        config = copy.deepcopy(payload.config)
 
         if job["model_version_id"] != assets["model"]["model_version_id"]:
             raise ValueError(
@@ -73,9 +83,11 @@ class SftBackend:
             "update_mode": update_mode,
         }
 
-    def restore_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def restore_checkpoint(
+        self, session_id: str | None, payload: SftRestoreCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         checkpoint_path = (
             Path(state.config["artifact_root"])
             / "checkpoints"
@@ -92,9 +104,9 @@ class SftBackend:
             "checkpoint_path": str(checkpoint_path),
         }
 
-    def run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def run_micro_batch(self, session_id: str | None, payload: SftRunMicroBatchPayload) -> JsonDict:
         state = self.require_session(session_id)
-        slice_payload = payload["slice"]
+        slice_payload = payload.batch_slice
         start = int(slice_payload["start_sample"])
         count = int(slice_payload["sample_count"])
         end = start + count
@@ -114,7 +126,9 @@ class SftBackend:
         state.session.processed_items += count
         return {"samples_processed": count}
 
-    def finish_optimizer_step(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def finish_optimizer_step(
+        self, session_id: str | None, payload: SftFinishOptimizerStepPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
         self.kernel.apply_optimizer_step(state.config, state.trainer_state, state.gradients)
         state.gradients = self.kernel.empty_gradients(state.assets, state.trainer_state)
@@ -124,17 +138,19 @@ class SftBackend:
                 "utf-8"
             )
         )
-        optimizer_step = int(payload["optimizer_step"])
-        window_id = str(payload["window_id"])
+        optimizer_step = payload.optimizer_step
+        window_id = payload.window_id
         return {
             "optimizer_step_completed": optimizer_step,
             "backend_state_reference": f"{window_id}:optimizer_step:{optimizer_step}",
             "durable_state_size_bytes": durable_state_size_bytes,
         }
 
-    def write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def write_checkpoint(
+        self, session_id: str | None, payload: SftWriteCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         checkpoint_id = checkpoint["record"]["checkpoint_id"]
         directory = Path(state.config["artifact_root"]) / "checkpoints" / checkpoint_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -174,9 +190,9 @@ class SftBackend:
             "checkpoint_path": state.session.checkpoint_path,
         }
 
-    def publish_export(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def publish_export(self, session_id: str | None, payload: SftPublishExportPayload) -> JsonDict:
         state = self.require_session(session_id)
-        export = payload["export"]
+        export = payload.export
         directory = Path(state.config["artifact_root"]) / "exports" / export["artifact_id"]
         directory.mkdir(parents=True, exist_ok=True)
         merged_weights = self.kernel.merged_weights(state.base_weights, state.trainer_state)

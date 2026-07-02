@@ -10,9 +10,27 @@ from typing import cast
 from .common import atomic_json_write, torch_is_available, utc_now
 from .models import (
     JsonDict,
+    PreferencePublishMetricsPayload,
+    PreferenceRestoreCheckpointPayload,
+    PreferenceRunWindowPayload,
     PreferenceSessionState,
+    PreferenceStartSessionPayload,
+    PreferenceWriteCheckpointPayload,
+    RlPublishPolicyPayload,
+    RlRestoreCheckpointPayload,
+    RlRunUpdatePayload,
     RlSessionState,
+    RlStartSessionPayload,
+    RlWriteCheckpointPayload,
+    SftFinishOptimizerStepPayload,
+    SftPublishExportPayload,
+    SftRestoreCheckpointPayload,
+    SftRunMicroBatchPayload,
     SftSessionState,
+    SftStartSessionPayload,
+    SftWriteCheckpointPayload,
+    TrainerWorkerEnvelope,
+    TrainerWorkerKind,
     TrainingAssignmentBootstrap,
     WorkerPaths,
     WorkerRpcError,
@@ -264,13 +282,21 @@ class TrainerWorkerRuntime:
         return {"status": "shutting_down"}
 
     def _start_session(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind == "sft":
-            return self.sft.start_session(payload)
-        if trainer_kind == "preference":
-            return self.preference.start_session(payload)
-        if trainer_kind == "rl":
-            return self.rl.start_session(payload)
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is not None:
+            if trainer_payload.trainer_kind == "sft":
+                return self.sft.start_session(
+                    SftStartSessionPayload.from_json(trainer_payload.require_kind("sft"))
+                )
+            if trainer_payload.trainer_kind == "preference":
+                return self.preference.start_session(
+                    PreferenceStartSessionPayload.from_json(
+                        trainer_payload.require_kind("preference")
+                    )
+                )
+            return self.rl.start_session(
+                RlStartSessionPayload.from_json(trainer_payload.require_kind("rl"))
+            )
 
         resolved_session_id = session_id or payload.get("session_id")
         if not resolved_session_id:
@@ -290,13 +316,24 @@ class TrainerWorkerRuntime:
         }
 
     def _restore_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind == "sft":
-            return self.sft.restore_checkpoint(session_id, payload)
-        if trainer_kind == "preference":
-            return self.preference.restore_checkpoint(session_id, payload)
-        if trainer_kind == "rl":
-            return self.rl.restore_checkpoint(session_id, payload)
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is not None:
+            if trainer_payload.trainer_kind == "sft":
+                return self.sft.restore_checkpoint(
+                    session_id,
+                    SftRestoreCheckpointPayload.from_json(trainer_payload.require_kind("sft")),
+                )
+            if trainer_payload.trainer_kind == "preference":
+                return self.preference.restore_checkpoint(
+                    session_id,
+                    PreferenceRestoreCheckpointPayload.from_json(
+                        trainer_payload.require_kind("preference")
+                    ),
+                )
+            return self.rl.restore_checkpoint(
+                session_id,
+                RlRestoreCheckpointPayload.from_json(trainer_payload.require_kind("rl")),
+            )
 
         session = self.require_session(session_id)
         checkpoint_path = Path(str(payload.get("checkpoint_path") or "")).expanduser()
@@ -310,27 +347,35 @@ class TrainerWorkerRuntime:
         }
 
     def _run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind != "sft":
-            raise ValueError("run_micro_batch currently requires trainer_kind=sft")
-        return self.sft.run_micro_batch(session_id, payload)
+        trainer_payload = self._require_trainer_payload(payload, "sft")
+        return self.sft.run_micro_batch(
+            session_id,
+            SftRunMicroBatchPayload.from_json(trainer_payload),
+        )
 
     def _run_preference_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind != "preference":
-            raise ValueError("run_preference_window currently requires trainer_kind=preference")
-        return self.preference.run_window(session_id, payload)
+        trainer_payload = self._require_trainer_payload(payload, "preference")
+        return self.preference.run_window(
+            session_id,
+            PreferenceRunWindowPayload.from_json(trainer_payload),
+        )
 
     def _run_rl_update(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind != "rl":
-            raise ValueError("run_rl_update currently requires trainer_kind=rl")
-        return self.rl.run_update(session_id, payload)
+        trainer_payload = self._require_trainer_payload(payload, "rl")
+        return self.rl.run_update(
+            session_id,
+            RlRunUpdatePayload.from_json(trainer_payload),
+        )
 
     def _finish_optimizer_step(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind == "sft":
-            return self.sft.finish_optimizer_step(session_id, payload)
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is not None:
+            if trainer_payload.trainer_kind != "sft":
+                raise ValueError("finish_optimizer_step currently requires trainer_kind=sft")
+            return self.sft.finish_optimizer_step(
+                session_id,
+                SftFinishOptimizerStepPayload.from_json(trainer_payload.body),
+            )
 
         session = self.require_session(session_id)
         increment = int(payload.get("steps", 1))
@@ -344,13 +389,24 @@ class TrainerWorkerRuntime:
         }
 
     def _write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind == "sft":
-            return self.sft.write_checkpoint(session_id, payload)
-        if trainer_kind == "preference":
-            return self.preference.write_checkpoint(session_id, payload)
-        if trainer_kind == "rl":
-            return self.rl.write_checkpoint(session_id, payload)
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is not None:
+            if trainer_payload.trainer_kind == "sft":
+                return self.sft.write_checkpoint(
+                    session_id,
+                    SftWriteCheckpointPayload.from_json(trainer_payload.require_kind("sft")),
+                )
+            if trainer_payload.trainer_kind == "preference":
+                return self.preference.write_checkpoint(
+                    session_id,
+                    PreferenceWriteCheckpointPayload.from_json(
+                        trainer_payload.require_kind("preference")
+                    ),
+                )
+            return self.rl.write_checkpoint(
+                session_id,
+                RlWriteCheckpointPayload.from_json(trainer_payload.require_kind("rl")),
+            )
 
         session = self.require_session(session_id)
         checkpoint_id = str(payload.get("checkpoint_id") or "").strip()
@@ -375,15 +431,21 @@ class TrainerWorkerRuntime:
         }
 
     def _publish_export(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind != "sft":
-            raise ValueError("publish_export currently requires trainer_kind=sft")
-        return self.sft.publish_export(session_id, payload)
+        trainer_payload = self._require_trainer_payload(payload, "sft")
+        return self.sft.publish_export(
+            session_id,
+            SftPublishExportPayload.from_json(trainer_payload),
+        )
 
     def _publish_metrics(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind == "preference":
-            return self.preference.publish_metrics(session_id, payload)
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is not None:
+            if trainer_payload.trainer_kind != "preference":
+                raise ValueError("publish_metrics currently requires trainer_kind=preference")
+            return self.preference.publish_metrics(
+                session_id,
+                PreferencePublishMetricsPayload.from_json(trainer_payload.body),
+            )
         session = self._require_session(session_id)
         metrics_payload: JsonDict = {
             "session_id": session.session_id,
@@ -394,10 +456,11 @@ class TrainerWorkerRuntime:
         return metrics_payload
 
     def _publish_policy(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind != "rl":
-            raise ValueError("publish_policy currently requires trainer_kind=rl")
-        return self.rl.publish_policy(session_id, payload)
+        trainer_payload = self._require_trainer_payload(payload, "rl")
+        return self.rl.publish_policy(
+            session_id,
+            RlPublishPolicyPayload.from_json(trainer_payload),
+        )
 
     def _require_session(self, session_id: str | None) -> WorkerSession:
         if not session_id:
@@ -409,6 +472,21 @@ class TrainerWorkerRuntime:
 
     def require_session(self, session_id: str | None) -> WorkerSession:
         return self._require_session(session_id)
+
+    @staticmethod
+    def _trainer_payload(payload: JsonDict) -> TrainerWorkerEnvelope | None:
+        if "trainer_kind" not in payload:
+            return None
+        return TrainerWorkerEnvelope.from_json(payload)
+
+    @classmethod
+    def _require_trainer_payload(
+        cls, payload: JsonDict, expected_kind: TrainerWorkerKind
+    ) -> JsonDict:
+        trainer_payload = cls._trainer_payload(payload)
+        if trainer_payload is None:
+            raise ValueError(f"request requires trainer_kind={expected_kind}")
+        return trainer_payload.require_kind(expected_kind)
 
     @staticmethod
     def _ok(request_id: str, payload: JsonDict) -> WorkerRpcResponse:

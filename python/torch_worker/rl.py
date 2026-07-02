@@ -3,10 +3,20 @@ from __future__ import annotations
 import copy
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from .common import atomic_json_write, utc_now
-from .models import JsonDict, RlSessionSnapshot, RlSessionState, WorkerSession
+from .models import (
+    JsonDict,
+    RlPublishPolicyPayload,
+    RlRestoreCheckpointPayload,
+    RlRunUpdatePayload,
+    RlSessionSnapshot,
+    RlSessionState,
+    RlStartSessionPayload,
+    RlWriteCheckpointPayload,
+    WorkerSession,
+)
 from .rl_kernel import RlKernel
 
 if TYPE_CHECKING:
@@ -18,11 +28,11 @@ class RlBackend:
         self.runtime = runtime
         self.kernel = RlKernel()
 
-    def start_session(self, payload: JsonDict) -> JsonDict:
-        request = payload["request"]
+    def start_session(self, payload: RlStartSessionPayload) -> JsonDict:
+        request = payload.request
         identity = request["identity"]
-        config = payload["config"]
-        assets = payload["assets"]
+        config = payload.config
+        assets = payload.assets
         job = identity["job"]
         if job["model_version_id"] != assets["model_version_id"]:
             raise ValueError(
@@ -64,9 +74,11 @@ class RlBackend:
             "backend_name": "pytorch_rl",
         }
 
-    def restore_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def restore_checkpoint(
+        self, session_id: str | None, payload: RlRestoreCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         state_ref = checkpoint["backend_state_reference"]
         if state_ref in state.checkpoints:
             persisted = copy.deepcopy(state.checkpoints[state_ref])
@@ -99,7 +111,7 @@ class RlBackend:
                 f"checkpoint {checkpoint['record']['checkpoint_id']} assets do not "
                 "match current native rl backend assets"
             )
-        state.snapshot = RlSessionSnapshot.from_json(dict(persisted["snapshot"]))
+        state.snapshot = RlSessionSnapshot.from_json(cast(JsonDict, persisted["snapshot"]))
         state.checkpoints[state_ref] = copy.deepcopy(persisted)
         state.session.checkpoint_path = str(
             Path(state.config["artifact_root"])
@@ -112,9 +124,9 @@ class RlBackend:
             "checkpoint_path": state.session.checkpoint_path,
         }
 
-    def run_update(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def run_update(self, session_id: str | None, payload: RlRunUpdatePayload) -> JsonDict:
         state = self.require_session(session_id)
-        request = payload["request"]
+        request = payload.request
         admitted_replays = request["admitted_replays"]
         samples = self.kernel.replays_to_samples(
             admitted_replays,
@@ -189,9 +201,11 @@ class RlBackend:
             ],
         }
 
-    def write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def write_checkpoint(
+        self, session_id: str | None, payload: RlWriteCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         bundle = {
             "checkpoint_id": checkpoint["record"]["checkpoint_id"],
             "session_id": state.session.session_id,
@@ -223,9 +237,9 @@ class RlBackend:
             "checkpoint_path": state.session.checkpoint_path,
         }
 
-    def publish_policy(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def publish_policy(self, session_id: str | None, payload: RlPublishPolicyPayload) -> JsonDict:
         state = self.require_session(session_id)
-        publication = payload["publication"]
+        publication = payload.publication
         state.snapshot.policy_sequence = int(publication["policy"]["sequence"])
         state.snapshot.published_policy_count += 1
         state.snapshot.published_policy_ids.append(publication["publication_id"])
@@ -251,4 +265,4 @@ class RlBackend:
 
     @staticmethod
     def _read_json(path: Path) -> JsonDict:
-        return dict(__import__("json").loads(path.read_text(encoding="utf-8")))
+        return cast(JsonDict, dict(__import__("json").loads(path.read_text(encoding="utf-8"))))

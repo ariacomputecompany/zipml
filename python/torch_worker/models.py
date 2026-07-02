@@ -4,12 +4,13 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias, cast
 
 from .common import optional_env, required_env
 
 JsonDict: TypeAlias = dict[str, Any]
 TensorizeFn: TypeAlias = Callable[[Any], Any]
+TrainerWorkerKind: TypeAlias = Literal["sft", "preference", "rl"]
 
 
 def _empty_json_dict() -> JsonDict:
@@ -149,6 +150,192 @@ class WorkerRpcResponse:
             "payload": self.payload,
             "error": None if self.error is None else self.error.to_json(),
         }
+
+
+@dataclass(slots=True)
+class TrainerWorkerEnvelope:
+    trainer_kind: TrainerWorkerKind
+    body: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> TrainerWorkerEnvelope:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind not in {"sft", "preference", "rl"}:
+            raise ValueError(f"unsupported trainer_kind {trainer_kind!r}")
+        body = dict(payload)
+        body.pop("trainer_kind", None)
+        return cls(trainer_kind=cast(TrainerWorkerKind, trainer_kind), body=body)
+
+    def require_kind(self, expected: TrainerWorkerKind) -> JsonDict:
+        if self.trainer_kind != expected:
+            raise ValueError(
+                f"request requires trainer_kind={expected}, got {self.trainer_kind}"
+            )
+        return self.body
+
+
+@dataclass(slots=True)
+class SftStartSessionPayload:
+    request: JsonDict
+    assets: JsonDict
+    config: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftStartSessionPayload:
+        return cls(
+            request=dict(payload["request"]),
+            assets=dict(payload["assets"]),
+            config=dict(payload["config"]),
+        )
+
+
+@dataclass(slots=True)
+class SftRestoreCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftRestoreCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class SftRunMicroBatchPayload:
+    batch_slice: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftRunMicroBatchPayload:
+        return cls(batch_slice=dict(payload["slice"]))
+
+
+@dataclass(slots=True)
+class SftFinishOptimizerStepPayload:
+    window_id: str
+    optimizer_step: int
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftFinishOptimizerStepPayload:
+        return cls(
+            window_id=str(payload["window_id"]),
+            optimizer_step=int(payload["optimizer_step"]),
+        )
+
+
+@dataclass(slots=True)
+class SftWriteCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftWriteCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class SftPublishExportPayload:
+    export: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftPublishExportPayload:
+        return cls(export=dict(payload["export"]))
+
+
+@dataclass(slots=True)
+class PreferenceStartSessionPayload:
+    request: JsonDict
+    artifact_root: str
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> PreferenceStartSessionPayload:
+        return cls(
+            request=dict(payload["request"]),
+            artifact_root=str(payload["artifact_root"]),
+        )
+
+
+@dataclass(slots=True)
+class PreferenceRestoreCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> PreferenceRestoreCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class PreferenceRunWindowPayload:
+    request: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> PreferenceRunWindowPayload:
+        return cls(request=dict(payload["request"]))
+
+
+@dataclass(slots=True)
+class PreferenceWriteCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> PreferenceWriteCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class PreferencePublishMetricsPayload:
+    publication: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> PreferencePublishMetricsPayload:
+        return cls(publication=dict(payload["publication"]))
+
+
+@dataclass(slots=True)
+class RlStartSessionPayload:
+    request: JsonDict
+    assets: JsonDict
+    config: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlStartSessionPayload:
+        return cls(
+            request=dict(payload["request"]),
+            assets=dict(payload["assets"]),
+            config=dict(payload["config"]),
+        )
+
+
+@dataclass(slots=True)
+class RlRestoreCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlRestoreCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class RlRunUpdatePayload:
+    request: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlRunUpdatePayload:
+        return cls(request=dict(payload["request"]))
+
+
+@dataclass(slots=True)
+class RlWriteCheckpointPayload:
+    checkpoint: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlWriteCheckpointPayload:
+        return cls(checkpoint=dict(payload["checkpoint"]))
+
+
+@dataclass(slots=True)
+class RlPublishPolicyPayload:
+    publication: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlPublishPolicyPayload:
+        return cls(publication=dict(payload["publication"]))
 
 
 @dataclass(slots=True)

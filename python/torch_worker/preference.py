@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from .common import atomic_json_write, utc_now
-from .models import JsonDict, PreferenceSessionState, WorkerSession
+from .models import (
+    JsonDict,
+    PreferencePublishMetricsPayload,
+    PreferenceRestoreCheckpointPayload,
+    PreferenceRunWindowPayload,
+    PreferenceSessionState,
+    PreferenceStartSessionPayload,
+    PreferenceWriteCheckpointPayload,
+    WorkerSession,
+)
 from .preference_kernel import PreferenceKernel
 
 if TYPE_CHECKING:
@@ -17,8 +26,8 @@ class PreferenceBackend:
         self.runtime = runtime
         self.kernel = PreferenceKernel()
 
-    def start_session(self, payload: JsonDict) -> JsonDict:
-        request = payload["request"]
+    def start_session(self, payload: PreferenceStartSessionPayload) -> JsonDict:
+        request = payload.request
         seed = request["seed"]
         method = seed["contract"]["method"]
         session_id = (
@@ -31,7 +40,7 @@ class PreferenceBackend:
             metadata={"method": method},
             started_at=utc_now(),
         )
-        artifact_root = Path(payload["artifact_root"])
+        artifact_root = Path(payload.artifact_root)
         (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
         (artifact_root / "metrics").mkdir(parents=True, exist_ok=True)
         self.runtime.sessions[session.session_id] = session
@@ -46,9 +55,11 @@ class PreferenceBackend:
             "method": method,
         }
 
-    def restore_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def restore_checkpoint(
+        self, session_id: str | None, payload: PreferenceRestoreCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         state_ref = checkpoint.get("backend_state_reference")
         if not state_ref:
             raise ValueError("preference checkpoint is missing backend_state_reference")
@@ -88,17 +99,19 @@ class PreferenceBackend:
             "checkpoint_path": state.session.checkpoint_path,
         }
 
-    def run_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def run_window(self, session_id: str | None, payload: PreferenceRunWindowPayload) -> JsonDict:
         state = self.require_session(session_id)
-        result = self.kernel.run_window(state, payload)
+        result = self.kernel.run_window(state, {"request": payload.request})
         state.checkpoint_registry[result["backend_state_reference"]] = self.kernel.state_to_json(
             state
         )
         return result
 
-    def write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def write_checkpoint(
+        self, session_id: str | None, payload: PreferenceWriteCheckpointPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        checkpoint = payload["checkpoint"]
+        checkpoint = payload.checkpoint
         state_ref = checkpoint.get("backend_state_reference")
         if not state_ref:
             raise ValueError("preference checkpoint is missing backend_state_reference")
@@ -108,7 +121,7 @@ class PreferenceBackend:
             / checkpoint["checkpoint_record"]["checkpoint_id"]
         )
         directory.mkdir(parents=True, exist_ok=True)
-        state_payload: JsonDict = self.kernel.state_to_json(state)
+        state_payload = self.kernel.state_to_json(state)
         bundle = {
             "checkpoint_id": checkpoint["checkpoint_record"]["checkpoint_id"],
             "session_id": state.session.session_id,
@@ -133,9 +146,11 @@ class PreferenceBackend:
             "checkpoint_path": state.session.checkpoint_path,
         }
 
-    def publish_metrics(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def publish_metrics(
+        self, session_id: str | None, payload: PreferencePublishMetricsPayload
+    ) -> JsonDict:
         state = self.require_session(session_id)
-        publication = payload["publication"]
+        publication = payload.publication
         path = state.artifact_root / "metrics" / f"{publication['publication_id']}.json"
         bundle = {
             "publication": publication,
@@ -154,4 +169,4 @@ class PreferenceBackend:
 
     @staticmethod
     def _read_json(path: Path) -> JsonDict:
-        return dict(__import__("json").loads(path.read_text(encoding="utf-8")))
+        return cast(JsonDict, dict(__import__("json").loads(path.read_text(encoding="utf-8"))))
