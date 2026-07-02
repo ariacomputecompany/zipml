@@ -2,15 +2,75 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use zipml_shared::{
-    ArtifactTier, CheckpointRecord, EvaluationResult, PreferenceOptimizationMethod,
-    PreferenceShard, PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
-    PreferenceWorkloadContract, TrainingJob, WorkloadKind,
+    ArtifactTier, CheckpointRecord, DataLeaseState, DatasetProgressCursorRecord, DatasetShard,
+    DatasetShardLeaseRecord, EvaluationResult, PreferenceOptimizationMethod, PreferenceShard,
+    PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
+    PreferenceWorkloadContract, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, TrainingJob, WorkloadKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreferenceRuntimeError {
     InvalidContract(String),
     InvalidJob(String),
+    MissingPersistedDatasetShard {
+        dataset_shard_id: String,
+    },
+    MissingDatasetLease {
+        dataset_shard_id: String,
+    },
+    DatasetLeaseOwnerMismatch {
+        dataset_shard_id: String,
+        expected_device_id: String,
+        actual_device_id: String,
+    },
+    DatasetLeaseAssignmentMismatch {
+        dataset_shard_id: String,
+        expected_assignment_id: String,
+        actual_assignment_id: String,
+    },
+    InvalidDatasetLeaseState {
+        dataset_shard_id: String,
+        state: DataLeaseState,
+    },
+    MissingDatasetCursor {
+        cursor_id: String,
+        dataset_shard_id: String,
+    },
+    DatasetCursorOwnerMismatch {
+        cursor_id: String,
+        expected_device_id: String,
+        actual_device_id: String,
+    },
+    DatasetCursorAssignmentMismatch {
+        cursor_id: String,
+        expected_assignment_id: String,
+        actual_assignment_id: String,
+    },
+    MissingReplayTrace {
+        replay_trace_id: String,
+    },
+    MissingReplayIngestion {
+        replay_trace_id: String,
+    },
+    MissingReplayIndex {
+        replay_trace_id: String,
+    },
+    ReplayIngestionNotReady {
+        replay_trace_id: String,
+        state: ReplayTraceState,
+        integrity_status: ReplayIntegrityStatus,
+    },
+    ReplayIndexNotReady {
+        replay_trace_id: String,
+        state: ReplayTraceState,
+        integrity_status: ReplayIntegrityStatus,
+    },
+    ReplayContentHashMismatch {
+        replay_trace_id: String,
+        trace_hash: String,
+        persisted_hash: String,
+    },
     StalePolicyVersion {
         expected_publication_id: String,
         observed_publication_id: String,
@@ -38,6 +98,95 @@ impl std::fmt::Display for PreferenceRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidContract(message) | Self::InvalidJob(message) => write!(f, "{message}"),
+            Self::MissingPersistedDatasetShard { dataset_shard_id } => write!(
+                f,
+                "persisted dataset shard {dataset_shard_id} is missing"
+            ),
+            Self::MissingDatasetLease { dataset_shard_id } => {
+                write!(f, "dataset shard {dataset_shard_id} is missing a persisted lease")
+            }
+            Self::DatasetLeaseOwnerMismatch {
+                dataset_shard_id,
+                expected_device_id,
+                actual_device_id,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} lease belongs to {actual_device_id}, expected {expected_device_id}"
+            ),
+            Self::DatasetLeaseAssignmentMismatch {
+                dataset_shard_id,
+                expected_assignment_id,
+                actual_assignment_id,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} lease belongs to assignment {actual_assignment_id}, expected {expected_assignment_id}"
+            ),
+            Self::InvalidDatasetLeaseState {
+                dataset_shard_id,
+                state,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} is in invalid lease state {:?}",
+                state
+            ),
+            Self::MissingDatasetCursor {
+                cursor_id,
+                dataset_shard_id,
+            } => write!(
+                f,
+                "dataset cursor {cursor_id} for shard {dataset_shard_id} is missing"
+            ),
+            Self::DatasetCursorOwnerMismatch {
+                cursor_id,
+                expected_device_id,
+                actual_device_id,
+            } => write!(
+                f,
+                "dataset cursor {cursor_id} belongs to {actual_device_id}, expected {expected_device_id}"
+            ),
+            Self::DatasetCursorAssignmentMismatch {
+                cursor_id,
+                expected_assignment_id,
+                actual_assignment_id,
+            } => write!(
+                f,
+                "dataset cursor {cursor_id} belongs to assignment {actual_assignment_id}, expected {expected_assignment_id}"
+            ),
+            Self::MissingReplayTrace { replay_trace_id } => {
+                write!(f, "persisted replay trace {replay_trace_id} is missing")
+            }
+            Self::MissingReplayIngestion { replay_trace_id } => {
+                write!(f, "replay trace {replay_trace_id} is missing ingestion state")
+            }
+            Self::MissingReplayIndex { replay_trace_id } => {
+                write!(f, "replay trace {replay_trace_id} is missing index state")
+            }
+            Self::ReplayIngestionNotReady {
+                replay_trace_id,
+                state,
+                integrity_status,
+            } => write!(
+                f,
+                "replay trace {replay_trace_id} ingestion is {:?}/{:?}",
+                state, integrity_status
+            ),
+            Self::ReplayIndexNotReady {
+                replay_trace_id,
+                state,
+                integrity_status,
+            } => write!(
+                f,
+                "replay trace {replay_trace_id} index is {:?}/{:?}",
+                state, integrity_status
+            ),
+            Self::ReplayContentHashMismatch {
+                replay_trace_id,
+                trace_hash,
+                persisted_hash,
+            } => write!(
+                f,
+                "replay trace {replay_trace_id} content hash {trace_hash} does not match persisted state {persisted_hash}"
+            ),
             Self::StalePolicyVersion {
                 expected_publication_id,
                 observed_publication_id,
@@ -92,6 +241,26 @@ pub struct PreferenceSessionSeed {
     pub contract: PreferenceWorkloadContract,
     pub active_policy: PublicationSnapshot,
     pub active_reference: PublicationSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreferencePersistedInputSeed {
+    pub seed: PreferenceSessionSeed,
+    pub session_id: String,
+    pub assignment_id: String,
+    pub owner_device_id: String,
+    #[serde(default)]
+    pub dataset_shards: Vec<DatasetShard>,
+    #[serde(default)]
+    pub dataset_leases: Vec<DatasetShardLeaseRecord>,
+    #[serde(default)]
+    pub dataset_cursors: Vec<DatasetProgressCursorRecord>,
+    #[serde(default)]
+    pub replay_traces: Vec<ReplayTrace>,
+    #[serde(default)]
+    pub replay_ingestions: Vec<ReplayTraceIngestionRecord>,
+    #[serde(default)]
+    pub replay_indexes: Vec<ReplayTraceIndexRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,6 +363,13 @@ impl PreferenceSession {
                 chosen_wins: 0,
             },
         })
+    }
+
+    pub fn open_from_persisted_state(
+        persisted: PreferencePersistedInputSeed,
+    ) -> Result<Self, PreferenceRuntimeError> {
+        validate_persisted_inputs(&persisted)?;
+        Self::open(persisted.seed)
     }
 
     pub fn restore(
@@ -521,6 +697,149 @@ fn method_label(method: PreferenceOptimizationMethod) -> &'static str {
     }
 }
 
+fn validate_persisted_inputs(
+    persisted: &PreferencePersistedInputSeed,
+) -> Result<(), PreferenceRuntimeError> {
+    for shard in &persisted.seed.contract.preference_shards {
+        match shard.source_kind {
+            PreferenceShardSourceKind::OfflineDataset => {
+                let dataset_shard_id = shard.dataset_shard_id.as_ref().expect("validated contract");
+                persisted
+                    .dataset_shards
+                    .iter()
+                    .find(|entry| &entry.dataset_shard_id == dataset_shard_id)
+                    .ok_or_else(|| PreferenceRuntimeError::MissingPersistedDatasetShard {
+                        dataset_shard_id: dataset_shard_id.clone(),
+                    })?;
+
+                let lease = persisted
+                    .dataset_leases
+                    .iter()
+                    .filter(|lease| {
+                        lease.dataset_shard_id == *dataset_shard_id
+                            && lease.session_id == persisted.session_id
+                    })
+                    .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+                    .ok_or_else(|| PreferenceRuntimeError::MissingDatasetLease {
+                        dataset_shard_id: dataset_shard_id.clone(),
+                    })?;
+
+                if lease.owner_device_id != persisted.owner_device_id {
+                    return Err(PreferenceRuntimeError::DatasetLeaseOwnerMismatch {
+                        dataset_shard_id: dataset_shard_id.clone(),
+                        expected_device_id: persisted.owner_device_id.clone(),
+                        actual_device_id: lease.owner_device_id.clone(),
+                    });
+                }
+                if lease.assignment_id != persisted.assignment_id {
+                    return Err(PreferenceRuntimeError::DatasetLeaseAssignmentMismatch {
+                        dataset_shard_id: dataset_shard_id.clone(),
+                        expected_assignment_id: persisted.assignment_id.clone(),
+                        actual_assignment_id: lease.assignment_id.clone(),
+                    });
+                }
+                if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+                    return Err(PreferenceRuntimeError::InvalidDatasetLeaseState {
+                        dataset_shard_id: dataset_shard_id.clone(),
+                        state: lease.state,
+                    });
+                }
+                if let Some(cursor_id) = lease.cursor_id.as_deref() {
+                    let cursor = persisted
+                        .dataset_cursors
+                        .iter()
+                        .find(|cursor| cursor.cursor_id == cursor_id)
+                        .ok_or_else(|| PreferenceRuntimeError::MissingDatasetCursor {
+                            cursor_id: cursor_id.to_string(),
+                            dataset_shard_id: dataset_shard_id.clone(),
+                        })?;
+
+                    if cursor.owner_device_id != persisted.owner_device_id {
+                        return Err(PreferenceRuntimeError::DatasetCursorOwnerMismatch {
+                            cursor_id: cursor.cursor_id.clone(),
+                            expected_device_id: persisted.owner_device_id.clone(),
+                            actual_device_id: cursor.owner_device_id.clone(),
+                        });
+                    }
+                    if cursor.assignment_id != persisted.assignment_id {
+                        return Err(PreferenceRuntimeError::DatasetCursorAssignmentMismatch {
+                            cursor_id: cursor.cursor_id.clone(),
+                            expected_assignment_id: persisted.assignment_id.clone(),
+                            actual_assignment_id: cursor.assignment_id.clone(),
+                        });
+                    }
+                }
+            }
+            PreferenceShardSourceKind::ReplayTrace => {
+                let replay_trace_id = shard.replay_trace_id.as_ref().expect("validated contract");
+                let trace = persisted
+                    .replay_traces
+                    .iter()
+                    .find(|trace| &trace.replay_trace_id == replay_trace_id)
+                    .ok_or_else(|| PreferenceRuntimeError::MissingReplayTrace {
+                        replay_trace_id: replay_trace_id.clone(),
+                    })?;
+                let ingestion = persisted
+                    .replay_ingestions
+                    .iter()
+                    .filter(|entry| {
+                        entry.replay_trace_id == *replay_trace_id
+                            && entry.job_id == persisted.seed.job.job_id
+                    })
+                    .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+                    .ok_or_else(|| PreferenceRuntimeError::MissingReplayIngestion {
+                        replay_trace_id: replay_trace_id.clone(),
+                    })?;
+                let index = persisted
+                    .replay_indexes
+                    .iter()
+                    .filter(|entry| {
+                        entry.replay_trace_id == *replay_trace_id
+                            && entry.job_id == persisted.seed.job.job_id
+                    })
+                    .max_by(|left, right| left.created_at.cmp(&right.created_at))
+                    .ok_or_else(|| PreferenceRuntimeError::MissingReplayIndex {
+                        replay_trace_id: replay_trace_id.clone(),
+                    })?;
+
+                if ingestion.state != ReplayTraceState::Ready
+                    || ingestion.integrity_status != ReplayIntegrityStatus::Verified
+                {
+                    return Err(PreferenceRuntimeError::ReplayIngestionNotReady {
+                        replay_trace_id: replay_trace_id.clone(),
+                        state: ingestion.state,
+                        integrity_status: ingestion.integrity_status,
+                    });
+                }
+                if index.state != ReplayTraceState::Ready
+                    || index.integrity_status != ReplayIntegrityStatus::Verified
+                {
+                    return Err(PreferenceRuntimeError::ReplayIndexNotReady {
+                        replay_trace_id: replay_trace_id.clone(),
+                        state: index.state,
+                        integrity_status: index.integrity_status,
+                    });
+                }
+                if ingestion.content_hash != trace.content_hash {
+                    return Err(PreferenceRuntimeError::ReplayContentHashMismatch {
+                        replay_trace_id: replay_trace_id.clone(),
+                        trace_hash: trace.content_hash.clone(),
+                        persisted_hash: ingestion.content_hash.clone(),
+                    });
+                }
+                if index.content_hash != trace.content_hash {
+                    return Err(PreferenceRuntimeError::ReplayContentHashMismatch {
+                        replay_trace_id: replay_trace_id.clone(),
+                        trace_hash: trace.content_hash.clone(),
+                        persisted_hash: index.content_hash.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn demo_seed(workload_kind: WorkloadKind) -> PreferenceSessionSeed {
     let method = match workload_kind {
         WorkloadKind::Dpo => PreferenceOptimizationMethod::Dpo,
@@ -641,6 +960,9 @@ pub fn demo_seed(workload_kind: WorkloadKind) -> PreferenceSessionSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zipml_shared::{
+        DataCursorKind, DatasetShardState, ReplayTrace,
+    };
 
     #[test]
     fn rejects_stale_reference_binding() {
@@ -758,5 +1080,243 @@ mod tests {
                 .mean_loss_micros,
             150
         );
+    }
+
+    #[test]
+    fn opens_online_session_from_persisted_replay_state() {
+        let persisted = persisted_online_seed();
+
+        let session = PreferenceSession::open_from_persisted_state(persisted)
+            .expect("online preference session should open from persisted replay state");
+
+        let next = session
+            .prepare_next_step()
+            .expect("prepare")
+            .expect("window");
+        assert_eq!(next.source_kind, PreferenceShardSourceKind::ReplayTrace);
+    }
+
+    #[test]
+    fn rejects_offline_session_without_owned_dataset_lease() {
+        let mut persisted = persisted_offline_seed();
+        persisted.dataset_leases[0].owner_device_id = "device-9".to_string();
+
+        let error = PreferenceSession::open_from_persisted_state(persisted)
+            .expect_err("foreign dataset lease should be rejected");
+        assert!(matches!(
+            error,
+            PreferenceRuntimeError::DatasetLeaseOwnerMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_online_session_with_unverified_replay_index() {
+        let mut persisted = persisted_online_seed();
+        persisted.replay_indexes[0].integrity_status = ReplayIntegrityStatus::Pending;
+
+        let error = PreferenceSession::open_from_persisted_state(persisted)
+            .expect_err("unverified replay index should be rejected");
+        assert!(matches!(
+            error,
+            PreferenceRuntimeError::ReplayIndexNotReady { .. }
+        ));
+    }
+
+    fn persisted_offline_seed() -> PreferencePersistedInputSeed {
+        let seed = demo_seed(WorkloadKind::Dpo);
+        PreferencePersistedInputSeed {
+            seed,
+            session_id: "session-pref-1".to_string(),
+            assignment_id: "assignment-pref-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            dataset_shards: vec![
+                DatasetShard {
+                    dataset_shard_id: "dataset-a".to_string(),
+                    dataset_id: "pref-dataset".to_string(),
+                    split: "train".to_string(),
+                    format: "jsonl".to_string(),
+                    sample_count: 512,
+                    size_bytes: 8_192,
+                    content_hash: "dataset-hash-a".to_string(),
+                    storage_uri: "s3://zipml/datasets/dataset-a".to_string(),
+                    created_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                DatasetShard {
+                    dataset_shard_id: "dataset-b".to_string(),
+                    dataset_id: "pref-dataset".to_string(),
+                    split: "train".to_string(),
+                    format: "jsonl".to_string(),
+                    sample_count: 512,
+                    size_bytes: 8_192,
+                    content_hash: "dataset-hash-b".to_string(),
+                    storage_uri: "s3://zipml/datasets/dataset-b".to_string(),
+                    created_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+            ],
+            dataset_leases: vec![
+                DatasetShardLeaseRecord {
+                    lease_id: "lease-a".to_string(),
+                    dataset_shard_id: "dataset-a".to_string(),
+                    job_id: "job-pref-demo".to_string(),
+                    session_id: "session-pref-1".to_string(),
+                    assignment_id: "assignment-pref-1".to_string(),
+                    owner_device_id: "device-1".to_string(),
+                    owner_role: zipml_shared::RoleKind::Learner,
+                    state: DataLeaseState::Active,
+                    lease_epoch: 1,
+                    cursor_id: Some("cursor-a".to_string()),
+                    lease_expires_at: Some("2026-07-01T00:30:00Z".to_string()),
+                    last_heartbeat_at: Some("2026-07-01T00:10:00Z".to_string()),
+                    requeue_reason: None,
+                    requeue_count: 0,
+                    updated_at: "2026-07-01T00:10:00Z".to_string(),
+                },
+                DatasetShardLeaseRecord {
+                    lease_id: "lease-b".to_string(),
+                    dataset_shard_id: "dataset-b".to_string(),
+                    job_id: "job-pref-demo".to_string(),
+                    session_id: "session-pref-1".to_string(),
+                    assignment_id: "assignment-pref-1".to_string(),
+                    owner_device_id: "device-1".to_string(),
+                    owner_role: zipml_shared::RoleKind::Learner,
+                    state: DataLeaseState::Active,
+                    lease_epoch: 1,
+                    cursor_id: Some("cursor-b".to_string()),
+                    lease_expires_at: Some("2026-07-01T00:30:00Z".to_string()),
+                    last_heartbeat_at: Some("2026-07-01T00:10:00Z".to_string()),
+                    requeue_reason: None,
+                    requeue_count: 0,
+                    updated_at: "2026-07-01T00:10:00Z".to_string(),
+                },
+            ],
+            dataset_cursors: vec![
+                DatasetProgressCursorRecord {
+                    cursor_id: "cursor-a".to_string(),
+                    dataset_shard_id: "dataset-a".to_string(),
+                    job_id: "job-pref-demo".to_string(),
+                    session_id: "session-pref-1".to_string(),
+                    assignment_id: "assignment-pref-1".to_string(),
+                    owner_device_id: "device-1".to_string(),
+                    state: DatasetShardState::Consuming,
+                    cursor_kind: DataCursorKind::SampleOffset,
+                    next_sample_offset: 128,
+                    consumed_samples: 128,
+                    consumed_bytes: 2_048,
+                    completed_epochs: 0,
+                    last_sample_key: Some("dataset-a:128".to_string()),
+                    updated_at: "2026-07-01T00:10:05Z".to_string(),
+                    completed_at: None,
+                },
+                DatasetProgressCursorRecord {
+                    cursor_id: "cursor-b".to_string(),
+                    dataset_shard_id: "dataset-b".to_string(),
+                    job_id: "job-pref-demo".to_string(),
+                    session_id: "session-pref-1".to_string(),
+                    assignment_id: "assignment-pref-1".to_string(),
+                    owner_device_id: "device-1".to_string(),
+                    state: DatasetShardState::Consuming,
+                    cursor_kind: DataCursorKind::SampleOffset,
+                    next_sample_offset: 64,
+                    consumed_samples: 64,
+                    consumed_bytes: 1_024,
+                    completed_epochs: 0,
+                    last_sample_key: Some("dataset-b:64".to_string()),
+                    updated_at: "2026-07-01T00:10:05Z".to_string(),
+                    completed_at: None,
+                },
+            ],
+            replay_traces: Vec::new(),
+            replay_ingestions: Vec::new(),
+            replay_indexes: Vec::new(),
+        }
+    }
+
+    fn persisted_online_seed() -> PreferencePersistedInputSeed {
+        let seed = demo_seed(WorkloadKind::OnlineDpo);
+        let replay_a = ReplayTrace {
+            replay_trace_id: "replay-a".to_string(),
+            job_id: "job-pref-demo".to_string(),
+            rollout_session_id: "rollout-a".to_string(),
+            actor_model_version_id: "policy-v2".to_string(),
+            reference_model_version_id: Some("policy-v1".to_string()),
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 256,
+            token_count: 16_384,
+            storage_uri: "s3://zipml/replay/replay-a".to_string(),
+            content_hash: "replay-hash-a".to_string(),
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        };
+        let replay_b = ReplayTrace {
+            replay_trace_id: "replay-b".to_string(),
+            job_id: "job-pref-demo".to_string(),
+            rollout_session_id: "rollout-b".to_string(),
+            actor_model_version_id: "policy-v2".to_string(),
+            reference_model_version_id: Some("policy-v1".to_string()),
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 256,
+            token_count: 16_384,
+            storage_uri: "s3://zipml/replay/replay-b".to_string(),
+            content_hash: "replay-hash-b".to_string(),
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        };
+
+        PreferencePersistedInputSeed {
+            seed,
+            session_id: "session-pref-1".to_string(),
+            assignment_id: "assignment-pref-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            dataset_shards: Vec::new(),
+            dataset_leases: Vec::new(),
+            dataset_cursors: Vec::new(),
+            replay_traces: vec![replay_a.clone(), replay_b.clone()],
+            replay_ingestions: vec![
+                sample_replay_ingestion(&replay_a),
+                sample_replay_ingestion(&replay_b),
+            ],
+            replay_indexes: vec![
+                sample_replay_index(&replay_a),
+                sample_replay_index(&replay_b),
+            ],
+        }
+    }
+
+    fn sample_replay_ingestion(trace: &ReplayTrace) -> ReplayTraceIngestionRecord {
+        ReplayTraceIngestionRecord {
+            ingestion_id: format!("ingestion-{}", trace.replay_trace_id),
+            replay_trace_id: trace.replay_trace_id.clone(),
+            job_id: trace.job_id.clone(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            sample_count: trace.sample_count,
+            token_count: trace.token_count,
+            actor_model_version_id: trace.actor_model_version_id.clone(),
+            reference_model_version_id: trace.reference_model_version_id.clone(),
+            reward_model_version_id: trace.reward_model_version_id.clone(),
+            content_hash: trace.content_hash.clone(),
+            storage_uri: trace.storage_uri.clone(),
+            indexed_at: Some("2026-07-01T00:10:00Z".to_string()),
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+            updated_at: "2026-07-01T00:10:00Z".to_string(),
+        }
+    }
+
+    fn sample_replay_index(trace: &ReplayTrace) -> ReplayTraceIndexRecord {
+        ReplayTraceIndexRecord {
+            index_id: format!("index-{}", trace.replay_trace_id),
+            replay_trace_id: trace.replay_trace_id.clone(),
+            job_id: trace.job_id.clone(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            actor_model_version_id: trace.actor_model_version_id.clone(),
+            reference_model_version_id: trace.reference_model_version_id.clone(),
+            reward_model_version_id: trace.reward_model_version_id.clone(),
+            sample_count: trace.sample_count,
+            token_count: trace.token_count,
+            content_hash: trace.content_hash.clone(),
+            dedup_key: format!("{}:{}", trace.job_id, trace.content_hash),
+            created_at: "2026-07-01T00:10:00Z".to_string(),
+        }
     }
 }
