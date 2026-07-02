@@ -6,15 +6,14 @@ use rollout::{
 };
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
-    DistributedRolloutWeightRefitOutcome,
-    DeviceStatusUpdate, FailoverDecision, PausePlan, PeerConnectivityPolicyRecord,
-    PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
-    RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
-    RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord,
-    RolloutLongTailPolicy, RolloutMemoryRegion, RolloutParityMeasurement, RolloutParityPolicy,
-    RolloutPrompt, RolloutRefitStepKind, RolloutRoutingProvenance, RolloutShardSpec,
-    RolloutWeightRefitMethod, RolloutWeightRefitPolicy, RolloutWeightRefitRequest,
-    RolloutWeightRefitSource, RuntimeSecuritySnapshot, StaleWorkAction,
+    DeviceStatusUpdate, DistributedRolloutWeightRefitOutcome, FailoverDecision, PausePlan,
+    PeerConnectivityPolicyRecord, PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus,
+    RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry,
+    RecoveryTimelineEvent, RegroupStrategy, ResumeMode, ResumePlan, RoleKind,
+    RolePermissionPolicyRecord, RolloutLongTailPolicy, RolloutMemoryRegion,
+    RolloutParityMeasurement, RolloutParityPolicy, RolloutPrompt, RolloutRefitStepKind,
+    RolloutRoutingProvenance, RolloutShardSpec, RolloutWeightRefitMethod, RolloutWeightRefitPolicy,
+    RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot, StaleWorkAction,
     StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
 };
 
@@ -146,13 +145,11 @@ fn refit_request(
             tensor_bundle_id: format!("tensor-bundle-{label}"),
             tensor_count: 4,
         },
-        RolloutWeightRefitMethod::FromDistributed => {
-            RolloutWeightRefitSource::FromDistributed {
-                update_group_id: format!("group-{label}"),
-                coordinator_device_id: "actor-a".to_string(),
-                participant_device_ids: vec!["actor-a".to_string(), "actor-b".to_string()],
-            }
-        }
+        RolloutWeightRefitMethod::FromDistributed => RolloutWeightRefitSource::FromDistributed {
+            update_group_id: format!("group-{label}"),
+            coordinator_device_id: "actor-a".to_string(),
+            participant_device_ids: vec!["actor-a".to_string(), "actor-b".to_string()],
+        },
     };
     RolloutWeightRefitRequest {
         refit_id: format!("refit-{label}"),
@@ -434,7 +431,10 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
     actor
         .release_memory(
             &shard,
-            &[RolloutMemoryRegion::Weights, RolloutMemoryRegion::Activations],
+            &[
+                RolloutMemoryRegion::Weights,
+                RolloutMemoryRegion::Activations,
+            ],
         )
         .expect("release memory");
     let released_status = actor.rollout_engine_status();
@@ -446,7 +446,10 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
     actor
         .resume_memory(
             &shard,
-            &[RolloutMemoryRegion::Weights, RolloutMemoryRegion::Activations],
+            &[
+                RolloutMemoryRegion::Weights,
+                RolloutMemoryRegion::Activations,
+            ],
         )
         .expect("resume memory");
     let resumed = actor
@@ -546,7 +549,10 @@ fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
         status.active_weight_version_label.as_deref(),
         Some("weights-31b")
     );
-    assert_eq!(status.refit_method, Some(RolloutWeightRefitMethod::FromTensor));
+    assert_eq!(
+        status.refit_method,
+        Some(RolloutWeightRefitMethod::FromTensor)
+    );
     assert_eq!(status.refit_propagation_lag_ms, Some(9));
     assert!(!status.refit_in_progress);
 }
@@ -699,11 +705,7 @@ fn distributed_rollout_coordinator_refits_all_actors() {
                     recovery_point: None,
                 },
             ],
-            &refit_request(
-                RolloutWeightRefitMethod::FromDistributed,
-                37,
-                "weights-37b",
-            ),
+            &refit_request(RolloutWeightRefitMethod::FromDistributed, 37, "weights-37b"),
         )
         .expect("distributed refit");
 
@@ -778,11 +780,7 @@ fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_wo
                     recovery_point: None,
                 },
             ],
-            &refit_request(
-                RolloutWeightRefitMethod::FromDistributed,
-                51,
-                "weights-51b",
-            ),
+            &refit_request(RolloutWeightRefitMethod::FromDistributed, 51, "weights-51b"),
         )
         .expect_err("partial fanout refit should rollback");
 
@@ -1273,6 +1271,154 @@ fn rollout_runtime_rejects_replay_write_without_security_grant() {
 }
 
 #[test]
+fn rollout_runtime_rejects_pause_without_rollout_control_grant() {
+    let mut security = runtime_security("actor-a");
+    security.snapshot.role_policies[0]
+        .allowed_capabilities
+        .retain(|capability| capability != "manage_rollout");
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_200,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        security,
+    );
+    actor.activate_policy(publication(29));
+
+    let error = actor
+        .pause_generation(
+            &rollout_shard("actor-a", 2, 29),
+            None,
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy::default(),
+        )
+        .expect_err("pause generation should require rollout control grant");
+
+    assert!(matches!(
+        error,
+        RolloutError::SecurityDenied {
+            action: shared::SensitiveActionKind::InterruptRollout,
+            ..
+        }
+    ));
+    let audit = actor.security_audits().last().expect("pause denial audit");
+    assert_eq!(audit.action, shared::SensitiveActionKind::InterruptRollout);
+    assert_eq!(audit.status, shared::AuthorizationStatus::Denied);
+    assert_eq!(audit.resource_id.as_deref(), Some("session-1"));
+}
+
+#[test]
+fn rollout_runtime_rejects_routing_artifact_without_security_grant() {
+    let mut security = runtime_security("actor-a");
+    security
+        .snapshot
+        .artifact_policies
+        .retain(|policy| policy.resource_kind != "routing_provenance");
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_200,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        security,
+    );
+    actor.activate_policy(publication(21));
+    let mut shard = rollout_shard("actor-a", 2, 21);
+    shard.routing_provenance = RolloutRoutingProvenance {
+        routing_family: Some("moe_top2".to_string()),
+        routing_artifact_id: Some("route-artifact-1".to_string()),
+        router_contract_hash: Some("router-contract-hash".to_string()),
+        expert_count: Some(16),
+    };
+
+    let error = actor
+        .execute_shard(
+            &shard,
+            None,
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy::default(),
+            &ExecutionControl { max_batches: None },
+        )
+        .expect_err("routing artifact access should be denied");
+
+    assert!(matches!(
+        error,
+        RolloutError::SecurityDenied {
+            action: shared::SensitiveActionKind::ReadArtifact,
+            ..
+        }
+    ));
+    let audit = actor
+        .security_audits()
+        .iter()
+        .rev()
+        .find(|audit| audit.action == shared::SensitiveActionKind::ReadArtifact)
+        .expect("routing artifact audit");
+    assert_eq!(audit.status, shared::AuthorizationStatus::Denied);
+    assert_eq!(
+        audit.resource_kind,
+        Some(shared::SecuredResourceKind::RoutingProvenance)
+    );
+    assert_eq!(audit.resource_id.as_deref(), Some("route-artifact-1"));
+}
+
+#[test]
+fn rollout_runtime_rejects_distributed_refit_without_update_group_grant() {
+    let mut security = runtime_security("actor-a");
+    security
+        .snapshot
+        .artifact_policies
+        .retain(|policy| policy.resource_kind != "update_group");
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-a".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_200,
+            fixed_overhead_ms_per_batch: 10,
+        },
+        actor_identity("actor-a"),
+        security,
+    );
+    actor.activate_policy(publication(13));
+
+    let error = actor
+        .apply_weight_refit(
+            &rollout_shard("actor-a", 2, 13),
+            &refit_request(RolloutWeightRefitMethod::FromDistributed, 13, "weights-13b"),
+            9,
+        )
+        .expect_err("distributed refit should require update group grant");
+
+    assert!(matches!(
+        error,
+        RolloutError::SecurityDenied {
+            action: shared::SensitiveActionKind::ApplyWeightRefit,
+            ..
+        }
+    ));
+    let audit = actor
+        .security_audits()
+        .iter()
+        .rev()
+        .find(|audit| {
+            audit.action == shared::SensitiveActionKind::ApplyWeightRefit
+                && audit.resource_kind == Some(shared::SecuredResourceKind::UpdateGroup)
+        })
+        .expect("update group denial audit");
+    assert_eq!(audit.status, shared::AuthorizationStatus::Denied);
+    assert_eq!(audit.resource_id.as_deref(), Some("group-weights-13b"));
+}
+
+#[test]
 fn rollout_failover_rejects_blocked_peer_recovery_path() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
         ActorRuntime::new(
@@ -1555,13 +1701,15 @@ fn runtime_security(actor_device_id: &str) -> RolloutRuntimeSecurity {
                     "claim_role".to_string(),
                     "write_artifact".to_string(),
                     "manage_peers".to_string(),
+                    "manage_rollout".to_string(),
+                    "manage_distributed_updates".to_string(),
                 ],
                 required_trust_tier: "standard".to_string(),
                 allowed_workloads: vec!["rl_rollout".to_string()],
                 allow_cross_pool_claims: false,
                 updated_at: "2026-07-01T00:00:00Z".to_string(),
             }],
-            artifact_policies: rollout_replay_policies(actor_device_id),
+            artifact_policies: rollout_runtime_policies(actor_device_id),
             peer_policies: vec![
                 peer_policy(actor_device_id, "actor-a"),
                 peer_policy(actor_device_id, "actor-b"),
@@ -1609,6 +1757,8 @@ fn fanout_runtime_security(
                     "claim_role".to_string(),
                     "write_artifact".to_string(),
                     "manage_peers".to_string(),
+                    "manage_rollout".to_string(),
+                    "manage_distributed_updates".to_string(),
                 ],
                 required_trust_tier: "standard".to_string(),
                 allowed_workloads: vec!["rl_rollout".to_string()],
@@ -1630,6 +1780,32 @@ fn fanout_runtime_security(
                     require_trusted_worker: true,
                     updated_at: "2026-07-01T00:00:00Z".to_string(),
                 })
+                .chain(std::iter::once(ArtifactAccessPolicyRecord {
+                    policy_id: format!("{actor_device_id}-session-1-admin"),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "rollout_session".to_string(),
+                    resource_id: "session-1".to_string(),
+                    access_mode: "admin".to_string(),
+                    allowed_roles: vec!["actor".to_string()],
+                    allowed_device_ids: vec![actor_device_id.to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                }))
+                .chain(std::iter::once(ArtifactAccessPolicyRecord {
+                    policy_id: format!("{actor_device_id}-route-artifact-1-read"),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "routing_provenance".to_string(),
+                    resource_id: "route-artifact-1".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["actor".to_string()],
+                    allowed_device_ids: vec![actor_device_id.to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                }))
                 .collect(),
             peer_policies: Vec::new(),
         },
@@ -1643,7 +1819,7 @@ fn rollout_trace_id(actor_device_id: &str, sequence: u64) -> String {
     )
 }
 
-fn rollout_replay_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRecord> {
+fn rollout_runtime_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRecord> {
     [
         "trace-session-1-shard-actor-a-5-5",
         "trace-session-1-shard-actor-a-7-7",
@@ -1674,6 +1850,60 @@ fn rollout_replay_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRec
         require_trusted_worker: true,
         updated_at: "2026-07-01T00:00:00Z".to_string(),
     })
+    .chain([
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-session-1-admin"),
+            network_id: "net-1".to_string(),
+            resource_kind: "rollout_session".to_string(),
+            resource_id: "session-1".to_string(),
+            access_mode: "admin".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-route-artifact-1-read"),
+            network_id: "net-1".to_string(),
+            resource_kind: "routing_provenance".to_string(),
+            resource_id: "route-artifact-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-group-weights-31b-admin"),
+            network_id: "net-1".to_string(),
+            resource_kind: "update_group".to_string(),
+            resource_id: "group-weights-31b".to_string(),
+            access_mode: "admin".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-group-weights-13b-admin"),
+            network_id: "net-1".to_string(),
+            resource_kind: "update_group".to_string(),
+            resource_id: "group-weights-13b".to_string(),
+            access_mode: "admin".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+    ])
     .collect()
 }
 

@@ -2,13 +2,11 @@ mod error;
 mod migrations;
 mod types;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use time::format_description::well_known::Rfc3339;
-use time::{Duration, OffsetDateTime};
 use shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
     ArtifactAccessMode, ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord,
@@ -31,12 +29,13 @@ use shared::{
     RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, SchedulerBatchMetrics,
     SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
     SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecuredResourceKind,
-    SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
-    StateTransferPolicy, StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent,
-    SubmitWorkRequest, SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot,
-    WorkJobStatusResponse, WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus,
-    WorkerTrustRecord, WorkloadKind,
+    SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
+    StaleWorkReclamationPlan, StateTransferPolicy, StructuredEvent, SubmitWorkRequest,
+    SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse,
+    WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
 };
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 
 pub use error::{ControlPlaneError, ErrorCode, ErrorDetail, Result};
 pub use types::{
@@ -3465,7 +3464,9 @@ impl ControlPlane {
                     active_segment_id: row.get(5)?,
                     state_owner_device_id: row.get(6)?,
                     state_transfer_policy: row.get(7)?,
-                    state_sequence_position: row.get::<_, Option<i64>>(8)?.map(|value| value as u32),
+                    state_sequence_position: row
+                        .get::<_, Option<i64>>(8)?
+                        .map(|value| value as u32),
                     last_error: row.get(9)?,
                     updated_at: row.get(10)?,
                 })
@@ -3501,7 +3502,9 @@ impl ControlPlane {
                     resumed_request_count: row.get::<_, i64>(6)? as u32,
                     refit_in_progress: row.get(7)?,
                     refit_method: parse_json_column_opt(row.get(8)?)?,
-                    refit_propagation_lag_ms: row.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                    refit_propagation_lag_ms: row
+                        .get::<_, Option<i64>>(9)?
+                        .map(|value| value as u64),
                     memory_regions: parse_json_column(row.get(10)?)?,
                 })
             },
@@ -3654,7 +3657,9 @@ impl ControlPlane {
             cohort_blocked_items: None,
             cohort_leased_items: None,
             cohort_active_items: None,
-            state_checkpoint_device_id: checkpoint.as_ref().map(|value| value.custody_device_id.clone()),
+            state_checkpoint_device_id: checkpoint
+                .as_ref()
+                .map(|value| value.custody_device_id.clone()),
             state_checkpoint_created_at: checkpoint.as_ref().map(|value| value.created_at.clone()),
             updated_at: record.updated_at.clone(),
             last_error: record.last_error.clone(),
@@ -3662,7 +3667,8 @@ impl ControlPlane {
             replicas: Vec::new(),
             recent_batches: Vec::new(),
             role_telemetry: None,
-            rollout_engine: self.latest_rollout_engine_status_for_session_locked(conn, &record.session_id)?,
+            rollout_engine: self
+                .latest_rollout_engine_status_for_session_locked(conn, &record.session_id)?,
             observability_events: Vec::new(),
         })
     }
@@ -4118,7 +4124,9 @@ impl ControlPlane {
         match action {
             SensitiveActionKind::ReadArtifact
             | SensitiveActionKind::ReadDatasetShard
-            | SensitiveActionKind::ReadReplayTrace => {
+            | SensitiveActionKind::ReadReplayTrace
+            | SensitiveActionKind::InterruptRollout
+            | SensitiveActionKind::ApplyWeightRefit => {
                 let policies = self.artifact_access_policies_locked(
                     conn,
                     &request.network_id,
@@ -4152,6 +4160,12 @@ impl ControlPlane {
                         }
                         SensitiveActionKind::ReadReplayTrace => {
                             AuthorizationDeniedReason::ReplayAccessDenied
+                        }
+                        SensitiveActionKind::InterruptRollout => {
+                            AuthorizationDeniedReason::RolloutControlDenied
+                        }
+                        SensitiveActionKind::ApplyWeightRefit => {
+                            AuthorizationDeniedReason::UpdateGroupAccessDenied
                         }
                         _ => unreachable!(),
                     };
@@ -4516,6 +4530,8 @@ fn capability_for_action(action: SensitiveActionKind) -> SecurityCapability {
         SensitiveActionKind::ReadReplayTrace => SecurityCapability::ReadReplay,
         SensitiveActionKind::PublishPolicy => SecurityCapability::PublishPolicy,
         SensitiveActionKind::ConnectPeer => SecurityCapability::ManagePeers,
+        SensitiveActionKind::InterruptRollout => SecurityCapability::ManageRollout,
+        SensitiveActionKind::ApplyWeightRefit => SecurityCapability::ManageDistributedUpdates,
     }
 }
 

@@ -28,6 +28,8 @@ pub enum SecurityCapability {
     ReadDataset,
     ReadReplay,
     ManagePeers,
+    ManageRollout,
+    ManageDistributedUpdates,
     ReadAudit,
 }
 
@@ -40,6 +42,9 @@ pub enum SecuredResourceKind {
     ReplayTrace,
     Checkpoint,
     PolicyDocument,
+    RolloutSession,
+    UpdateGroup,
+    RoutingProvenance,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +88,8 @@ pub enum SensitiveActionKind {
     ReadReplayTrace,
     PublishPolicy,
     ConnectPeer,
+    InterruptRollout,
+    ApplyWeightRefit,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +111,8 @@ pub enum AuthorizationDeniedReason {
     ReplayAccessDenied,
     PeerBlocked,
     PolicyPublicationDenied,
+    RolloutControlDenied,
+    UpdateGroupAccessDenied,
     NetworkMismatch,
     AttestationExpired,
 }
@@ -452,7 +461,9 @@ pub fn authorize_runtime_request(
         SensitiveActionKind::ReadArtifact
         | SensitiveActionKind::WriteArtifact
         | SensitiveActionKind::ReadDatasetShard
-        | SensitiveActionKind::ReadReplayTrace => {
+        | SensitiveActionKind::ReadReplayTrace
+        | SensitiveActionKind::InterruptRollout
+        | SensitiveActionKind::ApplyWeightRefit => {
             let Some(resource_kind) = request.resource_kind else {
                 return denied_decision(
                     request,
@@ -501,6 +512,12 @@ pub fn authorize_runtime_request(
                     }
                     SensitiveActionKind::ReadReplayTrace => {
                         AuthorizationDeniedReason::ReplayAccessDenied
+                    }
+                    SensitiveActionKind::InterruptRollout => {
+                        AuthorizationDeniedReason::RolloutControlDenied
+                    }
+                    SensitiveActionKind::ApplyWeightRefit => {
+                        AuthorizationDeniedReason::UpdateGroupAccessDenied
                     }
                     _ => unreachable!(),
                 };
@@ -599,6 +616,8 @@ fn capability_for_action(action: SensitiveActionKind) -> SecurityCapability {
         SensitiveActionKind::ReadReplayTrace => SecurityCapability::ReadReplay,
         SensitiveActionKind::PublishPolicy => SecurityCapability::PublishPolicy,
         SensitiveActionKind::ConnectPeer => SecurityCapability::ManagePeers,
+        SensitiveActionKind::InterruptRollout => SecurityCapability::ManageRollout,
+        SensitiveActionKind::ApplyWeightRefit => SecurityCapability::ManageDistributedUpdates,
     }
 }
 
@@ -608,6 +627,9 @@ fn access_mode_for_action(action: SensitiveActionKind) -> ArtifactAccessMode {
         | SensitiveActionKind::ReadDatasetShard
         | SensitiveActionKind::ReadReplayTrace => ArtifactAccessMode::Read,
         SensitiveActionKind::WriteArtifact => ArtifactAccessMode::Write,
+        SensitiveActionKind::InterruptRollout | SensitiveActionKind::ApplyWeightRefit => {
+            ArtifactAccessMode::Admin
+        }
         SensitiveActionKind::ClaimRole
         | SensitiveActionKind::PublishPolicy
         | SensitiveActionKind::ConnectPeer => ArtifactAccessMode::Admin,

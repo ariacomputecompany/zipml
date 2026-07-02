@@ -3,8 +3,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, DistributedRolloutWeightRefitOutcome,
@@ -17,6 +15,8 @@ use shared::{
     SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment,
     WorkloadKind,
 };
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -271,11 +271,9 @@ impl fmt::Display for RolloutError {
                 "actor {} expected refit backend {} but received {}",
                 actor_device_id, expected_backend, requested_backend
             ),
-            Self::DistributedRefitRequiresMultipleActors { refit_id } => write!(
-                f,
-                "distributed refit {} requires multiple actors",
-                refit_id
-            ),
+            Self::DistributedRefitRequiresMultipleActors { refit_id } => {
+                write!(f, "distributed refit {} requires multiple actors", refit_id)
+            }
             Self::DistributedRefitFailed {
                 refit_id,
                 failed_actor_device_id,
@@ -305,10 +303,7 @@ impl fmt::Display for RolloutError {
             } => write!(
                 f,
                 "actor {} observed parity drift {} micros for prompt {} above {}",
-                actor_device_id,
-                observed_logprob_drift_micros,
-                prompt_id,
-                max_logprob_drift_micros
+                actor_device_id, observed_logprob_drift_micros, prompt_id, max_logprob_drift_micros
             ),
         }
     }
@@ -520,6 +515,12 @@ impl ActorRuntime {
                 operation: "pause_generation",
             });
         }
+        self.authorize(
+            SensitiveActionKind::InterruptRollout,
+            Some(SecuredResourceKind::RolloutSession),
+            Some(shard.rollout_session_id.clone()),
+            None,
+        )?;
         self.execute_shard(
             shard,
             reward_model,
@@ -583,6 +584,12 @@ impl ActorRuntime {
                 lifecycle_state: self.lifecycle_state,
             });
         }
+        self.authorize(
+            SensitiveActionKind::InterruptRollout,
+            Some(SecuredResourceKind::RolloutSession),
+            Some(shard.rollout_session_id.clone()),
+            None,
+        )?;
         for region in regions {
             self.set_memory_region_resident(*region, false);
         }
@@ -643,6 +650,10 @@ impl ActorRuntime {
         &self.refit_publications
     }
 
+    pub fn security_audits(&self) -> &[SensitiveActionAuditEvent] {
+        &self.security_audits
+    }
+
     pub fn paused_recovery_point_count(&self) -> usize {
         self.paused_recovery_points.len()
     }
@@ -670,14 +681,20 @@ impl ActorRuntime {
         request: &RolloutWeightRefitRequest,
         propagation_lag_ms: u64,
     ) -> Result<RolloutWeightRefitOutcome, RolloutError> {
-        let active_policy_sequence =
-            self.active_policy
-                .as_ref()
-                .map(|policy| policy.policy_sequence)
-                .ok_or_else(|| RolloutError::PolicyNotActivated {
-                    actor_device_id: self.config.actor_device_id.clone(),
-                    required_policy_sequence: request.policy_sequence,
-                })?;
+        self.authorize(
+            SensitiveActionKind::ApplyWeightRefit,
+            Some(SecuredResourceKind::RolloutSession),
+            Some(request.rollout_session_id.clone()),
+            None,
+        )?;
+        let active_policy_sequence = self
+            .active_policy
+            .as_ref()
+            .map(|policy| policy.policy_sequence)
+            .ok_or_else(|| RolloutError::PolicyNotActivated {
+                actor_device_id: self.config.actor_device_id.clone(),
+                required_policy_sequence: request.policy_sequence,
+            })?;
         if active_policy_sequence != request.policy_sequence {
             return Err(RolloutError::RefitPolicySequenceMismatch {
                 actor_device_id: self.config.actor_device_id.clone(),
@@ -695,12 +712,13 @@ impl ActorRuntime {
                 lifecycle_state: self.lifecycle_state,
             });
         }
-        if matches!(request.policy.method, RolloutWeightRefitMethod::FromDistributed)
-            && !matches!(
-                request.source,
-                RolloutWeightRefitSource::FromDistributed { .. }
-            )
-        {
+        if matches!(
+            request.policy.method,
+            RolloutWeightRefitMethod::FromDistributed
+        ) && !matches!(
+            request.source,
+            RolloutWeightRefitSource::FromDistributed { .. }
+        ) {
             return Err(RolloutError::UnsupportedEngineControl {
                 actor_device_id: self.config.actor_device_id.clone(),
                 operation: "distributed_refit_source_mismatch",
@@ -718,6 +736,17 @@ impl ActorRuntime {
                 expected_backend: "zipml-native-rollout".to_string(),
                 requested_backend,
             });
+        }
+        if let RolloutWeightRefitSource::FromDistributed {
+            update_group_id, ..
+        } = &request.source
+        {
+            self.authorize(
+                SensitiveActionKind::ApplyWeightRefit,
+                Some(SecuredResourceKind::UpdateGroup),
+                Some(update_group_id.clone()),
+                None,
+            )?;
         }
 
         self.refit_in_progress = true;
@@ -937,6 +966,14 @@ impl ActorRuntime {
                 });
             }
         }
+        if let Some(routing_artifact_id) = shard.routing_provenance.routing_artifact_id.as_ref() {
+            self.authorize(
+                SensitiveActionKind::ReadArtifact,
+                Some(SecuredResourceKind::RoutingProvenance),
+                Some(routing_artifact_id.clone()),
+                None,
+            )?;
+        }
 
         Ok(())
     }
@@ -1050,7 +1087,8 @@ impl ActorRuntime {
                 parity_check_latency_ms += latency_ms;
                 measurements
             } else {
-                batch.iter()
+                batch
+                    .iter()
                     .map(|prompt| RolloutParityMeasurement {
                         prompt_id: prompt.prompt_id.clone(),
                         observed_logprob_drift_micros: 0,
@@ -1070,8 +1108,8 @@ impl ActorRuntime {
                         prompt_id: prompt.prompt_id.clone(),
                     })?
                     .observed_logprob_drift_micros;
-                max_observed_logprob_drift_micros = max_observed_logprob_drift_micros
-                    .max(observed_logprob_drift_micros);
+                max_observed_logprob_drift_micros =
+                    max_observed_logprob_drift_micros.max(observed_logprob_drift_micros);
                 if observed_logprob_drift_micros > shard.parity_policy.max_logprob_drift_micros {
                     match shard.parity_policy.mitigation {
                         shared::RolloutParityMitigation::Reject
@@ -1190,7 +1228,9 @@ impl ActorRuntime {
             version_skew_events: 0,
             slow_verifier_batches,
             parity_drift_rejections,
-            paused_requests: u32::from((batch_count as usize) >= max_batches && !prompts.is_empty()),
+            paused_requests: u32::from(
+                (batch_count as usize) >= max_batches && !prompts.is_empty(),
+            ),
             resumed_requests,
             recycled_trajectories,
             route_instability_events: 0,
@@ -1198,8 +1238,10 @@ impl ActorRuntime {
             max_observed_logprob_drift_micros,
         };
 
-        let mut pending_prompt_ids: Vec<String> =
-            prompts.iter().map(|prompt| prompt.prompt_id.clone()).collect();
+        let mut pending_prompt_ids: Vec<String> = prompts
+            .iter()
+            .map(|prompt| prompt.prompt_id.clone())
+            .collect();
         pending_prompt_ids.extend(parity_recycled_prompts);
 
         let recovery_point = RolloutRecoveryPoint {
@@ -1407,7 +1449,10 @@ impl DistributedRolloutCoordinator {
         }
     }
 
-    pub fn actor_rollout_engine_status(&self, actor_device_id: &str) -> Option<RolloutEngineStatus> {
+    pub fn actor_rollout_engine_status(
+        &self,
+        actor_device_id: &str,
+    ) -> Option<RolloutEngineStatus> {
         self.actors
             .get(actor_device_id)
             .map(ActorRuntime::rollout_engine_status)
@@ -1433,8 +1478,10 @@ impl DistributedRolloutCoordinator {
         assignments: &[ActorAssignment<'_>],
         request: &RolloutWeightRefitRequest,
     ) -> Result<DistributedRolloutWeightRefitOutcome, RolloutError> {
-        if matches!(request.policy.method, RolloutWeightRefitMethod::FromDistributed)
-            && assignments.len() < 2
+        if matches!(
+            request.policy.method,
+            RolloutWeightRefitMethod::FromDistributed
+        ) && assignments.len() < 2
         {
             return Err(RolloutError::DistributedRefitRequiresMultipleActors {
                 refit_id: request.refit_id.clone(),
@@ -1470,37 +1517,37 @@ impl DistributedRolloutCoordinator {
                 }
                 RolloutWeightRefitSource::FromDisk { .. } => 2 + index as u64,
             };
-            let outcome = match actor.apply_weight_refit(assignment.shard, request, propagation_lag_ms)
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    let source_descriptor = refit_source_descriptor(&request.source);
-                    let mut rolled_back_actor_device_ids = Vec::new();
-                    let mut rollback_outcomes = Vec::new();
-                    for prior in &actor_outcomes {
-                        if let (Some(actor), Some(snapshot)) = (
-                            self.actors.get_mut(&prior.actor_device_id),
-                            snapshots.get(&prior.actor_device_id),
-                        ) {
-                            let rollback = actor.rollback_weight_refit(
-                                request,
-                                snapshot,
-                                source_descriptor.clone(),
-                            );
-                            rolled_back_actor_device_ids.push(prior.actor_device_id.clone());
-                            publications.extend(rollback.publications.clone());
-                            rollback_outcomes.push(rollback);
+            let outcome =
+                match actor.apply_weight_refit(assignment.shard, request, propagation_lag_ms) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        let source_descriptor = refit_source_descriptor(&request.source);
+                        let mut rolled_back_actor_device_ids = Vec::new();
+                        let mut rollback_outcomes = Vec::new();
+                        for prior in &actor_outcomes {
+                            if let (Some(actor), Some(snapshot)) = (
+                                self.actors.get_mut(&prior.actor_device_id),
+                                snapshots.get(&prior.actor_device_id),
+                            ) {
+                                let rollback = actor.rollback_weight_refit(
+                                    request,
+                                    snapshot,
+                                    source_descriptor.clone(),
+                                );
+                                rolled_back_actor_device_ids.push(prior.actor_device_id.clone());
+                                publications.extend(rollback.publications.clone());
+                                rollback_outcomes.push(rollback);
+                            }
                         }
+                        actor_outcomes.extend(rollback_outcomes);
+                        return Err(RolloutError::DistributedRefitFailed {
+                            refit_id: request.refit_id.clone(),
+                            failed_actor_device_id: assignment.actor_device_id.to_string(),
+                            rolled_back_actor_device_ids,
+                            reason: error.to_string(),
+                        });
                     }
-                    actor_outcomes.extend(rollback_outcomes);
-                    return Err(RolloutError::DistributedRefitFailed {
-                        refit_id: request.refit_id.clone(),
-                        failed_actor_device_id: assignment.actor_device_id.to_string(),
-                        rolled_back_actor_device_ids,
-                        reason: error.to_string(),
-                    });
-                }
-            };
+                };
             total_requests_aborted =
                 total_requests_aborted.saturating_add(outcome.requests_aborted);
             max_refit_propagation_lag_ms =
@@ -1783,9 +1830,9 @@ fn refit_source_descriptor(source: &RolloutWeightRefitSource) -> Option<String> 
         RolloutWeightRefitSource::FromTensor {
             tensor_bundle_id, ..
         } => Some(tensor_bundle_id.clone()),
-        RolloutWeightRefitSource::FromDistributed { update_group_id, .. } => {
-            Some(update_group_id.clone())
-        }
+        RolloutWeightRefitSource::FromDistributed {
+            update_group_id, ..
+        } => Some(update_group_id.clone()),
     }
 }
 
