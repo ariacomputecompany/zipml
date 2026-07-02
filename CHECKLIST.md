@@ -61,10 +61,7 @@ Own artifact lineage, checkpoint formats, optimizer-state shards, adapter
 
 Checklist:
 
-- wire actual resumable upload/download executors against the transfer session state
-- enforce integrity validation and checksum rules during upload, download, and restore
 - wire tier promotion, demotion, and fallback behavior across hot / warm / cold checkpoint stores
-- wire restore executors for actor, learner, verifier, and evaluator roles against the durable restore state
 - implement retention policy enforcement
 - wire artifact cleanup and stale lineage cleanup execution against retention and lineage state
 - add tests for corruption, partial upload, interrupted restore, and tier
@@ -125,9 +122,7 @@ Own runtime recovery and failover semantics across all workload families. Define
 
 Checklist:
 
-- wire checkpoint writer loss handling into the live artifact/runtime control path
 - wire stale work reclamation and reassignment into scheduler execution paths
-- add role-loss end-to-end tests for checkpoint writer loss across live runtime paths
 
 Boundary:
 

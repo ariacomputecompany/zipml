@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/artifact",
     "crates/cli",
     "crates/control-plane",
     "crates/environment",

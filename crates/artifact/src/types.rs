@@ -1,0 +1,85 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+
+use zipml_shared::{
+    ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord,
+    ArtifactTransferSessionRecord, FailoverDecision, RestoreOperationRecord, ResumeMode,
+    RetentionPolicyRecord, RoleKind,
+};
+
+#[derive(Debug, Clone)]
+pub struct ArtifactRuntimeSeed {
+    pub inventory: ArtifactRuntimeInventory,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactRuntimeInventory {
+    pub manifest: ArtifactManifestRecord,
+    pub tier_locations: Vec<ArtifactTierLocationRecord>,
+    pub lineage: Option<ArtifactLineageRecord>,
+    pub retention_policies: Vec<RetentionPolicyRecord>,
+    pub transfer_sessions: Vec<ArtifactTransferSessionRecord>,
+    pub restore_operations: Vec<RestoreOperationRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactRunReport {
+    pub manifest: ArtifactManifestRecord,
+    pub transfer_session: ArtifactTransferSessionRecord,
+    pub promoted_tier: Option<ArtifactTier>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreRunReport {
+    pub restore_operation: RestoreOperationRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactRuntimeError {
+    UnknownTransferSession(String),
+    UnknownRestoreOperation(String),
+    UnsupportedFailoverRole { role: RoleKind },
+    MissingReplacementDevice { role: RoleKind },
+    UnsupportedResumeMode { role: RoleKind, resume_mode: ResumeMode },
+    IntegrityVerificationFailed { chunk_id: String },
+    MissingTierLocation { tier: ArtifactTier },
+    Backend(String),
+}
+
+impl Display for ArtifactRuntimeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownTransferSession(transfer_session_id) => {
+                write!(f, "unknown transfer session {transfer_session_id}")
+            }
+            Self::UnknownRestoreOperation(restore_operation_id) => {
+                write!(f, "unknown restore operation {restore_operation_id}")
+            }
+            Self::UnsupportedFailoverRole { role } => {
+                write!(f, "artifact runtime does not support failover role {role:?}")
+            }
+            Self::MissingReplacementDevice { role } => {
+                write!(f, "missing replacement device for failover role {role:?}")
+            }
+            Self::UnsupportedResumeMode { role, resume_mode } => write!(
+                f,
+                "unsupported resume mode {resume_mode:?} for artifact failover role {role:?}"
+            ),
+            Self::IntegrityVerificationFailed { chunk_id } => {
+                write!(f, "integrity verification failed for chunk {chunk_id}")
+            }
+            Self::MissingTierLocation { tier } => {
+                write!(f, "missing artifact tier location for tier {tier:?}")
+            }
+            Self::Backend(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl Error for ArtifactRuntimeError {}
+
+#[derive(Debug, Clone)]
+pub struct ActiveFailoverState {
+    pub decision: FailoverDecision,
+    pub replacement_device_id: String,
+}

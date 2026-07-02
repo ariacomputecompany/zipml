@@ -652,6 +652,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zipml-artifact"
+version = "0.1.0"
+dependencies = [
+ "time",
+ "zipml-shared",
+]
+
+[[package]]
 name = "zipml-cli"
 version = "0.1.0"
 dependencies = [
