@@ -1,8 +1,7 @@
 # zipml Verification Program
 
 This repository carries the shared production verification contract for `zipml`.
-Engineer 18 owns the verification framework and release gates, so the rules
- here are intentionally strict:
+The rules here are intentionally strict:
 
 - deterministic scenarios run first
 - every production workload captures and replays a real trace
@@ -100,6 +99,10 @@ fozzy run tests/rl_contracts.host.fozzy.json --det --record artifacts/fozzy/rl-l
 fozzy trace verify artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/rl-learner-restart.trace.fozzy --json
 ```
+
+If a recorded trace path already exists, `fozzy run --record ...` may emit a
+numbered sibling such as `trace.1.fozzy` instead of overwriting the existing
+artifact. Verify, replay, and CI-check the actual emitted path.
 
 Release-gate validation:
 
