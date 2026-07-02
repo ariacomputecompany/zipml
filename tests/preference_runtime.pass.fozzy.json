@@ -7,11 +7,11 @@
       "type": "proc_when",
       "cmd": "env",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/zipml-e8e-target",
+        "CARGO_TARGET_DIR=/tmp/e8e-target",
         "cargo",
         "test",
         "-p",
-        "zipml-preference",
+        "preference",
         "--lib"
       ],
       "exit_code": 0,
@@ -23,11 +23,11 @@
       "type": "proc_spawn",
       "cmd": "env",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/zipml-e8e-target",
+        "CARGO_TARGET_DIR=/tmp/e8e-target",
         "cargo",
         "test",
         "-p",
-        "zipml-preference",
+        "preference",
         "--lib"
       ],
       "expect_exit": 0
@@ -36,11 +36,11 @@
       "type": "proc_when",
       "cmd": "env",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/zipml-e8e-target",
+        "CARGO_TARGET_DIR=/tmp/e8e-target",
         "cargo",
         "run",
         "-p",
-        "zipml-preference",
+        "preference",
         "--bin",
         "preference_e2e",
         "--quiet"
@@ -54,11 +54,11 @@
       "type": "proc_spawn",
       "cmd": "env",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/zipml-e8e-target",
+        "CARGO_TARGET_DIR=/tmp/e8e-target",
         "cargo",
         "run",
         "-p",
-        "zipml-preference",
+        "preference",
         "--bin",
         "preference_e2e",
         "--quiet"

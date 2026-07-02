@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use zipml_artifact::{
+use artifact::{
     ArtifactBackend, ArtifactRuntime, ArtifactRuntimeError, ArtifactRuntimeInventory,
     ArtifactRuntimeSeed, RestoreChunkResult, TransferChunkResult,
 };
-use zipml_shared::{
+use shared::{
     ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord, ArtifactFormat,
     ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactProvenanceKind,
     ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
@@ -146,7 +146,7 @@ fn transfer_runtime_rejects_artifact_without_security_grant() {
     assert!(matches!(
         error,
         ArtifactRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ReadArtifact,
+            action: shared::SensitiveActionKind::ReadArtifact,
             ..
         }
     ));
@@ -170,7 +170,7 @@ fn artifact_failover_rejects_blocked_peer_recovery_path() {
     assert!(matches!(
         error,
         ArtifactRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ConnectPeer,
+            action: shared::SensitiveActionKind::ConnectPeer,
             ..
         }
     ));
@@ -305,14 +305,14 @@ fn seed_with_security(security: BTreeMap<String, RuntimeSecuritySnapshot>) -> Ar
                     chunk("chunk-3", 3),
                 ],
                 tiers: vec![
-                    zipml_shared::ArtifactTierLocation {
+                    shared::ArtifactTierLocation {
                         tier: ArtifactTier::Warm,
                         storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
                         content_hash: "sha256:artifact-1".to_string(),
                         size_bytes: 16_384,
                         available: true,
                     },
-                    zipml_shared::ArtifactTierLocation {
+                    shared::ArtifactTierLocation {
                         tier: ArtifactTier::Hot,
                         storage_uri: "local://hot/ckpt-1".to_string(),
                         content_hash: "sha256:artifact-1".to_string(),
@@ -546,7 +546,7 @@ fn seed_with_cold_fallback() -> ArtifactRuntimeSeed {
             tier_location_id: "tier-cold-1".to_string(),
             manifest_id: "manifest-1".to_string(),
             tier: ArtifactTier::Cold,
-            storage_uri: "s3://zipml-archive/checkpoints/ckpt-1".to_string(),
+            storage_uri: "s3://archive/checkpoints/ckpt-1".to_string(),
             content_hash: "sha256:artifact-1".to_string(),
             size_bytes: 16_384,
             available: true,
@@ -555,9 +555,9 @@ fn seed_with_cold_fallback() -> ArtifactRuntimeSeed {
     seed.inventory
         .manifest
         .tiers
-        .push(zipml_shared::ArtifactTierLocation {
+        .push(shared::ArtifactTierLocation {
             tier: ArtifactTier::Cold,
-            storage_uri: "s3://zipml-archive/checkpoints/ckpt-1".to_string(),
+            storage_uri: "s3://archive/checkpoints/ckpt-1".to_string(),
             content_hash: "sha256:artifact-1".to_string(),
             size_bytes: 16_384,
             available: true,

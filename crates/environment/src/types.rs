@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use zipml_shared::{
+use shared::{
     AuthorizationDeniedReason, EnvironmentRecoveryPolicy, EnvironmentRoleContract,
     EnvironmentWorker, ObservationActionTraceBinding, ResumeMode, RoleKind,
     RuntimeSecuritySnapshot, SensitiveActionAuditEvent, SensitiveActionKind,

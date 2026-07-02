@@ -11,9 +11,9 @@ The shared crate at
 
 The rule is simple:
 
-- if a type crosses a process boundary, it belongs in `zipml-shared`
+- if a type crosses a process boundary, it belongs in `shared`
 - if a type is persisted durably and referenced by multiple services, it
-  belongs in `zipml-shared`
+  belongs in `shared`
 - service-local helper structs do not redefine shared records
 
 ## Module Ownership

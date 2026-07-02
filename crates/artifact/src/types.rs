@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use zipml_shared::{
+use shared::{
     ArtifactCleanupRecord, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
     ArtifactTierLocationRecord, ArtifactTransferSessionRecord, AuthorizationDeniedReason,
     FailoverDecision, RestoreOperationRecord, ResumeMode, RetentionPolicyRecord, RoleKind,

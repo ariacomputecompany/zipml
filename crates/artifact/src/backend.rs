@@ -1,4 +1,4 @@
-use zipml_shared::{ArtifactChunkRecord, ArtifactTransferSessionRecord, RestoreOperationRecord};
+use shared::{ArtifactChunkRecord, ArtifactTransferSessionRecord, RestoreOperationRecord};
 
 use crate::types::ArtifactRuntimeError;
 

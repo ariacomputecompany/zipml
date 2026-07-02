@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-contracts-pass",
+  "name": "contracts-pass",
   "steps": [
     { "type": "trace_event", "name": "verify-shared-contracts" },
     {

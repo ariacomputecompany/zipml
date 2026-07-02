@@ -69,9 +69,9 @@ Host-backed trace recording and replay:
 
 ```bash
 mkdir -p artifacts/fozzy
-cargo test -p zipml-environment remote_vectorized_runtime_scales_large_fanout_throughput -- --exact
-cargo test -p zipml-environment repeated_environment_crashes_recover_without_losing_fanout_capacity -- --exact
-cargo test -p zipml-rollout rollout_coordinator_scales_large_fanout_throughput -- --exact
+cargo test -p environment remote_vectorized_runtime_scales_large_fanout_throughput -- --exact
+cargo test -p environment repeated_environment_crashes_recover_without_losing_fanout_capacity -- --exact
+cargo test -p rollout rollout_coordinator_scales_large_fanout_throughput -- --exact
 fozzy run tests/control_plane.det.fozzy.json --det --record artifacts/fozzy/control-plane.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/control-plane.fozzy --strict --json
 fozzy replay artifacts/fozzy/control-plane.fozzy --json
@@ -89,9 +89,9 @@ fozzy ci artifacts/fozzy/rollout-throughput.trace.fozzy --json
 fozzy run tests/cli_operator.det.fozzy.json --det --record artifacts/fozzy/cli-operator.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/cli-operator.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/cli-operator.trace.fozzy --json
-fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/zipml-host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
-fozzy trace verify artifacts/fozzy/zipml-host.trace.fozzy --strict --json
-fozzy replay artifacts/fozzy/zipml-host.trace.fozzy --json
+fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/host.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/host.trace.fozzy --json
 fozzy run tests/sft_runtime.pass.fozzy.json --det --record artifacts/fozzy/sft-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json

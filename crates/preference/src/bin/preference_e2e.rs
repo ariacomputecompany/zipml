@@ -1,5 +1,5 @@
-use zipml_preference::{demo_seed, PreferenceSession, PreferenceWindowResult};
-use zipml_shared::WorkloadKind;
+use preference::{demo_seed, PreferenceSession, PreferenceWindowResult};
+use shared::WorkloadKind;
 
 fn main() {
     let seed = demo_seed(WorkloadKind::OnlineDpo);

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-host-runtime-pass",
+  "name": "host-runtime-pass",
   "steps": [
     { "type": "trace_event", "name": "host-backed-validation" },
     {

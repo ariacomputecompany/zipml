@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use zipml_shared::{
+use shared::{
     DataLeaseState, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
     RoleAssignment,
 };

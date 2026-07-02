@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, evaluate_rl_replay_candidate, recover_rl_learner_update,
     summarize_rl_actor_version_skew, AuthorizationDeniedReason, AuthorizationRequest,
     AuthorizationStatus, CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord,
@@ -24,9 +24,9 @@ pub struct RlLearnerRuntime<B> {
     config: RlRuntimeConfig,
     contract: RlLearnWorkloadContract,
     replay_catalog: BTreeMap<String, ReplayTrace>,
-    replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    replay_candidates: Vec<shared::RlReplayCandidate>,
     actor_states: Vec<RlActorVersionState>,
-    security: zipml_shared::RuntimeSecuritySnapshot,
+    security: shared::RuntimeSecuritySnapshot,
     backend: B,
     session: Option<BackendSession>,
     active_update: Option<RlLearnerUpdateState>,
@@ -134,12 +134,12 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             recover_rl_learner_update(&self.contract.recovery, &self.contract.publication, &state);
 
         match decision.action {
-            zipml_shared::RlRecoveryAction::None => {
+            shared::RlRecoveryAction::None => {
                 if let Some(active) = self.active_update.as_mut() {
                     active.phase = decision.next_phase;
                 }
             }
-            zipml_shared::RlRecoveryAction::ResumeFromCheckpoint => {
+            shared::RlRecoveryAction::ResumeFromCheckpoint => {
                 if self.checkpoint.is_none() {
                     return Err(RlRuntimeError::RecoveryAborted(
                         "recovery requested checkpoint resume but no checkpoint is available"
@@ -152,7 +152,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                 }
                 self.session = None;
             }
-            zipml_shared::RlRecoveryAction::RebuildFromReplay => {
+            shared::RlRecoveryAction::RebuildFromReplay => {
                 self.checkpoint = None;
                 self.commit = None;
                 self.publication = None;
@@ -165,7 +165,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                 }
                 self.session = None;
             }
-            zipml_shared::RlRecoveryAction::Abort => {
+            shared::RlRecoveryAction::Abort => {
                 if let Some(active) = self.active_update.as_mut() {
                     active.phase = RlLearnerUpdatePhase::Failed;
                     active.interruption_reason = Some(decision.reason.clone());
@@ -294,8 +294,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                 if let Some(reason) = decision.reject_reason {
                     if matches!(
                         reason,
-                        zipml_shared::RlReplayRejectReason::PolicyLagExceeded
-                            | zipml_shared::RlReplayRejectReason::FuturePolicy
+                        shared::RlReplayRejectReason::PolicyLagExceeded
+                            | shared::RlReplayRejectReason::FuturePolicy
                     ) {
                         policy_lag_rejected.push(candidate.replay_trace.replay_trace_id.clone());
                     }
@@ -815,7 +815,7 @@ fn derive_runtime_seed_from_persisted_replay_state(
             .max(0) as u64;
 
         replay_catalog.push((*trace).clone());
-        replay_candidates.push(zipml_shared::RlReplayCandidate {
+        replay_candidates.push(shared::RlReplayCandidate {
             replay_trace: (*trace).clone(),
             actor_policy: actor_binding.policy.clone(),
             actor_status: actor_binding.status,
@@ -1002,8 +1002,8 @@ fn replace_device_in_assignment(
 }
 
 fn resolve_blocked_reason(
-    rejected_reasons: &[zipml_shared::RlReplayRejectReason],
-    replay_candidates: &[zipml_shared::RlReplayCandidate],
+    rejected_reasons: &[shared::RlReplayRejectReason],
+    replay_candidates: &[shared::RlReplayCandidate],
 ) -> RlLearnerBlockedReason {
     if replay_candidates
         .iter()
@@ -1014,15 +1014,15 @@ fn resolve_blocked_reason(
     if rejected_reasons.iter().any(|reason| {
         matches!(
             reason,
-            zipml_shared::RlReplayRejectReason::PolicyLagExceeded
-                | zipml_shared::RlReplayRejectReason::FuturePolicy
+            shared::RlReplayRejectReason::PolicyLagExceeded
+                | shared::RlReplayRejectReason::FuturePolicy
         )
     }) {
         return RlLearnerBlockedReason::PolicyLagExceeded;
     }
     if rejected_reasons
         .iter()
-        .any(|reason| matches!(reason, zipml_shared::RlReplayRejectReason::ActorUnavailable))
+        .any(|reason| matches!(reason, shared::RlReplayRejectReason::ActorUnavailable))
     {
         return RlLearnerBlockedReason::ActorUnavailable;
     }
@@ -1033,14 +1033,14 @@ fn resolve_mode_blocked_reason(
     contract: &RlLearnWorkloadContract,
     actor_states: &[RlActorVersionState],
     admitted_replay_trace_ids: &[String],
-    replay_candidates: &[zipml_shared::RlReplayCandidate],
+    replay_candidates: &[shared::RlReplayCandidate],
 ) -> Option<RlLearnerBlockedReason> {
     let actor_summary = summarize_rl_actor_version_skew(contract, actor_states);
     if actor_summary.healthy_actor_count == 0 {
         return Some(RlLearnerBlockedReason::ActorUnavailable);
     }
 
-    if contract.policy_mode != zipml_shared::RlLearnerPolicyMode::Hybrid {
+    if contract.policy_mode != shared::RlLearnerPolicyMode::Hybrid {
         return None;
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, AuthorizationDeniedReason, AuthorizationRequest,
     AuthorizationStatus, EnvironmentFailureKind, EnvironmentResetReason, EnvironmentWorker,
     EnvironmentWorkerState, FailoverDecision, ObservationActionTraceBinding, RegroupStrategy,

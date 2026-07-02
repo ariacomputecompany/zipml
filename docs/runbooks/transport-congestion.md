@@ -6,10 +6,10 @@
 
 ## Primary Signals
 
-- `zipml_transport_queue_depth`
-- `zipml_transport_dropped_payloads_total`
-- `zipml_transport_bytes_in_flight`
-- `zipml_transport_throttled_payloads_total`
+- `transport_queue_depth`
+- `transport_dropped_payloads_total`
+- `transport_bytes_in_flight`
+- `transport_throttled_payloads_total`
 - `transport.payload_dropped`
 - `transport.bandwidth_throttled`
 

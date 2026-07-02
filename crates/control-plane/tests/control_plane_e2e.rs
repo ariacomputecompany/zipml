@@ -1,8 +1,8 @@
-use zipml_control_plane::{
+use control_plane::{
     ArtifactRegistration, CheckpointCustodyRecord, CheckpointRegistration, ControlPlane, ErrorCode,
     VersionPublicationKind, VersionPublicationRecord,
 };
-use zipml_shared::{
+use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord,
     ArtifactCleanupRecord, ArtifactFormat, ArtifactKind, ArtifactLineageRecord,
     ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
@@ -141,7 +141,7 @@ fn engineer_two_flow_is_durable_and_queryable() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-1".to_string(),
-            name: "zipml-prod".to_string(),
+            name: "prod".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -404,7 +404,7 @@ fn engineer_two_flow_is_durable_and_queryable() {
             .recovery_status("job-1")
             .expect("recovery status")
             .recovery_state,
-        zipml_shared::RecoveryState::Healthy
+        shared::RecoveryState::Healthy
     );
     assert_eq!(
         control_plane
@@ -446,7 +446,7 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-data".to_string(),
-            name: "zipml-data".to_string(),
+            name: "data".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -595,7 +595,7 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
             session_id: "session-1".to_string(),
             assignment_id: "assignment-1".to_string(),
             owner_device_id: "device-1".to_string(),
-            state: zipml_shared::DatasetShardState::Requeued,
+            state: shared::DatasetShardState::Requeued,
             cursor_kind: DataCursorKind::SampleOffset,
             next_sample_offset: 128,
             consumed_samples: 128,
@@ -698,7 +698,7 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-corrupt".to_string(),
-            name: "zipml-corrupt".to_string(),
+            name: "corrupt".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -834,7 +834,7 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
             session_id: "session-dup".to_string(),
             assignment_id: "assignment-dup".to_string(),
             owner_device_id: "device-1".to_string(),
-            state: zipml_shared::DatasetShardState::Requeued,
+            state: shared::DatasetShardState::Requeued,
             cursor_kind: DataCursorKind::SampleOffset,
             next_sample_offset: 96,
             consumed_samples: 96,
@@ -922,7 +922,7 @@ fn false_or_incomplete_submissions_are_rejected() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-1".to_string(),
-            name: "zipml-prod".to_string(),
+            name: "prod".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -990,7 +990,7 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-sec".to_string(),
-            name: "zipml-sec".to_string(),
+            name: "sec".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -1121,7 +1121,7 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-auth".to_string(),
-            name: "zipml-auth".to_string(),
+            name: "auth".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -1259,7 +1259,7 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
             session_id: "session-1".to_string(),
             assignment_id: "assignment-1".to_string(),
             owner_device_id: "device-1".to_string(),
-            state: zipml_shared::DatasetShardState::Consuming,
+            state: shared::DatasetShardState::Consuming,
             cursor_kind: DataCursorKind::SampleOffset,
             next_sample_offset: 256,
             consumed_samples: 256,
@@ -1596,7 +1596,7 @@ fn artifact_registry_tracks_manifest_transfer_restore_and_retention() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-1".to_string(),
-            name: "zipml-prod".to_string(),
+            name: "prod".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -1942,7 +1942,7 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
     control_plane
         .create_network(CreateNetworkRequest {
             network_id: "net-1".to_string(),
-            name: "zipml-prod".to_string(),
+            name: "prod".to_string(),
             owner_user_id: "owner-1".to_string(),
             connectivity: NetworkConnectivity {
                 preferred_path: ConnectivityPath::Direct,
@@ -2077,7 +2077,7 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
             session_id: "session-1".to_string(),
             assignment_id: "assignment-1".to_string(),
             owner_device_id: "device-1".to_string(),
-            state: zipml_shared::DatasetShardState::Consuming,
+            state: shared::DatasetShardState::Consuming,
             cursor_kind: DataCursorKind::SampleOffset,
             next_sample_offset: 256,
             consumed_samples: 256,
@@ -2145,7 +2145,7 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
     assert_eq!(decision.role_state, RecoveryRoleState::AwaitingCheckpoint);
     assert_eq!(
         decision.resume.mode,
-        zipml_shared::ResumeMode::RequiresCheckpointTransfer
+        shared::ResumeMode::RequiresCheckpointTransfer
     );
     assert_eq!(
         decision.resume.next_state_owner_device_id.as_deref(),
@@ -2157,13 +2157,13 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
     );
     assert!(matches!(
         decision.strategy,
-        zipml_shared::RegroupStrategy::Replace { .. }
+        shared::RegroupStrategy::Replace { .. }
     ));
 
     let recovery = control_plane
         .recovery_status("job-1")
         .expect("recovery status after failover");
-    assert_eq!(recovery.recovery_state, zipml_shared::RecoveryState::Paused);
+    assert_eq!(recovery.recovery_state, shared::RecoveryState::Paused);
 
     let scheduler = control_plane
         .scheduler_status("net-1")
@@ -2199,6 +2199,6 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
         .dataset_progress_cursors("dataset-1")
         .expect("dataset cursors after role loss");
     assert_eq!(cursors.len(), 1);
-    assert_eq!(cursors[0].state, zipml_shared::DatasetShardState::Requeued);
+    assert_eq!(cursors[0].state, shared::DatasetShardState::Requeued);
     assert_eq!(cursors[0].updated_at, "2026-07-01T00:12:00Z");
 }

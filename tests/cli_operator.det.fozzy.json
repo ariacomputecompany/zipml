@@ -9,11 +9,11 @@
       "args": [
         "test",
         "-p",
-        "zipml-cli",
+        "cli",
         "--test",
         "cli",
         "--target-dir",
-        "/tmp/zipml-e17-cli-fozzy-target"
+        "/tmp/e17-cli-fozzy-target"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -26,11 +26,11 @@
       "args": [
         "test",
         "-p",
-        "zipml-cli",
+        "cli",
         "--test",
         "cli",
         "--target-dir",
-        "/tmp/zipml-e17-cli-fozzy-target"
+        "/tmp/e17-cli-fozzy-target"
       ],
       "expect_exit": 0
     },
@@ -40,9 +40,9 @@
       "args": [
         "run",
         "-p",
-        "zipml-cli",
+        "cli",
         "--target-dir",
-        "/tmp/zipml-e17-cli-fozzy-target",
+        "/tmp/e17-cli-fozzy-target",
         "--",
         "--help"
       ],
@@ -57,9 +57,9 @@
       "args": [
         "run",
         "-p",
-        "zipml-cli",
+        "cli",
         "--target-dir",
-        "/tmp/zipml-e17-cli-fozzy-target",
+        "/tmp/e17-cli-fozzy-target",
         "--",
         "--help"
       ],

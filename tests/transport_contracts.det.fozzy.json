@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-transport-contracts-det",
+  "name": "transport-contracts-det",
   "steps": [
     { "type": "trace_event", "name": "verify-transport-contracts-det" },
     {
@@ -9,7 +9,7 @@
       "args": [
         "check",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "--target-dir",
         "target/e12-transport"
@@ -25,7 +25,7 @@
       "args": [
         "check",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "--target-dir",
         "target/e12-transport"
@@ -38,7 +38,7 @@
       "args": [
         "test",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "transport_",
         "--target-dir",
@@ -55,7 +55,7 @@
       "args": [
         "test",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "transport_",
         "--target-dir",

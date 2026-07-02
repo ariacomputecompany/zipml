@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-transport-contracts-host",
+  "name": "transport-contracts-host",
   "steps": [
     { "type": "trace_event", "name": "verify-transport-contracts-host" },
     {
@@ -9,7 +9,7 @@
       "args": [
         "test",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "transport_status_round_trips_with_drop_accounting",
         "--target-dir",
@@ -26,7 +26,7 @@
       "args": [
         "test",
         "-p",
-        "zipml-shared",
+        "shared",
         "--lib",
         "transport_status_round_trips_with_drop_accounting",
         "--target-dir",

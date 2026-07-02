@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use zipml_shared::{
+use shared::{
     AuthorizationDeniedReason, CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace,
     ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode, RlActorVersionState,
     RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
@@ -54,7 +54,7 @@ pub struct RlRuntimeSeed {
     pub assignment: RoleAssignment,
     pub contract: RlLearnWorkloadContract,
     pub replay_catalog: Vec<ReplayTrace>,
-    pub replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    pub replay_candidates: Vec<shared::RlReplayCandidate>,
     pub actor_states: Vec<RlActorVersionState>,
     pub security: RuntimeSecuritySnapshot,
 }

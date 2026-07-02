@@ -1,10 +1,10 @@
-use zipml_sft::{
+use sft::{
     BackendMicroBatchResult, BackendSession, BackendStartRequest, BackendUpdateResult,
     CheckpointCadence, DatasetShardAssignment, ExportArtifact, ExportPolicy, LearnerCheckpoint,
     LocalTrainerBackend, MicroBatchSlice, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeError,
     SftRuntimeSecurity,
 };
-use zipml_shared::{
+use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
     DataCursorKind, DataLeaseState, DataRequeueReason, DatasetProgressCursorRecord, DatasetShard,
     DatasetShardLeaseRecord, DatasetShardState, ExecutionGroupMember, ExecutionIslandClass,
@@ -373,7 +373,7 @@ fn runtime_rejects_dataset_without_security_grant() {
     assert!(matches!(
         error,
         SftRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ReadDatasetShard,
+            action: shared::SensitiveActionKind::ReadDatasetShard,
             ..
         }
     ));

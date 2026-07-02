@@ -6,9 +6,9 @@
 
 ## Primary Signals
 
-- `zipml_scheduler_blocked_work_items`
-- `zipml_scheduler_fairness_soft_cap_hits_total`
-- `zipml_scheduler_stale_policy_rejections_total`
+- `scheduler_blocked_work_items`
+- `scheduler_fairness_soft_cap_hits_total`
+- `scheduler_stale_policy_rejections_total`
 - `scheduler.work_blocked`
 - `scheduler.assignment_leased`
 

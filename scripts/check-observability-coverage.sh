@@ -24,12 +24,12 @@ for path in "${required_files[@]}"; do
 done
 
 if ! rg -q 'pub mod observability;' crates/shared/src/lib.rs; then
-  echo "observability module is not exported from zipml-shared" >&2
+  echo "observability module is not exported from shared" >&2
   exit 1
 fi
 
 if ! rg -q 'pub use observability::\*;' crates/shared/src/lib.rs; then
-  echo "observability public re-export missing from zipml-shared" >&2
+  echo "observability public re-export missing from shared" >&2
   exit 1
 fi
 

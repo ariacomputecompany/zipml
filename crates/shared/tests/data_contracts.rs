@@ -1,4 +1,4 @@
-use zipml_shared::{
+use shared::{
     canonical_schema_manifest, DataArtifactKind, DataCursorKind, DataLeaseState, DataRequeueReason,
     DataRetentionPolicy, DataRetentionPolicyKind, DatasetProgressCursor,
     DatasetProgressCursorRecord, DatasetShardLease, DatasetShardLeaseRecord, DatasetShardManifest,

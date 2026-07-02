@@ -6,7 +6,7 @@
 
 ## Primary Signals
 
-- `zipml_job_replay_lag_items`
+- `job_replay_lag_items`
 - `replay.lag_threshold_exceeded`
 - role-level replay lag fields in telemetry snapshots
 

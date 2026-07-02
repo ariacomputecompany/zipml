@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use zipml_cli::{
+use cli::{
     build_ack_request, build_release_request, build_submit_request, load_json, render_checkpoints,
     render_doctor, render_evals, render_job_status, render_networks, render_planner_status,
     render_recovery, render_replays, render_role_assignment, render_role_health,
@@ -10,7 +10,7 @@ use zipml_cli::{
     DoctorSnapshot, ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation,
     RoleHealthSnapshot,
 };
-use zipml_shared::{
+use shared::{
     CheckpointRecord, EvaluationResult, ListNetworksResponse, NetworkSchedulerStatusResponse,
     PlannerWorkloadResponse, ReplayTrace, RoleAssignment, SubmitWorkRequest, TopologyResponse,
     TrainingJob, WorkJobStatusResponse,

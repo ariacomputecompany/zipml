@@ -28,7 +28,7 @@ This document is the canonical component map for the first production build.
   RL learner plus disaggregated actor/reward integration.
 - `runtimes/sync-train`
   Tighter synchronous training inside bounded homogeneous islands.
-- `agents/zipml-worker`
+- `agents/worker`
   Device bootstrap, heartbeat, local resource locking, provider binding, and
   runtime launch shell.
 - `tools/fozzy`
@@ -36,7 +36,7 @@ This document is the canonical component map for the first production build.
 
 ## Ownership Rules
 
-- Shared contracts live in `zipml-shared` only.
+- Shared contracts live in `shared` only.
 - Services consume shared contracts; they do not fork them.
 - Runtime crates own local execution code only, not control-plane state.
 - External trainer libraries may run inside runtime roles, but they never become

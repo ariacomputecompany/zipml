@@ -1,6 +1,6 @@
 # Foundation Freeze
 
-The `zipml-shared` contract surface is now in freeze mode for the first service
+The `shared` contract surface is now in freeze mode for the first service
  implementation wave.
 
 ## Frozen Surfaces

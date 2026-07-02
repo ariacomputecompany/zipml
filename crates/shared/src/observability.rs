@@ -326,7 +326,7 @@ impl SchedulerBlockedReason {
 pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
     vec![
         metric(
-            "zipml_job_version_skew_total",
+            "job_version_skew_total",
             "Counts role/job version skew incidents across active workloads.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -335,7 +335,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert when non-zero on sync or learner-critical workloads"),
         ),
         metric(
-            "zipml_job_replay_lag_items",
+            "job_replay_lag_items",
             "Tracks unconsumed replay items that are ready but not yet bound to learner windows.",
             MetricKind::Gauge,
             MetricUnit::Items,
@@ -344,7 +344,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert on sustained upward slope during active rl_learn jobs"),
         ),
         metric(
-            "zipml_job_checkpoint_backlog_total",
+            "job_checkpoint_backlog_total",
             "Counts checkpoints waiting for publish, transfer, or retention action.",
             MetricKind::Gauge,
             MetricUnit::Count,
@@ -353,7 +353,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert when checkpoint backlog grows while learners remain active"),
         ),
         metric(
-            "zipml_job_recovery_inflight_total",
+            "job_recovery_inflight_total",
             "Counts inflight recovery actions across active sessions.",
             MetricKind::Gauge,
             MetricUnit::Count,
@@ -362,7 +362,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert when recoveries remain inflight longer than checkpoint SLA"),
         ),
         metric(
-            "zipml_role_tokens_per_second",
+            "role_tokens_per_second",
             "Observed role throughput from hot-path execution telemetry.",
             MetricKind::Gauge,
             MetricUnit::TokensPerSecond,
@@ -371,7 +371,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_role_batch_latency_ms",
+            "role_batch_latency_ms",
             "Batch execution latency emitted directly by actor and learner roles.",
             MetricKind::Histogram,
             MetricUnit::Milliseconds,
@@ -380,7 +380,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert on p95 regression against provider-specific baseline"),
         ),
         metric(
-            "zipml_environment_transitions_per_second",
+            "environment_transitions_per_second",
             "Observed vectorized environment transition throughput bound to replay-safe observation/action traces.",
             MetricKind::Gauge,
             MetricUnit::Items,
@@ -389,7 +389,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert when rollout demand is healthy but environment transitions fall below baseline"),
         ),
         metric(
-            "zipml_environment_crash_total",
+            "environment_crash_total",
             "Counts environment worker crashes that triggered reset or resume handling.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -398,7 +398,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert on repeated crashes for the same environment contract"),
         ),
         metric(
-            "zipml_scheduler_blocked_work_items",
+            "scheduler_blocked_work_items",
             "Work items blocked at claim time, partitioned by canonical blocked reason.",
             MetricKind::Gauge,
             MetricUnit::Count,
@@ -407,7 +407,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("all blocked reasons must map to an operator-visible label"),
         ),
         metric(
-            "zipml_scheduler_fairness_soft_cap_hits_total",
+            "scheduler_fairness_soft_cap_hits_total",
             "Counts jobs or models rejected or delayed by fairness soft caps.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -416,7 +416,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_scheduler_stale_policy_rejections_total",
+            "scheduler_stale_policy_rejections_total",
             "Counts scheduling rejections caused by stale policy or stale version state.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -425,7 +425,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_planner_attempts_total",
+            "planner_attempts_total",
             "Counts planner attempts across admission, replan, and recovery placement flows.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -434,7 +434,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_planner_invalid_plan_rejections_total",
+            "planner_invalid_plan_rejections_total",
             "Counts explicit planner rejections for impossible or unsafe workload requests.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -443,7 +443,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("planner must reject impossible workloads instead of soft-invalid plans"),
         ),
         metric(
-            "zipml_planner_checkpoint_locality_mismatches_total",
+            "planner_checkpoint_locality_mismatches_total",
             "Counts checkpoint locality mismatches discovered during planning.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -452,7 +452,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_provider_rejections_total",
+            "provider_rejections_total",
             "Counts explicit provider admission rejections surfaced to operators.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -461,7 +461,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("never silently coerce to a different provider"),
         ),
         metric(
-            "zipml_provider_low_vram_rejections_total",
+            "provider_low_vram_rejections_total",
             "Counts role placements rejected by low-VRAM policy.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -470,7 +470,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_provider_runtime_bind_failures_total",
+            "provider_runtime_bind_failures_total",
             "Counts failures while binding a role to its declared provider runtime.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -479,7 +479,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_transport_queue_depth",
+            "transport_queue_depth",
             "Current bounded transport queue depth across traffic classes.",
             MetricKind::Gauge,
             MetricUnit::Count,
@@ -488,7 +488,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert before queue saturation causes payload drop"),
         ),
         metric(
-            "zipml_transport_dropped_payloads_total",
+            "transport_dropped_payloads_total",
             "Counts payload drops caused by transport budget enforcement.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -497,7 +497,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_transport_bytes_in_flight",
+            "transport_bytes_in_flight",
             "Measures transport bytes currently resident in active bounded queues.",
             MetricKind::Gauge,
             MetricUnit::Bytes,
@@ -506,7 +506,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_transport_throttled_payloads_total",
+            "transport_throttled_payloads_total",
             "Counts payloads or classes forced below requested throughput by transport governors.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -515,7 +515,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("alert when sustained throttling affects control or model_sync classes"),
         ),
         metric(
-            "zipml_checkpoint_publish_total",
+            "checkpoint_publish_total",
             "Counts successful checkpoint publications.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -524,7 +524,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_checkpoint_failures_total",
+            "checkpoint_failures_total",
             "Counts checkpoint publish or restore failures.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -533,7 +533,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             Some("checkpoint failures must be surfaced with explicit stage attribution"),
         ),
         metric(
-            "zipml_checkpoint_fallback_transfers_total",
+            "checkpoint_fallback_transfers_total",
             "Counts checkpoint fallback transfers used instead of preferred live handoff.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -542,7 +542,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_recovery_role_loss_total",
+            "recovery_role_loss_total",
             "Counts observed role loss events entering the recovery state machine.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -551,7 +551,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_recovery_cooldown_total",
+            "recovery_cooldown_total",
             "Counts bounded retry cooldown activations during recovery handling.",
             MetricKind::Counter,
             MetricUnit::Count,
@@ -560,7 +560,7 @@ pub fn canonical_metrics_dictionary() -> Vec<MetricDefinition> {
             None,
         ),
         metric(
-            "zipml_recovery_latency_ms",
+            "recovery_latency_ms",
             "Measures end-to-end recovery latency from role loss to resumed readiness.",
             MetricKind::Histogram,
             MetricUnit::Milliseconds,
@@ -660,69 +660,69 @@ pub fn canonical_observability_manifest() -> ObservabilityCoverageManifest {
             coverage_requirement(
                 "job_status",
                 &[
-                    "zipml_job_version_skew_total",
-                    "zipml_job_replay_lag_items",
-                    "zipml_job_checkpoint_backlog_total",
-                    "zipml_job_recovery_inflight_total",
+                    "job_version_skew_total",
+                    "job_replay_lag_items",
+                    "job_checkpoint_backlog_total",
+                    "job_recovery_inflight_total",
                 ],
                 &["version.skew_detected", "replay.lag_threshold_exceeded"],
             ),
             coverage_requirement(
                 "role_status",
                 &[
-                    "zipml_role_tokens_per_second",
-                    "zipml_role_batch_latency_ms",
-                    "zipml_environment_transitions_per_second",
-                    "zipml_environment_crash_total",
+                    "role_tokens_per_second",
+                    "role_batch_latency_ms",
+                    "environment_transitions_per_second",
+                    "environment_crash_total",
                 ],
                 &["scheduler.assignment_leased"],
             ),
             coverage_requirement(
                 "planner",
                 &[
-                    "zipml_planner_attempts_total",
-                    "zipml_planner_invalid_plan_rejections_total",
-                    "zipml_planner_checkpoint_locality_mismatches_total",
+                    "planner_attempts_total",
+                    "planner_invalid_plan_rejections_total",
+                    "planner_checkpoint_locality_mismatches_total",
                 ],
                 &["planner.plan_rejected"],
             ),
             coverage_requirement(
                 "scheduler",
                 &[
-                    "zipml_scheduler_blocked_work_items",
-                    "zipml_scheduler_fairness_soft_cap_hits_total",
-                    "zipml_scheduler_stale_policy_rejections_total",
+                    "scheduler_blocked_work_items",
+                    "scheduler_fairness_soft_cap_hits_total",
+                    "scheduler_stale_policy_rejections_total",
                 ],
                 &["scheduler.work_blocked", "scheduler.assignment_leased"],
             ),
             coverage_requirement(
                 "provider",
                 &[
-                    "zipml_provider_rejections_total",
-                    "zipml_provider_low_vram_rejections_total",
-                    "zipml_provider_runtime_bind_failures_total",
+                    "provider_rejections_total",
+                    "provider_low_vram_rejections_total",
+                    "provider_runtime_bind_failures_total",
                 ],
                 &["provider.runtime_rejected"],
             ),
             coverage_requirement(
                 "transport",
                 &[
-                    "zipml_transport_queue_depth",
-                    "zipml_transport_dropped_payloads_total",
-                    "zipml_transport_bytes_in_flight",
-                    "zipml_transport_throttled_payloads_total",
+                    "transport_queue_depth",
+                    "transport_dropped_payloads_total",
+                    "transport_bytes_in_flight",
+                    "transport_throttled_payloads_total",
                 ],
                 &["transport.payload_dropped", "transport.bandwidth_throttled"],
             ),
             coverage_requirement(
                 "checkpoint_and_recovery",
                 &[
-                    "zipml_checkpoint_publish_total",
-                    "zipml_checkpoint_failures_total",
-                    "zipml_checkpoint_fallback_transfers_total",
-                    "zipml_recovery_role_loss_total",
-                    "zipml_recovery_cooldown_total",
-                    "zipml_recovery_latency_ms",
+                    "checkpoint_publish_total",
+                    "checkpoint_failures_total",
+                    "checkpoint_fallback_transfers_total",
+                    "recovery_role_loss_total",
+                    "recovery_cooldown_total",
+                    "recovery_latency_ms",
                 ],
                 &[
                     "checkpoint.publish_failed",

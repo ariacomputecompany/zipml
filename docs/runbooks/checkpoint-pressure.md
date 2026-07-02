@@ -6,10 +6,10 @@
 
 ## Primary Signals
 
-- `zipml_job_checkpoint_backlog_total`
-- `zipml_checkpoint_publish_total`
-- `zipml_checkpoint_failures_total`
-- `zipml_checkpoint_fallback_transfers_total`
+- `job_checkpoint_backlog_total`
+- `checkpoint_publish_total`
+- `checkpoint_failures_total`
+- `checkpoint_fallback_transfers_total`
 - `checkpoint.publish_failed`
 - `checkpoint.restore_started`
 

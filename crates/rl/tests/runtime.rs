@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use zipml_rl::{
+use rl::{
     BackendSession, BackendStartRequest, BackendUpdateRequest, BackendUpdateResult,
     RlLearnerRuntime, RlPersistedReplaySeed, RlRuntimeConfig, RlRuntimeError, RlRuntimeSeed,
     RlTrainerBackend,
 };
-use zipml_shared::{
+use shared::{
     ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor, CheckpointFallbackPlan,
     CheckpointFallbackReason, DeviceStatusUpdate, ExecutionGroupMember, ExecutionIslandClass,
     ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, FailoverDecision, PausePlan,
@@ -53,7 +53,7 @@ impl RlTrainerBackend for RecordingBackend {
     fn restore_checkpoint(
         &mut self,
         _session: &BackendSession,
-        _checkpoint: &zipml_rl::RlLearnerCheckpoint,
+        _checkpoint: &rl::RlLearnerCheckpoint,
     ) -> Result<(), RlRuntimeError> {
         self.restored += 1;
         Ok(())
@@ -86,7 +86,7 @@ impl RlTrainerBackend for RecordingBackend {
     fn write_checkpoint(
         &mut self,
         _session: &BackendSession,
-        _checkpoint: &zipml_rl::RlLearnerCheckpoint,
+        _checkpoint: &rl::RlLearnerCheckpoint,
     ) -> Result<(), RlRuntimeError> {
         if self.fail_checkpoint_once {
             self.fail_checkpoint_once = false;
@@ -131,7 +131,7 @@ fn rl_runtime_commits_checkpoint_and_publishes_policy() {
     assert_eq!(report.metrics.checkpoints_written, 1);
     assert_eq!(
         report.status.active_phase,
-        Some(zipml_shared::RlLearnerUpdatePhase::Published)
+        Some(shared::RlLearnerUpdatePhase::Published)
     );
     assert_eq!(
         report
@@ -170,7 +170,7 @@ fn rl_runtime_blocks_sync_mode_when_replay_is_stale() {
 
     assert_eq!(
         report.blocked_reason,
-        Some(zipml_shared::RlLearnerBlockedReason::PolicyLagExceeded)
+        Some(shared::RlLearnerBlockedReason::PolicyLagExceeded)
     );
     assert!(report.commit.is_none());
     assert_eq!(report.metrics.blocked_updates, 1);
@@ -194,7 +194,7 @@ fn rl_runtime_blocks_hybrid_mode_without_current_policy_anchor() {
 
     assert_eq!(
         report.blocked_reason,
-        Some(zipml_shared::RlLearnerBlockedReason::PolicyLagExceeded)
+        Some(shared::RlLearnerBlockedReason::PolicyLagExceeded)
     );
     assert_eq!(
         report.admitted_lagged_replay_trace_ids,
@@ -601,7 +601,7 @@ fn rl_runtime_rejects_replay_without_security_grant() {
         policy_mode: RlLearnerPolicyMode::Async,
         learner_policy,
         target_policy_sequence: 12,
-        replay_filter: zipml_shared::RlReplayFilterPolicy {
+        replay_filter: shared::RlReplayFilterPolicy {
             max_policy_lag: 2,
             max_trace_age_seconds: Some(300),
             reject_future_policy: true,
@@ -615,8 +615,8 @@ fn rl_runtime_rejects_replay_without_security_grant() {
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
-        publication: zipml_shared::RlPublicationPolicy::default(),
-        recovery: zipml_shared::RlRecoveryPolicy::default(),
+        publication: shared::RlPublicationPolicy::default(),
+        recovery: shared::RlRecoveryPolicy::default(),
     };
     let assignment = learner_assignment(
         ExecutionProviderKind::Metal,
@@ -635,13 +635,13 @@ fn rl_runtime_rejects_replay_without_security_grant() {
             contract,
             replay_catalog: vec![replay_a.clone(), replay_b.clone()],
             replay_candidates: vec![
-                zipml_shared::RlReplayCandidate {
+                shared::RlReplayCandidate {
                     replay_trace: replay_a,
                     actor_policy: sample_policy_version(11),
                     actor_status: RlActorStatus::Healthy,
                     trace_age_seconds: Some(30),
                 },
-                zipml_shared::RlReplayCandidate {
+                shared::RlReplayCandidate {
                     replay_trace: replay_b,
                     actor_policy: sample_policy_version(11),
                     actor_status: RlActorStatus::Healthy,
@@ -665,7 +665,7 @@ fn rl_runtime_rejects_replay_without_security_grant() {
     assert!(matches!(
         error,
         RlRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ReadReplayTrace,
+            action: shared::SensitiveActionKind::ReadReplayTrace,
             ..
         }
     ));
@@ -697,13 +697,13 @@ fn build_runtime_with_replay_sequences(
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
     let replay_candidates = vec![
-        zipml_shared::RlReplayCandidate {
+        shared::RlReplayCandidate {
             replay_trace: replay_a.clone(),
             actor_policy: sample_policy_version(replay_sequences[0]),
             actor_status: RlActorStatus::Healthy,
             trace_age_seconds: Some(30),
         },
-        zipml_shared::RlReplayCandidate {
+        shared::RlReplayCandidate {
             replay_trace: replay_b.clone(),
             actor_policy: sample_policy_version(replay_sequences[1]),
             actor_status: RlActorStatus::Healthy,
@@ -740,13 +740,13 @@ fn build_runtime_with_actor_states(
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
     let replay_candidates = vec![
-        zipml_shared::RlReplayCandidate {
+        shared::RlReplayCandidate {
             replay_trace: replay_a.clone(),
             actor_policy: sample_policy_version(replay_sequences[0]),
             actor_status: RlActorStatus::Healthy,
             trace_age_seconds: Some(30),
         },
-        zipml_shared::RlReplayCandidate {
+        shared::RlReplayCandidate {
             replay_trace: replay_b.clone(),
             actor_policy: sample_policy_version(replay_sequences[1]),
             actor_status: RlActorStatus::Healthy,
@@ -769,7 +769,7 @@ fn build_runtime_with_actor_states_and_candidates(
     provider: ExecutionProviderKind,
     policy_mode: RlLearnerPolicyMode,
     replay_catalog: Vec<ReplayTrace>,
-    replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
+    replay_candidates: Vec<shared::RlReplayCandidate>,
     actor_states: Vec<RlActorVersionState>,
 ) -> Result<RlLearnerRuntime<RecordingBackend>, RlRuntimeError> {
     let learner_policy = sample_policy_version(11);
@@ -801,7 +801,7 @@ fn build_runtime_with_actor_states_and_candidates(
         policy_mode,
         learner_policy,
         target_policy_sequence: 12,
-        replay_filter: zipml_shared::RlReplayFilterPolicy {
+        replay_filter: shared::RlReplayFilterPolicy {
             max_policy_lag: if policy_mode == RlLearnerPolicyMode::Sync {
                 0
             } else {
@@ -819,8 +819,8 @@ fn build_runtime_with_actor_states_and_candidates(
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
-        publication: zipml_shared::RlPublicationPolicy::default(),
-        recovery: zipml_shared::RlRecoveryPolicy::default(),
+        publication: shared::RlPublicationPolicy::default(),
+        recovery: shared::RlRecoveryPolicy::default(),
     };
     let assignment = learner_assignment(
         provider,
@@ -920,7 +920,7 @@ fn persisted_identity(
         policy_mode,
         learner_policy,
         target_policy_sequence: 12,
-        replay_filter: zipml_shared::RlReplayFilterPolicy {
+        replay_filter: shared::RlReplayFilterPolicy {
             max_policy_lag: 2,
             max_trace_age_seconds: Some(300),
             reject_future_policy: true,
@@ -934,8 +934,8 @@ fn persisted_identity(
             expected_reward_model_version_id: Some("reward-v1".to_string()),
             expected_verifier_model_version_id: Some("verifier-v1".to_string()),
         },
-        publication: zipml_shared::RlPublicationPolicy::default(),
-        recovery: zipml_shared::RlRecoveryPolicy::default(),
+        publication: shared::RlPublicationPolicy::default(),
+        recovery: shared::RlRecoveryPolicy::default(),
     };
     let assignment = learner_assignment(
         provider,

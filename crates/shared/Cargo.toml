@@ -1,8 +1,11 @@
 [package]
-name = "zipml-shared"
+name = "shared"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+[lib]
+name = "shared"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

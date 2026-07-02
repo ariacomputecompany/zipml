@@ -1,5 +1,5 @@
 use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity};
-use zipml_shared::{ReplayTrace, RlPolicyPublicationRecord};
+use shared::{ReplayTrace, RlPolicyPublicationRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSession {

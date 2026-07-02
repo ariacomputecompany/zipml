@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
-use zipml_shared::{
+use shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
     ArtifactAccessMode, ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord,
     ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
@@ -99,7 +99,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub fn canonical_manifest(&self) -> zipml_shared::SchemaManifest {
+    pub fn canonical_manifest(&self) -> shared::SchemaManifest {
         canonical_schema_manifest()
     }
 
@@ -2791,7 +2791,7 @@ impl ControlPlane {
             created_by_device_id: row.9,
             size_bytes: row.10 as u64,
             chunk_size_bytes: row.11 as u64,
-            checksum: zipml_shared::ArtifactChecksum {
+            checksum: shared::ArtifactChecksum {
                 algorithm: parse_json_column(row.12)?,
                 value: row.13,
             },
@@ -2818,7 +2818,7 @@ impl ControlPlane {
                 chunk_index: row.get::<_, i64>(1)? as u32,
                 byte_offset: row.get::<_, i64>(2)? as u64,
                 size_bytes: row.get::<_, i64>(3)? as u64,
-                checksum: zipml_shared::ArtifactChecksum {
+                checksum: shared::ArtifactChecksum {
                     algorithm: parse_json_column(row.get(4)?)?,
                     value: row.get(5)?,
                 },
@@ -3226,7 +3226,7 @@ impl ControlPlane {
                     next_retry_after_seconds: failover_config.retry_backoff_seconds,
                     cooldown_until: Some(cooldown_until.clone()),
                 },
-                timeline: vec![zipml_shared::RecoveryTimelineEvent {
+                timeline: vec![shared::RecoveryTimelineEvent {
                     sequence: retry_attempt,
                     state: role_state,
                     observed_at: event.observed_at.clone(),

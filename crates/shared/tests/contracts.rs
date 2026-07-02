@@ -1,8 +1,8 @@
-use zipml_shared::preference::{
+use shared::preference::{
     PreferenceOptimizationMethod, PreferenceShard, PreferenceShardSourceKind,
     PreferenceVersionBinding, PreferenceWorkloadContract,
 };
-use zipml_shared::{
+use shared::{
     canonical_interface_review_policy, canonical_observability_manifest,
     canonical_release_readiness_policy, canonical_scenario_matrix, canonical_schema_manifest,
     canonical_state_machines, canonical_trainer_interop_policies,
@@ -133,7 +133,7 @@ fn single_production_path_validation_rejects_hidden_fallbacks() {
         RuntimeOwnershipMode::ZipmlOwnsLoop,
         None,
     )
-    .expect("sync train should use the direct zipml-owned path");
+    .expect("sync train should use the direct owned path");
 
     let wrong_mode = validate_single_production_path(
         WorkloadKind::SyncTrain,
@@ -292,7 +292,7 @@ fn sample_direct_candidate() -> DirectPeerCandidate {
 fn create_network_request_round_trips() {
     let request = CreateNetworkRequest {
         network_id: "net-1".to_string(),
-        name: "zipml-lab".to_string(),
+        name: "lab".to_string(),
         owner_user_id: "user-1".to_string(),
         connectivity: NetworkConnectivity {
             preferred_path: ConnectivityPath::Direct,
@@ -651,14 +651,14 @@ fn planner_request_preserves_training_locality_and_checkpoint_intent() {
         replay_traces: Vec::new(),
         prior_checkpoints: Vec::new(),
         device_metadata: Vec::new(),
-        dataset_requirements: vec![zipml_shared::DatasetPlacementRequirement {
+        dataset_requirements: vec![shared::DatasetPlacementRequirement {
             dataset_shard_id: "dataset-a".to_string(),
             locality_kind: DataLocalityKind::PreferLocal,
             preferred_device_id: Some("device-1".to_string()),
             cache_key: Some("cache/dataset-a".to_string()),
         }],
         replay_requirements: Vec::new(),
-        checkpoint_requirements: vec![zipml_shared::CheckpointPublicationRequirement {
+        checkpoint_requirements: vec![shared::CheckpointPublicationRequirement {
             checkpoint_id: "ckpt-1".to_string(),
             role: RoleKind::Learner,
             publication_reason: "resume".to_string(),
@@ -686,8 +686,8 @@ fn planner_device(
     assigned_capacity_units: u32,
     throughput_multiplier: f64,
     instability_score: u32,
-) -> zipml_shared::PlannerDeviceMetadata {
-    zipml_shared::PlannerDeviceMetadata {
+) -> shared::PlannerDeviceMetadata {
+    shared::PlannerDeviceMetadata {
         device_id: device_id.to_string(),
         assigned_capacity_units,
         backend_contract: BackendContractDescriptor::for_provider(provider),
@@ -737,7 +737,7 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             content_hash: "replay-hash".to_string(),
             created_at: "2026-07-01T00:00:00Z".to_string(),
         }],
-        prior_checkpoints: vec![zipml_shared::CheckpointRecord {
+        prior_checkpoints: vec![shared::CheckpointRecord {
             checkpoint_id: "ckpt-a".to_string(),
             job_id: "job-plan-1".to_string(),
             model_version_id: "model-v3".to_string(),
@@ -758,25 +758,25 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             planner_device("metal-1", ExecutionProviderKind::Metal, 8, 1.8, 1),
             planner_device("cpu-1", ExecutionProviderKind::Cpu, 4, 0.6, 1),
         ],
-        dataset_requirements: vec![zipml_shared::DatasetPlacementRequirement {
+        dataset_requirements: vec![shared::DatasetPlacementRequirement {
             dataset_shard_id: "dataset-a".to_string(),
             locality_kind: DataLocalityKind::PreferLocal,
             preferred_device_id: Some("cuda-1".to_string()),
             cache_key: Some("cache/dataset-a".to_string()),
         }],
-        replay_requirements: vec![zipml_shared::ReplayPlacementRequirement {
+        replay_requirements: vec![shared::ReplayPlacementRequirement {
             replay_trace_id: "replay-a".to_string(),
             locality_kind: DataLocalityKind::PortableRemote,
             preferred_device_id: None,
             cache_key: Some("cache/replay-a".to_string()),
         }],
-        checkpoint_requirements: vec![zipml_shared::CheckpointPublicationRequirement {
+        checkpoint_requirements: vec![shared::CheckpointPublicationRequirement {
             checkpoint_id: "ckpt-a".to_string(),
             role: RoleKind::Learner,
             publication_reason: "resume".to_string(),
             preferred_device_id: Some("cuda-1".to_string()),
         }],
-        topology_snapshot: Some(zipml_shared::PlannerTopologySnapshot {
+        topology_snapshot: Some(shared::PlannerTopologySnapshot {
             topology_stable: true,
             direct_connectivity_fraction: 1.0,
             max_peer_latency_ms: Some(4),
@@ -788,7 +788,7 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
 fn planner_service_prefers_fast_homogeneous_learner_pool_and_preserves_mixed_serving() {
     let mut request = rl_learn_request(RuntimeMode::AsyncTrain);
     request.datasets = vec![
-        zipml_shared::DatasetShard {
+        shared::DatasetShard {
             dataset_shard_id: "dataset-a".to_string(),
             dataset_id: "dataset".to_string(),
             split: "train".to_string(),
@@ -799,7 +799,7 @@ fn planner_service_prefers_fast_homogeneous_learner_pool_and_preserves_mixed_ser
             storage_uri: "s3://zipml/datasets/a".to_string(),
             created_at: "2026-07-01T00:00:00Z".to_string(),
         },
-        zipml_shared::DatasetShard {
+        shared::DatasetShard {
             dataset_shard_id: "dataset-b".to_string(),
             dataset_id: "dataset".to_string(),
             split: "train".to_string(),
@@ -812,7 +812,7 @@ fn planner_service_prefers_fast_homogeneous_learner_pool_and_preserves_mixed_ser
         },
     ];
 
-    let response = zipml_shared::PlannerService::plan(&request).expect("planner response");
+    let response = shared::PlannerService::plan(&request).expect("planner response");
 
     let learner_group = response
         .role_groups
@@ -839,7 +839,7 @@ fn planner_service_prefers_fast_homogeneous_learner_pool_and_preserves_mixed_ser
         .any(|member| member.device_id == "metal-1"));
     assert_eq!(
         response.synchronization_strategy,
-        zipml_shared::SynchronizationStrategy::AsynchronousDecoupled
+        shared::SynchronizationStrategy::AsynchronousDecoupled
     );
     assert_eq!(response.observability_manifest_version, 1);
     assert_eq!(response.planner_telemetry.planning_attempt_count, 1);
@@ -858,12 +858,12 @@ fn planner_service_rejects_sync_train_on_unstable_topology() {
     request.replay_traces.clear();
     request.replay_requirements.clear();
     request.job.required_roles = vec![RoleKind::Learner, RoleKind::Aggregator];
-    request.topology_snapshot = Some(zipml_shared::PlannerTopologySnapshot {
+    request.topology_snapshot = Some(shared::PlannerTopologySnapshot {
         topology_stable: false,
         direct_connectivity_fraction: 0.75,
         max_peer_latency_ms: Some(22),
     });
-    request.datasets = vec![zipml_shared::DatasetShard {
+    request.datasets = vec![shared::DatasetShard {
         dataset_shard_id: "dataset-a".to_string(),
         dataset_id: "dataset".to_string(),
         split: "train".to_string(),
@@ -876,7 +876,7 @@ fn planner_service_rejects_sync_train_on_unstable_topology() {
     }];
     request.job.dataset_shard_ids = vec!["dataset-a".to_string()];
 
-    let error = zipml_shared::PlannerService::plan(&request).expect_err("sync rejection");
+    let error = shared::PlannerService::plan(&request).expect_err("sync rejection");
 
     assert_eq!(error.code, "topology_unstable");
 }
@@ -898,7 +898,7 @@ fn scheduler_and_failover_contracts_round_trip() {
     };
     let decision = SchedulerDecision {
         selected_assignment_id: Some("assign-1".to_string()),
-        blocked: vec![zipml_shared::SchedulerBlockedWorkSession {
+        blocked: vec![shared::SchedulerBlockedWorkSession {
             session_id: "session-1".to_string(),
             job_id: "job-1".to_string(),
             assignment_id: "assign-2".to_string(),
@@ -1302,7 +1302,7 @@ fn cache_publication_and_scheduler_records_round_trip() {
 
 #[test]
 fn artifact_checkpoint_restore_records_round_trip() {
-    let manifest = zipml_shared::ArtifactManifestRecord {
+    let manifest = shared::ArtifactManifestRecord {
         manifest_id: "manifest-1".to_string(),
         artifact_id: "artifact-1".to_string(),
         artifact_kind: ArtifactKind::ModelCheckpoint,
@@ -1315,7 +1315,7 @@ fn artifact_checkpoint_restore_records_round_trip() {
         created_by_device_id: "device-1".to_string(),
         size_bytes: 16_384,
         chunk_size_bytes: 4_096,
-        checksum: zipml_shared::ArtifactChecksum {
+        checksum: shared::ArtifactChecksum {
             algorithm: IntegrityAlgorithm::Sha256,
             value: "sha256:artifact".to_string(),
         },
@@ -1324,23 +1324,23 @@ fn artifact_checkpoint_restore_records_round_trip() {
         tiers: Vec::new(),
         created_at: "2026-07-01T03:04:00Z".to_string(),
     };
-    let chunk = zipml_shared::ArtifactChunkRecord {
+    let chunk = shared::ArtifactChunkRecord {
         chunk_id: "chunk-1".to_string(),
         chunk_index: 0,
         byte_offset: 0,
         size_bytes: 4_096,
-        checksum: zipml_shared::ArtifactChecksum {
+        checksum: shared::ArtifactChecksum {
             algorithm: IntegrityAlgorithm::Sha256,
             value: "sha256:chunk".to_string(),
         },
     };
-    let transfer = zipml_shared::ArtifactTransferSessionRecord {
+    let transfer = shared::ArtifactTransferSessionRecord {
         transfer_session_id: "transfer-session-1".to_string(),
         artifact_id: "artifact-1".to_string(),
         checkpoint_id: Some("ckpt-1".to_string()),
         manifest_id: "manifest-1".to_string(),
         artifact_kind: ArtifactKind::ModelCheckpoint,
-        direction: zipml_shared::ArtifactTransferDirection::Upload,
+        direction: shared::ArtifactTransferDirection::Upload,
         status: "streaming".to_string(),
         source_tier: None,
         target_tier: Some(ArtifactTier::Warm),
@@ -1353,7 +1353,7 @@ fn artifact_checkpoint_restore_records_round_trip() {
         updated_at: "2026-07-01T03:05:00Z".to_string(),
         last_error: None,
     };
-    let restore = zipml_shared::CheckpointRestoreStatus {
+    let restore = shared::CheckpointRestoreStatus {
         restore_operation_id: "restore-1".to_string(),
         checkpoint_id: "ckpt-1".to_string(),
         manifest_id: "manifest-1".to_string(),
@@ -1370,7 +1370,7 @@ fn artifact_checkpoint_restore_records_round_trip() {
         completed_at: None,
         last_error: None,
     };
-    let retention = zipml_shared::RetentionPolicyStatus {
+    let retention = shared::RetentionPolicyStatus {
         policy_id: "ret-1".to_string(),
         artifact_id: "artifact-1".to_string(),
         retention_class: RetentionClass::PublishedVersion,
@@ -1380,7 +1380,7 @@ fn artifact_checkpoint_restore_records_round_trip() {
         pinned: true,
         updated_at: "2026-07-01T03:07:00Z".to_string(),
     };
-    let optimizer = zipml_shared::OptimizerStateShardRecord {
+    let optimizer = shared::OptimizerStateShardRecord {
         optimizer_state_shard_id: "opt-1".to_string(),
         checkpoint_id: "ckpt-1".to_string(),
         role_group_id: "group-1".to_string(),
@@ -1389,7 +1389,7 @@ fn artifact_checkpoint_restore_records_round_trip() {
         format: ArtifactFormat::Npz,
         size_bytes: 2_048,
         storage_uri: "s3://zipml/checkpoints/ckpt-1/opt-0.npz".to_string(),
-        checksum: zipml_shared::ArtifactChecksum {
+        checksum: shared::ArtifactChecksum {
             algorithm: IntegrityAlgorithm::Sha256,
             value: "sha256:opt".to_string(),
         },
@@ -1400,11 +1400,11 @@ fn artifact_checkpoint_restore_records_round_trip() {
     let transfer_json = serde_json::to_string(&transfer).expect("serialize transfer");
     let restore_json = serde_json::to_string(&restore).expect("serialize restore");
 
-    let manifest_roundtrip: zipml_shared::ArtifactManifestRecord =
+    let manifest_roundtrip: shared::ArtifactManifestRecord =
         serde_json::from_str(&manifest_json).expect("deserialize manifest");
-    let transfer_roundtrip: zipml_shared::ArtifactTransferSessionRecord =
+    let transfer_roundtrip: shared::ArtifactTransferSessionRecord =
         serde_json::from_str(&transfer_json).expect("deserialize transfer");
-    let restore_roundtrip: zipml_shared::CheckpointRestoreStatus =
+    let restore_roundtrip: shared::CheckpointRestoreStatus =
         serde_json::from_str(&restore_json).expect("deserialize restore");
 
     assert_eq!(
@@ -1980,11 +1980,11 @@ fn observability_manifest_covers_metrics_runbooks_and_blocked_reasons() {
     assert_eq!(manifest.schema_version, 1);
     assert!(manifest.metrics.len() >= 20);
     assert!(manifest.metrics.iter().any(|metric| {
-        metric.name == "zipml_job_version_skew_total"
+        metric.name == "job_version_skew_total"
             && metric.labels.contains(&"model_version_id".to_string())
     }));
     assert!(manifest.metrics.iter().any(|metric| {
-        metric.name == "zipml_transport_dropped_payloads_total"
+        metric.name == "transport_dropped_payloads_total"
             && metric.labels.contains(&"traffic_class".to_string())
     }));
     assert!(manifest
@@ -2013,7 +2013,7 @@ fn observability_manifest_covers_metrics_runbooks_and_blocked_reasons() {
         surface.surface == "scheduler"
             && surface
                 .required_metrics
-                .contains(&"zipml_scheduler_blocked_work_items".to_string())
+                .contains(&"scheduler_blocked_work_items".to_string())
     }));
     assert_eq!(
         json["runbooks"][0]["path"],
@@ -2073,7 +2073,7 @@ fn work_job_status_response_carries_observability_snapshots() {
         assignments: Vec::new(),
         execution_plan: None,
         session: None,
-        job_telemetry: Some(zipml_shared::JobTelemetrySnapshot {
+        job_telemetry: Some(shared::JobTelemetrySnapshot {
             job_id: "job-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::RlLearn,
@@ -2086,7 +2086,7 @@ fn work_job_status_response_carries_observability_snapshots() {
             tokens_per_second: Some(512.0),
             updated_at: "2026-07-01T06:00:00Z".to_string(),
         }),
-        provider_telemetry: vec![zipml_shared::ProviderTelemetrySnapshot {
+        provider_telemetry: vec![shared::ProviderTelemetrySnapshot {
             network_id: "net-1".to_string(),
             provider: "cuda".to_string(),
             compatibility_class: "cuda_fast_path".to_string(),
@@ -2095,7 +2095,7 @@ fn work_job_status_response_carries_observability_snapshots() {
             runtime_bind_failure_count: 0,
             updated_at: "2026-07-01T06:00:00Z".to_string(),
         }],
-        transport_telemetry: Some(zipml_shared::TransportTelemetrySnapshot {
+        transport_telemetry: Some(shared::TransportTelemetrySnapshot {
             network_id: "net-1".to_string(),
             queue_depth: 4,
             dropped_payload_count: 0,
@@ -2103,7 +2103,7 @@ fn work_job_status_response_carries_observability_snapshots() {
             bytes_in_flight: 4096,
             updated_at: "2026-07-01T06:00:00Z".to_string(),
         }),
-        checkpoint_telemetry: Some(zipml_shared::CheckpointTelemetrySnapshot {
+        checkpoint_telemetry: Some(shared::CheckpointTelemetrySnapshot {
             network_id: "net-1".to_string(),
             published_checkpoint_count: 5,
             failed_checkpoint_count: 1,
@@ -2111,7 +2111,7 @@ fn work_job_status_response_carries_observability_snapshots() {
             restore_failure_count: 0,
             updated_at: "2026-07-01T06:00:00Z".to_string(),
         }),
-        recovery_telemetry: Some(zipml_shared::RecoveryTelemetrySnapshot {
+        recovery_telemetry: Some(shared::RecoveryTelemetrySnapshot {
             network_id: "net-1".to_string(),
             inflight_recoveries: 0,
             failed_recoveries: 1,
@@ -2206,7 +2206,7 @@ fn scenario_matrix_marks_failure_and_performance_paths() {
     assert!(rl.required_gates.iter().any(|gate| {
         matches!(
             gate,
-            zipml_shared::ReadinessGateKind::FailureInjectionRecovery
+            shared::ReadinessGateKind::FailureInjectionRecovery
         )
     }));
 }
@@ -2220,13 +2220,13 @@ fn release_policy_requires_trace_and_host_backed_gates() {
     assert!(policy.requirements.iter().any(|requirement| {
         matches!(
             requirement.gate,
-            zipml_shared::ReadinessGateKind::TraceCaptureAndReplay
+            shared::ReadinessGateKind::TraceCaptureAndReplay
         )
     }));
     assert!(policy.requirements.iter().any(|requirement| {
         matches!(
             requirement.gate,
-            zipml_shared::ReadinessGateKind::HostBackedEndToEnd
+            shared::ReadinessGateKind::HostBackedEndToEnd
         )
     }));
 }
@@ -2267,28 +2267,28 @@ fn verification_records_round_trip_without_field_drift() {
 
 #[test]
 fn environment_contracts_round_trip_for_local_and_remote_modes() {
-    let contract = zipml_shared::EnvironmentRoleContract {
+    let contract = shared::EnvironmentRoleContract {
         environment_contract_id: "env-contract-1".to_string(),
         job_id: "job-rl-1".to_string(),
         workload_kind: WorkloadKind::RlRollout,
         role: RoleKind::Environment,
         environment_id: "cartpole-v2".to_string(),
         implementation: "zipml.sim.cartpole".to_string(),
-        worker_mode: zipml_shared::EnvironmentWorkerMode::RemoteVectorized,
-        transport_mode: zipml_shared::EnvironmentTransportMode::PeerMesh,
+        worker_mode: shared::EnvironmentWorkerMode::RemoteVectorized,
+        transport_mode: shared::EnvironmentTransportMode::PeerMesh,
         vector_slot_count: 64,
         max_concurrent_episodes: 64,
         episode_horizon: 512,
         step_timeout_ms: 150,
         reset_timeout_ms: 500,
         heartbeat_timeout_ms: 5_000,
-        trace_commit_policy: zipml_shared::TraceCommitPolicy::BoundedWindow,
+        trace_commit_policy: shared::TraceCommitPolicy::BoundedWindow,
         supports_deterministic_replay: true,
         reward_integration_required: true,
         verifier_integration_required: false,
         created_at: "2026-07-01T00:00:00Z".to_string(),
     };
-    let interface = zipml_shared::VectorizedEnvironmentInterface {
+    let interface = shared::VectorizedEnvironmentInterface {
         interface_id: "env-iface-1".to_string(),
         environment_contract_id: contract.environment_contract_id.clone(),
         observation_codec: "arrow_ipc".to_string(),
@@ -2298,38 +2298,38 @@ fn environment_contracts_round_trip_for_local_and_remote_modes() {
         vector_slot_count: 64,
         max_episode_steps: 512,
         min_reset_window_ms: 25,
-        resume_mode: zipml_shared::EnvironmentResumeMode::ReplayCommittedTransitions,
+        resume_mode: shared::EnvironmentResumeMode::ReplayCommittedTransitions,
         reset_reasons: vec![
-            zipml_shared::EnvironmentResetReason::EpisodeCompleted,
-            zipml_shared::EnvironmentResetReason::FailureRecovery,
+            shared::EnvironmentResetReason::EpisodeCompleted,
+            shared::EnvironmentResetReason::FailureRecovery,
         ],
     };
 
     let encoded = serde_json::to_string(&(contract.clone(), interface.clone()))
         .expect("serialize environment contract bundle");
     let decoded: (
-        zipml_shared::EnvironmentRoleContract,
-        zipml_shared::VectorizedEnvironmentInterface,
+        shared::EnvironmentRoleContract,
+        shared::VectorizedEnvironmentInterface,
     ) = serde_json::from_str(&encoded).expect("deserialize environment contract bundle");
 
     assert_eq!(
         decoded.0.worker_mode,
-        zipml_shared::EnvironmentWorkerMode::RemoteVectorized
+        shared::EnvironmentWorkerMode::RemoteVectorized
     );
     assert_eq!(
         decoded.0.trace_commit_policy,
-        zipml_shared::TraceCommitPolicy::BoundedWindow
+        shared::TraceCommitPolicy::BoundedWindow
     );
     assert_eq!(
         decoded.1.resume_mode,
-        zipml_shared::EnvironmentResumeMode::ReplayCommittedTransitions
+        shared::EnvironmentResumeMode::ReplayCommittedTransitions
     );
     assert_eq!(decoded.1.vector_slot_count, 64);
 }
 
 #[test]
 fn environment_trace_binding_and_recovery_policy_preserve_resume_rules() {
-    let binding = zipml_shared::ObservationActionTraceBinding {
+    let binding = shared::ObservationActionTraceBinding {
         binding_id: "bind-1".to_string(),
         replay_trace_id: "replay-1".to_string(),
         session_id: "session-1".to_string(),
@@ -2346,11 +2346,11 @@ fn environment_trace_binding_and_recovery_policy_preserve_resume_rules() {
         reward_micros: Some(125_000),
         done: false,
         truncated: false,
-        binding_state: zipml_shared::TraceBindingState::Committed,
+        binding_state: shared::TraceBindingState::Committed,
         observed_at: "2026-07-01T00:10:00Z".to_string(),
     };
-    let recovery_policy = zipml_shared::EnvironmentRecoveryPolicy {
-        resume_mode: zipml_shared::EnvironmentResumeMode::RestoreSnapshot,
+    let recovery_policy = shared::EnvironmentRecoveryPolicy {
+        resume_mode: shared::EnvironmentResumeMode::RestoreSnapshot,
         max_recoverable_failures: 3,
         cooldown_ms: 2_500,
         preserve_vector_slot: true,
@@ -2360,25 +2360,25 @@ fn environment_trace_binding_and_recovery_policy_preserve_resume_rules() {
     let encoded =
         serde_json::to_string(&(binding.clone(), recovery_policy.clone())).expect("serialize");
     let decoded: (
-        zipml_shared::ObservationActionTraceBinding,
-        zipml_shared::EnvironmentRecoveryPolicy,
+        shared::ObservationActionTraceBinding,
+        shared::EnvironmentRecoveryPolicy,
     ) = serde_json::from_str(&encoded).expect("deserialize");
 
     assert_eq!(
         decoded.0.binding_state,
-        zipml_shared::TraceBindingState::Committed
+        shared::TraceBindingState::Committed
     );
     assert_eq!(decoded.0.transition_index, 4_096);
     assert_eq!(
         decoded.1.resume_mode,
-        zipml_shared::EnvironmentResumeMode::RestoreSnapshot
+        shared::EnvironmentResumeMode::RestoreSnapshot
     );
     assert!(decoded.1.preserve_vector_slot);
 }
 
 #[test]
 fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
-    let contract = zipml_shared::PersistedEnvironmentContractRecord {
+    let contract = shared::PersistedEnvironmentContractRecord {
         environment_contract_id: "env-contract-1".to_string(),
         job_id: "job-rl-1".to_string(),
         workload_kind: WorkloadKind::RlRollout,
@@ -2399,7 +2399,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
         verifier_integration_required: true,
         created_at: "2026-07-01T00:00:00Z".to_string(),
     };
-    let worker = zipml_shared::PersistedEnvironmentWorkerRecord {
+    let worker = shared::PersistedEnvironmentWorkerRecord {
         environment_worker_id: "env-worker-1".to_string(),
         environment_contract_id: contract.environment_contract_id.clone(),
         job_id: contract.job_id.clone(),
@@ -2415,7 +2415,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
         last_error: None,
         last_heartbeat_at: "2026-07-01T00:11:00Z".to_string(),
     };
-    let binding = zipml_shared::PersistedObservationActionTraceRecord {
+    let binding = shared::PersistedObservationActionTraceRecord {
         binding_id: "bind-1".to_string(),
         replay_trace_id: "replay-1".to_string(),
         session_id: "session-1".to_string(),
@@ -2435,7 +2435,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
         binding_state: "committed".to_string(),
         observed_at: "2026-07-01T00:11:01Z".to_string(),
     };
-    let telemetry = zipml_shared::PersistedSimulationTelemetryRecord {
+    let telemetry = shared::PersistedSimulationTelemetryRecord {
         telemetry_id: "telemetry-1".to_string(),
         environment_contract_id: contract.environment_contract_id.clone(),
         job_id: contract.job_id.clone(),
@@ -2483,23 +2483,23 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
 
 #[test]
 fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
-    let worker = zipml_shared::EnvironmentWorker {
+    let worker = shared::EnvironmentWorker {
         environment_worker_id: "env-worker-9".to_string(),
         environment_contract_id: "env-contract-9".to_string(),
         job_id: "job-rl-9".to_string(),
         device_id: "device-9".to_string(),
         role: RoleKind::Environment,
-        worker_mode: zipml_shared::EnvironmentWorkerMode::LocalVectorized,
-        status: zipml_shared::EnvironmentWorkerState::Recovering,
+        worker_mode: shared::EnvironmentWorkerMode::LocalVectorized,
+        status: shared::EnvironmentWorkerState::Recovering,
         vector_slot_count: 32,
         active_episode_count: 0,
         current_policy_version_id: Some("policy-v9".to_string()),
-        last_reset_reason: Some(zipml_shared::EnvironmentResetReason::FailureRecovery),
-        last_failure_kind: Some(zipml_shared::EnvironmentFailureKind::WorkerCrash),
+        last_reset_reason: Some(shared::EnvironmentResetReason::FailureRecovery),
+        last_failure_kind: Some(shared::EnvironmentFailureKind::WorkerCrash),
         last_error: Some("environment worker exited during step".to_string()),
         last_heartbeat_at: "2026-07-01T00:20:00Z".to_string(),
     };
-    let telemetry = zipml_shared::SimulationThroughputTelemetry {
+    let telemetry = shared::SimulationThroughputTelemetry {
         telemetry_id: "telemetry-9".to_string(),
         environment_contract_id: worker.environment_contract_id.clone(),
         job_id: worker.job_id.clone(),
@@ -2524,11 +2524,11 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
         backpressure_ratio: 0.15,
         captured_at: "2026-07-01T00:20:05Z".to_string(),
     };
-    let response = zipml_shared::JobEnvironmentStatusResponse {
+    let response = shared::JobEnvironmentStatusResponse {
         success: true,
         job_id: worker.job_id.clone(),
         network_id: "net-1".to_string(),
-        contract: zipml_shared::EnvironmentContractStatus {
+        contract: shared::EnvironmentContractStatus {
             environment_contract_id: worker.environment_contract_id.clone(),
             job_id: worker.job_id.clone(),
             workload_kind: WorkloadKind::RlRollout,
@@ -2543,7 +2543,7 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
             verifier_integration_required: false,
             created_at: "2026-07-01T00:00:00Z".to_string(),
         },
-        workers: vec![zipml_shared::EnvironmentWorkerStatus {
+        workers: vec![shared::EnvironmentWorkerStatus {
             environment_worker_id: worker.environment_worker_id.clone(),
             environment_contract_id: worker.environment_contract_id.clone(),
             job_id: worker.job_id.clone(),
@@ -2558,7 +2558,7 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
             last_error: worker.last_error.clone(),
             last_heartbeat_at: worker.last_heartbeat_at.clone(),
         }],
-        recent_bindings: vec![zipml_shared::ObservationActionTraceStatus {
+        recent_bindings: vec![shared::ObservationActionTraceStatus {
             binding_id: "bind-crash-1".to_string(),
             replay_trace_id: "replay-9".to_string(),
             session_id: "session-9".to_string(),
@@ -2572,7 +2572,7 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
             truncated: true,
             observed_at: "2026-07-01T00:19:59Z".to_string(),
         }],
-        telemetry: zipml_shared::SimulationTelemetryStatus {
+        telemetry: shared::SimulationTelemetryStatus {
             telemetry_id: telemetry.telemetry_id.clone(),
             environment_contract_id: telemetry.environment_contract_id.clone(),
             worker_mode: telemetry.worker_mode,
@@ -2591,20 +2591,20 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
             backpressure_ratio: telemetry.backpressure_ratio,
             captured_at: telemetry.captured_at.clone(),
         },
-        recovery: zipml_shared::EnvironmentRecoveryStatus {
+        recovery: shared::EnvironmentRecoveryStatus {
             environment_contract_id: worker.environment_contract_id.clone(),
-            resume_mode: zipml_shared::EnvironmentResumeMode::ReplayCommittedTransitions,
+            resume_mode: shared::EnvironmentResumeMode::ReplayCommittedTransitions,
             ready: true,
             recent_failure_count: 1,
             recent_reset_count: 1,
-            last_failure_kind: Some(zipml_shared::EnvironmentFailureKind::WorkerCrash),
+            last_failure_kind: Some(shared::EnvironmentFailureKind::WorkerCrash),
             blocked_reason: None,
             blocked_since: None,
         },
     };
 
     let encoded = serde_json::to_string(&response).expect("serialize environment status");
-    let decoded: zipml_shared::JobEnvironmentStatusResponse =
+    let decoded: shared::JobEnvironmentStatusResponse =
         serde_json::from_str(&encoded).expect("deserialize environment status");
 
     assert!(decoded.success);
@@ -2612,7 +2612,7 @@ fn environment_status_surfaces_crash_recovery_without_placeholder_logic() {
     assert_eq!(decoded.telemetry.crash_count, 1);
     assert_eq!(
         decoded.recovery.resume_mode,
-        zipml_shared::EnvironmentResumeMode::ReplayCommittedTransitions
+        shared::EnvironmentResumeMode::ReplayCommittedTransitions
     );
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactTier, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, CheckpointRecord, DataLeaseState,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, EvaluationResult,
@@ -1263,7 +1263,7 @@ fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zipml_shared::{DataCursorKind, DatasetShardState, ReplayTrace, SensitiveActionKind};
+    use shared::{DataCursorKind, DatasetShardState, ReplayTrace, SensitiveActionKind};
 
     #[test]
     fn rejects_stale_reference_binding() {
@@ -1502,7 +1502,7 @@ mod tests {
                     session_id: "session-pref-1".to_string(),
                     assignment_id: "assignment-pref-1".to_string(),
                     owner_device_id: "device-1".to_string(),
-                    owner_role: zipml_shared::RoleKind::Learner,
+                    owner_role: shared::RoleKind::Learner,
                     state: DataLeaseState::Active,
                     lease_epoch: 1,
                     cursor_id: Some("cursor-a".to_string()),
@@ -1519,7 +1519,7 @@ mod tests {
                     session_id: "session-pref-1".to_string(),
                     assignment_id: "assignment-pref-1".to_string(),
                     owner_device_id: "device-1".to_string(),
-                    owner_role: zipml_shared::RoleKind::Learner,
+                    owner_role: shared::RoleKind::Learner,
                     state: DataLeaseState::Active,
                     lease_epoch: 1,
                     cursor_id: Some("cursor-b".to_string()),

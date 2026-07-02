@@ -6,9 +6,9 @@
 
 ## Primary Signals
 
-- `zipml_provider_rejections_total`
-- `zipml_provider_low_vram_rejections_total`
-- `zipml_provider_runtime_bind_failures_total`
+- `provider_rejections_total`
+- `provider_low_vram_rejections_total`
+- `provider_runtime_bind_failures_total`
 - `provider.runtime_rejected`
 
 ## What This Means

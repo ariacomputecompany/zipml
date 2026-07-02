@@ -1,6 +1,6 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, ArtifactLineageRecord, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord, CheckpointRecord,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,

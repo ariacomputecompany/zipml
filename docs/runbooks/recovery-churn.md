@@ -6,10 +6,10 @@
 
 ## Primary Signals
 
-- `zipml_job_recovery_inflight_total`
-- `zipml_recovery_role_loss_total`
-- `zipml_recovery_cooldown_total`
-- `zipml_recovery_latency_ms`
+- `job_recovery_inflight_total`
+- `recovery_role_loss_total`
+- `recovery_cooldown_total`
+- `recovery_latency_ms`
 - `recovery.role_loss_detected`
 - `recovery.session_resumed`
 

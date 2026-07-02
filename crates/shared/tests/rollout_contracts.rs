@@ -1,4 +1,4 @@
-use zipml_shared::{
+use shared::{
     ActorLifecycleState, ActorMode, PolicyPublication, RewardAttachment, RolloutPrompt,
     RolloutRecoveryPoint, RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry,
     RolloutTraceEnvelope, VerifierAttachment,

@@ -1,10 +1,10 @@
-use zipml_rollout::{
+use rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
     RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
     VerifierClient, VerifierResult,
 };
-use zipml_shared::{
+use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
     DeviceStatusUpdate, FailoverDecision, PausePlan, PeerConnectivityPolicyRecord,
     PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
@@ -740,7 +740,7 @@ fn rollout_runtime_rejects_replay_write_without_security_grant() {
     assert!(matches!(
         error,
         RolloutError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::WriteArtifact,
+            action: shared::SensitiveActionKind::WriteArtifact,
             ..
         }
     ));
@@ -816,7 +816,7 @@ fn rollout_failover_rejects_blocked_peer_recovery_path() {
     assert!(matches!(
         error,
         RolloutError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ConnectPeer,
+            action: shared::SensitiveActionKind::ConnectPeer,
             ..
         }
     ));

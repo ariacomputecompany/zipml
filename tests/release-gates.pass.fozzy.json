@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "zipml-release-gates-pass",
+  "name": "release-gates-pass",
   "steps": [
     { "type": "trace_event", "name": "release-readiness-gates" },
     {

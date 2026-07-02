@@ -1,9 +1,9 @@
 [package]
-name = "zipml-sft"
+name = "sft"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 time = { version = "0.3", features = ["formatting"] }
-zipml-shared = { path = "../shared" }
+shared = { package = "shared", path = "../shared" }

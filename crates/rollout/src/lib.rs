@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, FailoverDecision, PolicyPublication, ReplayTrace,
     ResumeMode, RewardAttachment, RoleKind, RolloutPrompt, RolloutRecoveryPoint,

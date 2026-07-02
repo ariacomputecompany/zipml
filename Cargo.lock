@@ -80,6 +80,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
+name = "artifact"
+version = "0.1.0"
+dependencies = [
+ "shared",
+ "time",
+]
+
+[[package]]
 name = "assert_cmd"
 version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,10 +172,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "clap",
+ "predicates",
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
+
+[[package]]
+name = "control-plane"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+ "thiserror",
+ "time",
+]
 
 [[package]]
 name = "deranged"
@@ -180,6 +215,14 @@ name = "difflib"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6184e33543162437515c2e2b48714794e37845ec9851711914eec9d308f6ebe8"
+
+[[package]]
+name = "environment"
+version = "0.1.0"
+dependencies = [
+ "shared",
+ "time",
+]
 
 [[package]]
 name = "errno"
@@ -369,6 +412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "preference"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "shared",
+ "time",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -420,6 +472,24 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "rl"
+version = "0.1.0"
+dependencies = [
+ "shared",
+ "time",
+]
+
+[[package]]
+name = "rollout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shared",
+ "time",
+]
 
 [[package]]
 name = "rusqlite"
@@ -489,6 +559,23 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sft"
+version = "0.1.0"
+dependencies = [
+ "shared",
+ "time",
+]
+
+[[package]]
+name = "shared"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "time",
 ]
 
 [[package]]
@@ -649,93 +736,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "zipml-artifact"
-version = "0.1.0"
-dependencies = [
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "clap",
- "predicates",
- "serde",
- "serde_json",
- "tempfile",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-control-plane"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-environment"
-version = "0.1.0"
-dependencies = [
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-preference"
-version = "0.1.0"
-dependencies = [
- "serde",
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-rl"
-version = "0.1.0"
-dependencies = [
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-rollout"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-sft"
-version = "0.1.0"
-dependencies = [
- "time",
- "zipml-shared",
-]
-
-[[package]]
-name = "zipml-shared"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "time",
 ]
 
 [[package]]

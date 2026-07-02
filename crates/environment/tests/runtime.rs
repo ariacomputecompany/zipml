@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use zipml_environment::{
+use environment::{
     EnvironmentBackend, EnvironmentRuntime, EnvironmentRuntimeConfig, EnvironmentRuntimeError,
     EnvironmentRuntimeIdentity, WorkerRestoreRequest, WorkerSession, WorkerStartRequest,
     WorkerTickResult,
 };
-use zipml_shared::{
+use shared::{
     ArtifactAccessPolicyRecord, CheckpointFallbackPlan, DeviceStatusUpdate, EnvironmentFailureKind,
     EnvironmentRecoveryPolicy, EnvironmentResetReason, EnvironmentResumeMode,
     EnvironmentRoleContract, EnvironmentTransportMode, EnvironmentWorker, EnvironmentWorkerMode,
@@ -283,7 +283,7 @@ fn runtime_rejects_replay_trace_write_without_security_grant() {
     assert!(matches!(
         error,
         EnvironmentRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::WriteArtifact,
+            action: shared::SensitiveActionKind::WriteArtifact,
             ..
         }
     ));
@@ -318,7 +318,7 @@ fn failover_rejects_blocked_peer_connectivity() {
     assert!(matches!(
         error,
         EnvironmentRuntimeError::SecurityDenied {
-            action: zipml_shared::SensitiveActionKind::ConnectPeer,
+            action: shared::SensitiveActionKind::ConnectPeer,
             ..
         }
     ));
@@ -364,7 +364,7 @@ fn contract(worker_mode: EnvironmentWorkerMode) -> EnvironmentRoleContract {
         workload_kind: WorkloadKind::RlRollout,
         role: RoleKind::Environment,
         environment_id: "cartpole-v1".to_string(),
-        implementation: "zipml-env".to_string(),
+        implementation: "env".to_string(),
         worker_mode,
         transport_mode: match worker_mode {
             EnvironmentWorkerMode::LocalVectorized => EnvironmentTransportMode::InProcess,

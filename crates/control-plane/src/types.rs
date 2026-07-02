@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zipml_shared::{
+use shared::{
     ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
     ArtifactTransferSessionRecord, CheckpointPublicationRecord, PersistedCheckpointRecord,
     RecoveryState, RestoreOperationRecord, RetentionPolicyRecord, RoleKind,

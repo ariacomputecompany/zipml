@@ -1,5 +1,5 @@
 use crate::types::{EnvironmentRuntimeError, EnvironmentRuntimeIdentity};
-use zipml_shared::{EnvironmentResumeMode, EnvironmentWorker};
+use shared::{EnvironmentResumeMode, EnvironmentWorker};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSession {

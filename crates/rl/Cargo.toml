@@ -1,9 +1,9 @@
 [package]
-name = "zipml-rl"
+name = "rl"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 time = { version = "0.3", features = ["formatting", "parsing"] }
-zipml-shared = { path = "../shared" }
+shared = { package = "shared", path = "../shared" }

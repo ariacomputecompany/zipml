@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use zipml_shared::{
+use shared::{
     ArtifactLineageRecord, AuthorizationDeniedReason, CheckpointPublicationRecord,
     CheckpointRecord, DataLeaseState, RoleAssignment, RuntimeSecuritySnapshot,
     SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkloadKind,

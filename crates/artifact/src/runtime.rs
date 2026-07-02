@@ -1,6 +1,6 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use zipml_shared::{
+use shared::{
     authorize_runtime_request, ArtifactCleanupRecord, ArtifactTier, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, FailoverDecision, RegroupStrategy, ResumeMode,
     RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
@@ -14,7 +14,7 @@ use crate::types::{
 
 pub struct ArtifactRuntime<B> {
     network_id: String,
-    security: std::collections::BTreeMap<String, zipml_shared::RuntimeSecuritySnapshot>,
+    security: std::collections::BTreeMap<String, shared::RuntimeSecuritySnapshot>,
     inventory: ArtifactRuntimeInventory,
     backend: B,
     active_failover: Option<ActiveFailoverState>,
@@ -611,7 +611,7 @@ fn promote_tier_location(
             inventory
                 .manifest
                 .tiers
-                .push(zipml_shared::ArtifactTierLocation {
+                .push(shared::ArtifactTierLocation {
                     tier: target_tier,
                     storage_uri: location.storage_uri.clone(),
                     content_hash: location.content_hash.clone(),

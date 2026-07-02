@@ -1,4 +1,4 @@
-use zipml_shared::RoleAssignment;
+use shared::RoleAssignment;
 
 use crate::types::{
     ExportArtifact, LearnerCheckpoint, LearnerUpdateMode, MicroBatchSlice, RuntimeIdentity,

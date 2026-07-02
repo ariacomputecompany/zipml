@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zipml_shared::{
+use shared::{
     EvaluationResult, FailoverDecision, ListNetworksResponse, NetworkSchedulerStatusResponse,
     PendingStateTransferStatus, PlannerWorkloadResponse, ReplayTrace, RoleAssignment,
     RoleGroupStatus, SubmitWorkRequest, TopologyResponse, TrainingJob, WorkJobStatusResponse,
@@ -36,7 +36,7 @@ pub struct RoleHealthSnapshot {
 pub struct RecoverySnapshot {
     pub decision: FailoverDecision,
     #[serde(default)]
-    pub events: Vec<zipml_shared::RecoveryEventStatus>,
+    pub events: Vec<shared::RecoveryEventStatus>,
     #[serde(default)]
     pub pending_transfers: Vec<PendingStateTransferStatus>,
 }
@@ -636,7 +636,7 @@ pub trait CheckpointView {
     fn storage_uri(&self) -> &str;
 }
 
-impl CheckpointView for zipml_shared::CheckpointRecord {
+impl CheckpointView for shared::CheckpointRecord {
     fn checkpoint_id(&self) -> &str {
         &self.checkpoint_id
     }

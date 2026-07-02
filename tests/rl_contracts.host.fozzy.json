@@ -22,10 +22,10 @@
       "args": [
         "test",
         "-p",
-        "zipml-shared",
+        "shared",
         "rl_",
         "--target-dir",
-        "/tmp/zipml-e9-contracts3-target",
+        "/tmp/e9-contracts3-target",
         "--",
         "--nocapture"
       ],
