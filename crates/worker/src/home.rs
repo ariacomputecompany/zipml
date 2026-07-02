@@ -80,6 +80,10 @@ impl RuntimeHome {
         self.worker_dir(node_id, worker_id).join("state.json")
     }
 
+    pub fn worker_bootstrap_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_dir(node_id, worker_id).join("bootstrap.json")
+    }
+
     pub fn worker_control_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
         self.worker_dir(node_id, worker_id).join("control")
     }
