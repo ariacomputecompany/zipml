@@ -12,7 +12,8 @@ use zipml_shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
     ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
     ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
-    CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DatasetShard,
+    CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DataLeaseState,
+    DataRequeueReason, DatasetShardState, DatasetShard,
     DatasetProgressCursorRecord, DatasetShardLeaseRecord, DeviceConnectivityState,
     HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
     JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
@@ -1509,10 +1510,28 @@ impl ControlPlane {
     pub fn handle_role_loss(&self, event: RecoveryEventRecord) -> Result<FailoverDecision> {
         self.ensure_job_exists(&event.job_id)?;
         self.ensure_work_session_exists(&event.session_id)?;
+        let network_id = event.network_id.clone();
+        let job_id = event.job_id.clone();
+        let session_id = event.session_id.clone();
+        let observed_at = event.observed_at.clone();
+        let failed_device_id = event.device_id.clone();
         let decision = {
             let conn = self.conn.lock().expect("control plane mutex poisoned");
             self.plan_failover_locked(&conn, &event)?
         };
+        let requeued_dataset_shards = failed_device_id
+            .as_deref()
+            .map(|device_id| {
+                self.requeue_dataset_shards_for_worker_loss(
+                    &network_id,
+                    &job_id,
+                    &session_id,
+                    device_id,
+                    &observed_at,
+                )
+            })
+            .transpose()?
+            .unwrap_or(0);
         self.record_recovery_event(RecoveryEventRecord {
             role_state: decision.role_state,
             reason: Some(decision.reason.clone()),
@@ -1522,6 +1541,20 @@ impl ControlPlane {
             cooldown_until: decision.telemetry.retry.cooldown_until.clone(),
             ..event
         })?;
+        if failed_device_id.is_some() {
+            self.record_scheduler_event(SchedulerEventRecord {
+                event_id: 0,
+                network_id,
+                job_id: Some(job_id),
+                session_id: Some(session_id),
+                event_kind: "dataset_shards_requeued_after_role_loss".to_string(),
+                detail: Some(format!(
+                    "{} dataset shard leases were requeued for scheduler recovery",
+                    requeued_dataset_shards
+                )),
+                created_at: observed_at,
+            })?;
+        }
         Ok(decision)
     }
 
@@ -2848,6 +2881,122 @@ impl ControlPlane {
             ],
         )?;
         Ok(())
+    }
+
+    fn requeue_dataset_shards_for_worker_loss(
+        &self,
+        network_id: &str,
+        job_id: &str,
+        session_id: &str,
+        device_id: &str,
+        observed_at: &str,
+    ) -> Result<u32> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let leases = self.dataset_shard_leases_for_session_device_locked(
+            &conn,
+            session_id,
+            device_id,
+        )?;
+        let mut requeued = 0_u32;
+
+        for mut lease in leases {
+            if !matches!(lease.state, DataLeaseState::Active | DataLeaseState::Released) {
+                continue;
+            }
+
+            lease.state = DataLeaseState::Requeued;
+            lease.requeue_reason = Some(DataRequeueReason::WorkerLost);
+            lease.requeue_count += 1;
+            lease.updated_at = observed_at.to_string();
+
+            conn.execute(
+                "UPDATE dataset_shard_leases
+                 SET state = ?1, requeue_reason = ?2, requeue_count = ?3, updated_at = ?4
+                 WHERE lease_id = ?5",
+                params![
+                    serde_json::to_string(&lease.state)?,
+                    lease.requeue_reason.map(enum_json).transpose()?,
+                    lease.requeue_count as i64,
+                    lease.updated_at,
+                    lease.lease_id,
+                ],
+            )?;
+
+            if let Some(cursor_id) = lease.cursor_id.as_deref() {
+                conn.execute(
+                    "UPDATE dataset_progress_cursors
+                     SET state = ?1, updated_at = ?2
+                     WHERE cursor_id = ?3
+                       AND session_id = ?4
+                       AND assignment_id = ?5
+                       AND owner_device_id = ?6",
+                    params![
+                        serde_json::to_string(&DatasetShardState::Requeued)?,
+                        observed_at,
+                        cursor_id,
+                        session_id,
+                        lease.assignment_id,
+                        device_id,
+                    ],
+                )?;
+            }
+
+            requeued += 1;
+        }
+
+        if requeued > 0 {
+            self.record_control_plane_event_locked(
+                &conn,
+                EventSeed {
+                    network_id,
+                    job_id: Some(job_id),
+                    session_id: Some(session_id),
+                    device_id: Some(device_id),
+                    role: None,
+                    event_kind: "dataset_shards_requeued_after_role_loss",
+                    detail: "dataset lease ownership was durably requeued for lost worker",
+                },
+            )?;
+        }
+
+        Ok(requeued)
+    }
+
+    fn dataset_shard_leases_for_session_device_locked(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+        device_id: &str,
+    ) -> Result<Vec<DatasetShardLeaseRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT lease_id, dataset_shard_id, job_id, session_id, assignment_id,
+                    owner_device_id, owner_role, state, lease_epoch, cursor_id,
+                    lease_expires_at, last_heartbeat_at, requeue_reason, requeue_count, updated_at
+             FROM dataset_shard_leases
+             WHERE session_id = ?1 AND owner_device_id = ?2
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, device_id], |row| {
+            Ok(DatasetShardLeaseRecord {
+                lease_id: row.get(0)?,
+                dataset_shard_id: row.get(1)?,
+                job_id: row.get(2)?,
+                session_id: row.get(3)?,
+                assignment_id: row.get(4)?,
+                owner_device_id: row.get(5)?,
+                owner_role: parse_json_column(row.get(6)?)?,
+                state: parse_json_column(row.get(7)?)?,
+                lease_epoch: row.get::<_, i64>(8)? as u32,
+                cursor_id: row.get(9)?,
+                lease_expires_at: row.get(10)?,
+                last_heartbeat_at: row.get(11)?,
+                requeue_reason: parse_json_column_opt(row.get(12)?)?,
+                requeue_count: row.get::<_, i64>(13)? as u32,
+                updated_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 }
 

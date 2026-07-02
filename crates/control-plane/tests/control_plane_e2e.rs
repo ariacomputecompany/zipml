@@ -1097,6 +1097,44 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
         })
         .expect("upsert session");
     control_plane
+        .upsert_dataset_shard_lease(DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Active,
+            lease_epoch: 7,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T00:18:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:11:30Z".to_string()),
+            requeue_reason: None,
+            requeue_count: 0,
+            updated_at: "2026-07-01T00:11:30Z".to_string(),
+        })
+        .expect("upsert dataset lease");
+    control_plane
+        .upsert_dataset_progress_cursor(DatasetProgressCursorRecord {
+            cursor_id: "cursor-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: zipml_shared::DatasetShardState::Consuming,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 256,
+            consumed_samples: 256,
+            consumed_bytes: 8_192,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-256".to_string()),
+            updated_at: "2026-07-01T00:11:31Z".to_string(),
+            completed_at: None,
+        })
+        .expect("upsert dataset cursor");
+    control_plane
         .register_checkpoint(CheckpointRegistration {
             checkpoint: PersistedCheckpointRecord {
                 checkpoint_id: "ckpt-1".to_string(),
@@ -1180,4 +1218,27 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
     assert_eq!(event.role_state, RecoveryRoleState::AwaitingCheckpoint);
     assert_eq!(event.checkpoint_id.as_deref(), Some("ckpt-1"));
     assert_eq!(event.retry_attempt, Some(1));
+    let scheduler_event = scheduler
+        .scheduler_events
+        .iter()
+        .find(|event| event.event_kind == "dataset_shards_requeued_after_role_loss")
+        .expect("scheduler requeue event");
+    assert_eq!(scheduler_event.job_id.as_deref(), Some("job-1"));
+    assert_eq!(scheduler_event.session_id.as_deref(), Some("session-1"));
+
+    let leases = control_plane
+        .dataset_shard_leases("dataset-1")
+        .expect("dataset leases after role loss");
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].state, DataLeaseState::Requeued);
+    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::WorkerLost));
+    assert_eq!(leases[0].requeue_count, 1);
+    assert_eq!(leases[0].updated_at, "2026-07-01T00:12:00Z");
+
+    let cursors = control_plane
+        .dataset_progress_cursors("dataset-1")
+        .expect("dataset cursors after role loss");
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(cursors[0].state, zipml_shared::DatasetShardState::Requeued);
+    assert_eq!(cursors[0].updated_at, "2026-07-01T00:12:00Z");
 }

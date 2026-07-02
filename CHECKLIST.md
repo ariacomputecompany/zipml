@@ -19,7 +19,6 @@
 ## Engineer 14
 
 - wire durable dataset shard and replay trace state through remaining runtime consumers not yet hydrated from persisted lease and index records
-- persist and execute shard requeue after worker loss across control-plane and scheduler coordination
 - add runtime and control-plane tests for partial consumption, duplication, and replay corruption
 
 ## Engineer 15
