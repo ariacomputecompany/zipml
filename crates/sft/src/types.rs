@@ -2,8 +2,9 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use zipml_shared::{
-    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord, DataLeaseState,
-    RoleAssignment, TrainingJob, WorkloadKind,
+    ArtifactLineageRecord, AuthorizationDeniedReason, CheckpointPublicationRecord,
+    CheckpointRecord, DataLeaseState, RoleAssignment, RuntimeSecuritySnapshot,
+    SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkloadKind,
 };
 
 use crate::dataset::DatasetCursorSnapshot;
@@ -122,6 +123,7 @@ pub struct SftRunReport {
     pub checkpoints: Vec<LearnerCheckpoint>,
     pub exports: Vec<ExportArtifact>,
     pub final_cursor: DatasetCursorSnapshot,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +188,10 @@ pub enum SftRuntimeError {
     },
     ResumeCheckpointMismatch,
     ExportPolicyConflict,
+    SecurityDenied {
+        action: SensitiveActionKind,
+        reason: AuthorizationDeniedReason,
+    },
     Backend(String),
 }
 
@@ -283,9 +289,17 @@ impl Display for SftRuntimeError {
             Self::ExportPolicyConflict => {
                 write!(f, "merged exports are only valid for adapter-first execution")
             }
+            Self::SecurityDenied { action, reason } => {
+                write!(f, "runtime security denied {:?}: {:?}", action, reason)
+            }
             Self::Backend(message) => write!(f, "{message}"),
         }
     }
 }
 
 impl Error for SftRuntimeError {}
+
+#[derive(Debug, Clone)]
+pub struct SftRuntimeSecurity {
+    pub snapshot: RuntimeSecuritySnapshot,
+}

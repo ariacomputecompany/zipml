@@ -1,9 +1,11 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
-    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord,
+    authorize_runtime_request, ArtifactLineageRecord, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord, CheckpointRecord,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
-    RoleAssignment, RoleKind, TrainingJob, WorkloadKind,
+    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
+    SensitiveActionKind, TrainingJob, WorkloadKind,
 };
 
 use crate::backend::{
@@ -16,7 +18,7 @@ use crate::dataset::{
 };
 use crate::types::{
     ExportArtifact, LearnerCheckpoint, LearnerUpdateMode, MicroBatchSlice, RuntimeIdentity,
-    RuntimeMetrics, SftRunReport, SftRuntimeConfig, SftRuntimeError,
+    RuntimeMetrics, SftRunReport, SftRuntimeConfig, SftRuntimeError, SftRuntimeSecurity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub struct SftLearnerRuntime<B> {
     checkpoints: Vec<LearnerCheckpoint>,
     exports: Vec<ExportArtifact>,
     metrics: RuntimeMetrics,
+    security: SftRuntimeSecurity,
+    security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
@@ -45,11 +49,13 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         config: SftRuntimeConfig,
         backend: B,
         dataset_assignments: Vec<DatasetShardAssignment>,
+        security: SftRuntimeSecurity,
     ) -> Result<Self, SftRuntimeError> {
-        validate_runtime_inputs(&job, &assignment, config)?;
+        validate_runtime_inputs(&job, &assignment, config, &security)?;
         let update_mode = resolve_update_mode(&job)?;
         validate_provider_support(&assignment, update_mode)?;
         validate_dataset_binding(&job, &assignment)?;
+        validate_dataset_security(&job, &assignment, &dataset_assignments, &security)?;
 
         let dataset_cursor = DatasetCursor::new(dataset_assignments)?;
         let initial_cursor = dataset_cursor.snapshot();
@@ -69,6 +75,8 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             checkpoints: Vec::new(),
             exports: Vec::new(),
             metrics: RuntimeMetrics::default(),
+            security,
+            security_audits: Vec::new(),
         })
     }
 
@@ -80,10 +88,11 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         shards: Vec<DatasetShard>,
         leases: Vec<DatasetShardLeaseRecord>,
         cursors: Vec<DatasetProgressCursorRecord>,
+        security: SftRuntimeSecurity,
     ) -> Result<Self, SftRuntimeError> {
         let dataset_assignments =
             derive_assignments_from_persisted_state(&assignment, &shards, &leases, &cursors)?;
-        Self::new(job, assignment, config, backend, dataset_assignments)
+        Self::new(job, assignment, config, backend, dataset_assignments, security)
     }
 
     pub fn run_to_completion(&mut self) -> Result<SftRunReport, SftRuntimeError> {
@@ -149,6 +158,11 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
 
             if self.should_checkpoint() {
                 let checkpoint = self.build_checkpoint(backend_state_reference)?;
+                self.authorize(
+                    SensitiveActionKind::WriteArtifact,
+                    Some(SecuredResourceKind::Checkpoint),
+                    Some(checkpoint.record.checkpoint_id.clone()),
+                )?;
                 self.backend
                     .write_checkpoint(self.session.as_ref().expect("session"), &checkpoint)?;
                 self.metrics.checkpoints_emitted += 1;
@@ -166,6 +180,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             checkpoints: self.checkpoints.clone(),
             exports: self.exports.clone(),
             final_cursor: self.dataset_cursor.snapshot(),
+            security_audits: self.security_audits.clone(),
         })
     }
 
@@ -197,8 +212,13 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             samples_per_window: samples_per_window(&self.identity.job),
         };
         let session = self.backend.start_session(&request)?;
-        if let Some(checkpoint) = self.checkpoints.last() {
-            self.backend.restore_checkpoint(&session, checkpoint)?;
+        if let Some(checkpoint) = self.checkpoints.last().cloned() {
+            self.authorize(
+                SensitiveActionKind::ReadArtifact,
+                Some(SecuredResourceKind::Checkpoint),
+                Some(checkpoint.record.checkpoint_id.clone()),
+            )?;
+            self.backend.restore_checkpoint(&session, &checkpoint)?;
         }
         self.session = Some(session);
         Ok(())
@@ -364,12 +384,67 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         self.exports.push(export);
         Ok(())
     }
+
+    fn authorize(
+        &mut self,
+        action: SensitiveActionKind,
+        resource_kind: Option<SecuredResourceKind>,
+        resource_id: Option<String>,
+    ) -> Result<(), SftRuntimeError> {
+        let request = AuthorizationRequest {
+            request_id: format!(
+                "{}-{:?}-{}",
+                self.identity.job.job_id,
+                action,
+                resource_id.clone().unwrap_or_else(|| "runtime".to_string())
+            ),
+            network_id: self.identity.assignment.network_id.clone(),
+            principal_device_id: Some(self.identity.assignment.device_id.clone()),
+            principal_user_id: None,
+            action,
+            role: Some(self.identity.assignment.role),
+            workload_kind: Some(self.identity.job.workload_kind),
+            resource_kind,
+            resource_id,
+            target_device_id: None,
+        };
+        let decision = authorize_runtime_request(&self.security.snapshot, &request);
+        self.security_audits.push(SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action,
+            status: decision.status,
+            principal_device_id: request.principal_device_id.clone(),
+            principal_user_id: None,
+            role: request.role,
+            workload_kind: request.workload_kind,
+            resource_kind: request.resource_kind,
+            resource_id: request.resource_id.clone(),
+            target_device_id: None,
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339()?,
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
+        });
+        match decision.status {
+            AuthorizationStatus::Allowed => Ok(()),
+            AuthorizationStatus::Denied => Err(SftRuntimeError::SecurityDenied {
+                action,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+            }),
+        }
+    }
 }
 
 fn validate_runtime_inputs(
     job: &TrainingJob,
     assignment: &RoleAssignment,
     config: SftRuntimeConfig,
+    security: &SftRuntimeSecurity,
 ) -> Result<(), SftRuntimeError> {
     if !matches!(
         job.workload_kind,
@@ -400,6 +475,30 @@ fn validate_runtime_inputs(
             target_global_batch_size: job.target_global_batch_size,
             target_micro_batch_size: job.target_micro_batch_size,
             gradient_accumulation_steps: job.gradient_accumulation_steps,
+        });
+    }
+
+    let decision = authorize_runtime_request(
+        &security.snapshot,
+        &AuthorizationRequest {
+            request_id: format!("{}-claim-role", job.job_id),
+            network_id: assignment.network_id.clone(),
+            principal_device_id: Some(assignment.device_id.clone()),
+            principal_user_id: None,
+            action: SensitiveActionKind::ClaimRole,
+            role: Some(assignment.role),
+            workload_kind: Some(job.workload_kind),
+            resource_kind: None,
+            resource_id: None,
+            target_device_id: None,
+        },
+    );
+    if decision.status == AuthorizationStatus::Denied {
+        return Err(SftRuntimeError::SecurityDenied {
+            action: SensitiveActionKind::ClaimRole,
+            reason: decision
+                .denied_reason
+                .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
         });
     }
 
@@ -475,6 +574,43 @@ fn validate_dataset_binding(
     let active_segment_ids = &assignment.active_segment.dataset_shard_ids;
     if !active_segment_ids.is_empty() && active_segment_ids != &job.dataset_shard_ids {
         return Err(SftRuntimeError::AssignmentDatasetMismatch);
+    }
+    Ok(())
+}
+
+fn validate_dataset_security(
+    job: &TrainingJob,
+    assignment: &RoleAssignment,
+    dataset_assignments: &[DatasetShardAssignment],
+    security: &SftRuntimeSecurity,
+) -> Result<(), SftRuntimeError> {
+    for shard_assignment in dataset_assignments {
+        let decision = authorize_runtime_request(
+            &security.snapshot,
+            &AuthorizationRequest {
+                request_id: format!(
+                    "{}-dataset-{}",
+                    job.job_id, shard_assignment.shard.dataset_shard_id
+                ),
+                network_id: assignment.network_id.clone(),
+                principal_device_id: Some(assignment.device_id.clone()),
+                principal_user_id: None,
+                action: SensitiveActionKind::ReadDatasetShard,
+                role: Some(assignment.role),
+                workload_kind: Some(job.workload_kind),
+                resource_kind: Some(SecuredResourceKind::DatasetShard),
+                resource_id: Some(shard_assignment.shard.dataset_shard_id.clone()),
+                target_device_id: None,
+            },
+        );
+        if decision.status == AuthorizationStatus::Denied {
+            return Err(SftRuntimeError::SecurityDenied {
+                action: SensitiveActionKind::ReadDatasetShard,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::DatasetAccessDenied),
+            });
+        }
     }
     Ok(())
 }

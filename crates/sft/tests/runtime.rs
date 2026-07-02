@@ -2,14 +2,16 @@ use zipml_sft::{
     BackendMicroBatchResult, BackendSession, BackendStartRequest, BackendUpdateResult,
     CheckpointCadence, DatasetShardAssignment, ExportArtifact, ExportPolicy, LearnerCheckpoint,
     LocalTrainerBackend, MicroBatchSlice, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeError,
+    SftRuntimeSecurity,
 };
 use zipml_shared::{
-    AdapterVersion, ArtifactShard, BackendContractDescriptor, DatasetProgressCursorRecord,
-    DatasetShard, DatasetShardLeaseRecord, DatasetShardState, DataCursorKind, DataLeaseState,
-    DataRequeueReason, ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan,
-    ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass, RoleAssignment,
-    RoleGroup, RoleKind, RuntimeMode, TrainingJob, TransportCapabilityTier, WorkSegment,
-    WorkloadKind,
+    AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DatasetShardState,
+    DataCursorKind, DataLeaseState, DataRequeueReason, ExecutionGroupMember,
+    ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind,
+    ProviderCompatibilityClass, RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord,
+    RuntimeMode, RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier, WorkerTrustRecord,
+    WorkSegment, WorkloadKind,
 };
 
 #[derive(Default)]
@@ -239,6 +241,7 @@ fn persisted_bindings_resume_from_cursor_offset() {
             updated_at: "2026-07-01T00:10:05Z".to_string(),
             completed_at: None,
         }],
+        runtime_security(WorkloadKind::AdapterSft),
     )
     .expect("persisted runtime");
 
@@ -277,6 +280,7 @@ fn persisted_bindings_reject_foreign_lease_owner() {
             updated_at: "2026-07-01T00:10:00Z".to_string(),
         }],
         Vec::new(),
+        runtime_security(WorkloadKind::AdapterSft),
     ) {
         Ok(_) => panic!("foreign lease should be rejected"),
         Err(error) => error,
@@ -334,6 +338,7 @@ fn persisted_bindings_reject_duplicate_delivery_requeue_state() {
             updated_at: "2026-07-01T00:10:05Z".to_string(),
             completed_at: None,
         }],
+        runtime_security(WorkloadKind::AdapterSft),
     ) {
         Ok(_) => panic!("duplicate-delivery requeue state should fail"),
         Err(error) => error,
@@ -342,6 +347,38 @@ fn persisted_bindings_reject_duplicate_delivery_requeue_state() {
     assert!(matches!(
         error,
         SftRuntimeError::InvalidDatasetLeaseState { .. }
+    ));
+}
+
+#[test]
+fn runtime_rejects_dataset_without_security_grant() {
+    let backend = RecordingBackend::default();
+    let (job, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, None, None);
+    let mut security = runtime_security(WorkloadKind::AdapterSft);
+    security.snapshot.artifact_policies.clear();
+
+    let error = match SftLearnerRuntime::new(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![DatasetShardAssignment {
+            shard: dataset_shard("dataset-a", 12),
+            start_sample: 0,
+            end_sample_exclusive: 12,
+        }],
+        security,
+    ) {
+        Ok(_) => panic!("dataset access should deny without grant"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        SftRuntimeError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::ReadDatasetShard,
+            ..
+        }
     ));
 }
 
@@ -359,7 +396,14 @@ fn build_runtime(
         end_sample_exclusive: sample_count,
     }];
 
-    SftLearnerRuntime::new(job, assignment, config, backend, dataset_assignments)
+    SftLearnerRuntime::new(
+        job,
+        assignment,
+        config,
+        backend,
+        dataset_assignments,
+        runtime_security(workload_kind),
+    )
 }
 
 fn runtime_identity(
@@ -508,5 +552,100 @@ fn dataset_shard(dataset_shard_id: &str, sample_count: u64) -> DatasetShard {
         content_hash: "hash".to_string(),
         storage_uri: format!("s3://{dataset_shard_id}"),
         created_at: "2026-07-01T00:00:00Z".to_string(),
+    }
+}
+
+fn runtime_security(workload_kind: WorkloadKind) -> SftRuntimeSecurity {
+    let workload_label = match workload_kind {
+        WorkloadKind::Sft => "sft",
+        WorkloadKind::AdapterSft => "adapter_sft",
+        _ => unreachable!(),
+    };
+    SftRuntimeSecurity {
+        snapshot: RuntimeSecuritySnapshot {
+            worker_trust: Some(WorkerTrustRecord {
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                pool_id: Some("pool-a".to_string()),
+                trust_tier: "privileged".to_string(),
+                attestation_mode: "signed_heartbeat".to_string(),
+                allow_public_peering: false,
+                allow_untrusted_artifact_write: true,
+                allowed_roles: vec!["learner".to_string()],
+                allowed_workloads: vec![workload_label.to_string()],
+                verified_at: "2026-07-01T00:00:00Z".to_string(),
+                expires_at: None,
+            }),
+            role_policies: vec![RolePermissionPolicyRecord {
+                rule_id: "learner-security".to_string(),
+                network_id: "net-1".to_string(),
+                role: "learner".to_string(),
+                allowed_capabilities: vec![
+                    "claim_role".to_string(),
+                    "read_dataset".to_string(),
+                    "read_artifact".to_string(),
+                    "write_artifact".to_string(),
+                ],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: vec![workload_label.to_string()],
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            }],
+            artifact_policies: vec![
+                ArtifactAccessPolicyRecord {
+                    policy_id: "dataset-a-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "dataset_shard".to_string(),
+                    resource_id: "dataset-a".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                ArtifactAccessPolicyRecord {
+                    policy_id: "ckpt-1-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "checkpoint".to_string(),
+                    resource_id: "job-1-ckpt-000001".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                ArtifactAccessPolicyRecord {
+                    policy_id: "ckpt-2-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "checkpoint".to_string(),
+                    resource_id: "job-1-ckpt-000002".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                ArtifactAccessPolicyRecord {
+                    policy_id: "ckpt-3-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "checkpoint".to_string(),
+                    resource_id: "job-1-ckpt-000003".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+            ],
+            peer_policies: Vec::new(),
+        },
     }
 }

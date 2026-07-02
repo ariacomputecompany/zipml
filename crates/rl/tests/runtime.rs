@@ -6,17 +6,18 @@ use zipml_rl::{
     RlTrainerBackend,
 };
 use zipml_shared::{
-    ArtifactShard, BackendContractDescriptor, ExecutionGroupMember, ExecutionIslandClass,
-    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass,
-    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
-    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
-    ReplayTraceState, ResumeMode, ResumePlan, RlActorStatus, RlActorVersionState,
-    RlLearnWorkloadContract, RlLearnerPolicyMode, RlPolicyPublicationRecord, RlPolicyVersion,
-    RlProvenanceBinding, RoleAssignment, RoleGroup, RoleKind, RuntimeMode, StaleWorkAction,
-    StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier, WorkSegment, WorkloadKind,
-    CheckpointFallbackPlan, CheckpointFallbackReason, DeviceStatusUpdate, FailoverDecision,
-    PausePlan,
+    ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor, ExecutionGroupMember,
+    ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind,
+    ProviderCompatibilityClass, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
+    RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
+    RegroupStrategy, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode, ResumePlan, RlActorStatus,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerPolicyMode,
+    RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding, RoleAssignment, RoleGroup,
+    RoleKind, RolePermissionPolicyRecord, RuntimeMode, RuntimeSecuritySnapshot,
+    StaleWorkAction, StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier,
+    WorkerTrustRecord, WorkSegment, WorkloadKind, CheckpointFallbackPlan,
+    CheckpointFallbackReason, DeviceStatusUpdate, FailoverDecision, PausePlan,
 };
 
 #[derive(Default)]
@@ -417,6 +418,7 @@ fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
                 policy: sample_policy_version(11),
             }],
             observed_at: "2026-07-01T00:04:00Z".to_string(),
+            security: runtime_security(),
         },
         RlRuntimeConfig::default(),
         backend,
@@ -490,6 +492,7 @@ fn rl_runtime_rejects_corrupt_persisted_replay_state() {
                 },
             ],
             observed_at: "2026-07-01T00:04:00Z".to_string(),
+            security: runtime_security(),
         },
         RlRuntimeConfig::default(),
         backend,
@@ -499,6 +502,106 @@ fn rl_runtime_rejects_corrupt_persisted_replay_state() {
     };
 
     assert!(matches!(error, RlRuntimeError::ReplayIndexNotReady { .. }));
+}
+
+#[test]
+fn rl_runtime_rejects_replay_without_security_grant() {
+    let backend = RecordingBackend::default();
+    let learner_policy = sample_policy_version(11);
+    let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
+    let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+    let job = TrainingJob {
+        job_id: "job-rl-1".to_string(),
+        network_id: "net-1".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        status: "queued".to_string(),
+        model_version_id: "model-v1".to_string(),
+        adapter_version_id: Some("adapter-v1".to_string()),
+        dataset_shard_ids: Vec::new(),
+        replay_trace_ids: vec![replay_a.replay_trace_id.clone(), replay_b.replay_trace_id.clone()],
+        required_roles: vec![RoleKind::Learner],
+        target_global_batch_size: 16,
+        target_micro_batch_size: 4,
+        gradient_accumulation_steps: 4,
+        max_steps: None,
+        max_samples: None,
+        created_at: "2026-07-01T00:00:00Z".to_string(),
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    };
+    let contract = RlLearnWorkloadContract {
+        job_id: job.job_id.clone(),
+        workload_kind: WorkloadKind::RlLearn,
+        policy_mode: RlLearnerPolicyMode::Async,
+        learner_policy,
+        target_policy_sequence: 12,
+        replay_filter: zipml_shared::RlReplayFilterPolicy {
+            max_policy_lag: 2,
+            max_trace_age_seconds: Some(300),
+            reject_future_policy: true,
+            require_reference_model_match: true,
+            require_reward_model_match: true,
+            require_verifier_model_match: true,
+            reject_unhealthy_actors: true,
+        },
+        provenance: RlProvenanceBinding {
+            expected_reference_model_version_id: Some("reference-v1".to_string()),
+            expected_reward_model_version_id: Some("reward-v1".to_string()),
+            expected_verifier_model_version_id: Some("verifier-v1".to_string()),
+        },
+        publication: zipml_shared::RlPublicationPolicy::default(),
+        recovery: zipml_shared::RlRecoveryPolicy::default(),
+    };
+    let assignment = learner_assignment(
+        ExecutionProviderKind::Metal,
+        job.replay_trace_ids.clone(),
+        job.workload_kind,
+        job.job_id.clone(),
+        job.network_id.clone(),
+    );
+    let mut security = runtime_security();
+    security.artifact_policies.clear();
+
+    let error = match RlLearnerRuntime::new(
+        RlRuntimeSeed {
+            job,
+            assignment,
+            contract,
+            replay_catalog: vec![replay_a.clone(), replay_b.clone()],
+            replay_candidates: vec![
+                zipml_shared::RlReplayCandidate {
+                    replay_trace: replay_a,
+                    actor_policy: sample_policy_version(11),
+                    actor_status: RlActorStatus::Healthy,
+                    trace_age_seconds: Some(30),
+                },
+                zipml_shared::RlReplayCandidate {
+                    replay_trace: replay_b,
+                    actor_policy: sample_policy_version(11),
+                    actor_status: RlActorStatus::Healthy,
+                    trace_age_seconds: Some(40),
+                },
+            ],
+            actor_states: vec![RlActorVersionState {
+                device_id: "device-actor-1".to_string(),
+                status: RlActorStatus::Healthy,
+                policy: sample_policy_version(11),
+            }],
+            security,
+        },
+        RlRuntimeConfig::default(),
+        backend,
+    ) {
+        Ok(_) => panic!("replay access should deny without grant"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        RlRuntimeError::SecurityDenied {
+            action: zipml_shared::SensitiveActionKind::ReadReplayTrace,
+            ..
+        }
+    ));
 }
 
 fn build_runtime(
@@ -612,6 +715,7 @@ fn build_runtime_with_replay_sequences(
             replay_catalog: vec![replay_a, replay_b],
             replay_candidates,
             actor_states,
+            security: runtime_security(),
         },
         RlRuntimeConfig::default(),
         backend,
@@ -653,6 +757,7 @@ fn build_runtime_from_persisted_state(
                 policy: sample_policy_version(11),
             }],
             observed_at: "2026-07-01T00:04:00Z".to_string(),
+            security: runtime_security(),
         },
         RlRuntimeConfig::default(),
         backend,
@@ -947,5 +1052,93 @@ fn learner_failover_decision(
             last_error: None,
         }],
         reason: "learner runtime failover".to_string(),
+    }
+}
+
+fn runtime_security() -> RuntimeSecuritySnapshot {
+    RuntimeSecuritySnapshot {
+        worker_trust: Some(WorkerTrustRecord {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            pool_id: Some("pool-a".to_string()),
+            trust_tier: "privileged".to_string(),
+            attestation_mode: "signed_heartbeat".to_string(),
+            allow_public_peering: false,
+            allow_untrusted_artifact_write: true,
+            allowed_roles: vec!["learner".to_string()],
+            allowed_workloads: vec!["rl_learn".to_string()],
+            verified_at: "2026-07-01T00:00:00Z".to_string(),
+            expires_at: None,
+        }),
+        role_policies: vec![RolePermissionPolicyRecord {
+            rule_id: "rl-learner-security".to_string(),
+            network_id: "net-1".to_string(),
+            role: "learner".to_string(),
+            allowed_capabilities: vec![
+                "claim_role".to_string(),
+                "read_replay".to_string(),
+                "read_artifact".to_string(),
+                "write_artifact".to_string(),
+            ],
+            required_trust_tier: "standard".to_string(),
+            allowed_workloads: vec!["rl_learn".to_string()],
+            allow_cross_pool_claims: false,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        }],
+        artifact_policies: vec![
+            ArtifactAccessPolicyRecord {
+                policy_id: "replay-a-read".to_string(),
+                network_id: "net-1".to_string(),
+                resource_kind: "replay_trace".to_string(),
+                resource_id: "replay-a".to_string(),
+                access_mode: "read".to_string(),
+                allowed_roles: vec!["learner".to_string()],
+                allowed_device_ids: vec!["device-1".to_string()],
+                allowed_job_ids: Vec::new(),
+                require_same_network: true,
+                require_trusted_worker: true,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            },
+            ArtifactAccessPolicyRecord {
+                policy_id: "replay-b-read".to_string(),
+                network_id: "net-1".to_string(),
+                resource_kind: "replay_trace".to_string(),
+                resource_id: "replay-b".to_string(),
+                access_mode: "read".to_string(),
+                allowed_roles: vec!["learner".to_string()],
+                allowed_device_ids: vec!["device-1".to_string()],
+                allowed_job_ids: Vec::new(),
+                require_same_network: true,
+                require_trusted_worker: true,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            },
+            ArtifactAccessPolicyRecord {
+                policy_id: "rl-ckpt-513-read".to_string(),
+                network_id: "net-1".to_string(),
+                resource_kind: "checkpoint".to_string(),
+                resource_id: "job-rl-1-rl-ckpt-000513".to_string(),
+                access_mode: "read".to_string(),
+                allowed_roles: vec!["learner".to_string()],
+                allowed_device_ids: vec!["device-1".to_string(), "device-2".to_string()],
+                allowed_job_ids: Vec::new(),
+                require_same_network: true,
+                require_trusted_worker: true,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            },
+            ArtifactAccessPolicyRecord {
+                policy_id: "rl-ckpt-514-read".to_string(),
+                network_id: "net-1".to_string(),
+                resource_kind: "checkpoint".to_string(),
+                resource_id: "job-rl-1-rl-ckpt-000514".to_string(),
+                access_mode: "read".to_string(),
+                allowed_roles: vec!["learner".to_string()],
+                allowed_device_ids: vec!["device-1".to_string(), "device-2".to_string()],
+                allowed_job_ids: Vec::new(),
+                require_same_network: true,
+                require_trusted_worker: true,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            },
+        ],
+        peer_policies: Vec::new(),
     }
 }

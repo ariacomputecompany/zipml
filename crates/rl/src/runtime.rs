@@ -3,13 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
-    evaluate_rl_replay_candidate, recover_rl_learner_update, summarize_rl_actor_version_skew,
-    CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord, ReplayIntegrityStatus,
-    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode,
-    RlActorStatus, RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
-    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
-    RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind,
-    WorkloadKind,
+    authorize_runtime_request, evaluate_rl_replay_candidate, recover_rl_learner_update,
+    summarize_rl_actor_version_skew, AuthorizationDeniedReason, AuthorizationRequest,
+    AuthorizationStatus, CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord,
+    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    ReplayTraceState, ResumeMode, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
+    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot,
+    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
+    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
+    SensitiveActionKind, WorkloadKind,
 };
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
@@ -25,6 +27,7 @@ pub struct RlLearnerRuntime<B> {
     replay_catalog: BTreeMap<String, ReplayTrace>,
     replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
     actor_states: Vec<RlActorVersionState>,
+    security: zipml_shared::RuntimeSecuritySnapshot,
     backend: B,
     session: Option<BackendSession>,
     active_update: Option<RlLearnerUpdateState>,
@@ -35,6 +38,7 @@ pub struct RlLearnerRuntime<B> {
     publication: Option<RlPolicyPublicationRecord>,
     blocked_reason: Option<RlLearnerBlockedReason>,
     metrics: RlRuntimeMetrics,
+    security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
@@ -61,6 +65,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             replay_catalog,
             replay_candidates: seed.replay_candidates,
             actor_states: seed.actor_states,
+            security: seed.security,
             backend,
             session: None,
             active_update: None,
@@ -71,6 +76,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             publication: None,
             blocked_reason: None,
             metrics: RlRuntimeMetrics::default(),
+            security_audits: Vec::new(),
         })
     }
 
@@ -244,6 +250,11 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             &previous_device_id,
             &replacement_device_id,
         );
+        if let Some(trust) = self.security.worker_trust.as_mut() {
+            if trust.device_id == previous_device_id {
+                trust.device_id = replacement_device_id.clone();
+            }
+        }
 
         self.session = None;
         self.blocked_reason = None;
@@ -368,6 +379,12 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
         state.phase = RlLearnerUpdatePhase::CommitPending;
 
         let checkpoint = self.build_checkpoint(&state, &update_result.backend_state_reference)?;
+        self.authorize(
+            SensitiveActionKind::WriteArtifact,
+            Some(SecuredResourceKind::Checkpoint),
+            Some(checkpoint.record.checkpoint_id.clone()),
+        )?;
+        let session = self.session.as_ref().expect("session ensured");
         if let Err(error) = self.backend.write_checkpoint(session, &checkpoint) {
             let message = error.to_string();
             state.phase = RlLearnerUpdatePhase::Interrupted;
@@ -436,8 +453,13 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             identity: self.identity.clone(),
             config: self.config,
         })?;
-        if let Some(checkpoint) = self.checkpoint.as_ref() {
-            self.backend.restore_checkpoint(&session, checkpoint)?;
+        if let Some(checkpoint) = self.checkpoint.clone() {
+            self.authorize(
+                SensitiveActionKind::ReadArtifact,
+                Some(SecuredResourceKind::Checkpoint),
+                Some(checkpoint.record.checkpoint_id.clone()),
+            )?;
+            self.backend.restore_checkpoint(&session, &checkpoint)?;
         }
         self.session = Some(session);
         Ok(())
@@ -591,6 +613,61 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             commit: self.commit.clone(),
             publication: self.publication.clone(),
             metrics: self.metrics.clone(),
+            security_audits: self.security_audits.clone(),
+        }
+    }
+
+    fn authorize(
+        &mut self,
+        action: SensitiveActionKind,
+        resource_kind: Option<SecuredResourceKind>,
+        resource_id: Option<String>,
+    ) -> Result<(), RlRuntimeError> {
+        let request = AuthorizationRequest {
+            request_id: format!(
+                "{}-{:?}-{}",
+                self.identity.job.job_id,
+                action,
+                resource_id.clone().unwrap_or_else(|| "runtime".to_string())
+            ),
+            network_id: self.identity.assignment.network_id.clone(),
+            principal_device_id: Some(self.identity.assignment.device_id.clone()),
+            principal_user_id: None,
+            action,
+            role: Some(self.identity.assignment.role),
+            workload_kind: Some(self.identity.job.workload_kind),
+            resource_kind,
+            resource_id,
+            target_device_id: None,
+        };
+        let decision = authorize_runtime_request(&self.security, &request);
+        self.security_audits.push(SensitiveActionAuditEvent {
+            audit_id: format!("audit-{}", request.request_id),
+            network_id: request.network_id.clone(),
+            action,
+            status: decision.status,
+            principal_device_id: request.principal_device_id.clone(),
+            principal_user_id: None,
+            role: request.role,
+            workload_kind: request.workload_kind,
+            resource_kind: request.resource_kind,
+            resource_id: request.resource_id.clone(),
+            target_device_id: None,
+            policy_ids: decision.policy_ids.clone(),
+            occurred_at: now_rfc3339()?,
+            detail: decision
+                .denied_reason
+                .map(|reason| format!("{reason:?}"))
+                .or_else(|| Some("allowed".to_string())),
+        });
+        match decision.status {
+            AuthorizationStatus::Allowed => Ok(()),
+            AuthorizationStatus::Denied => Err(RlRuntimeError::SecurityDenied {
+                action,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+            }),
         }
     }
 }
@@ -607,6 +684,29 @@ fn validate_runtime_inputs(seed: &RlRuntimeSeed, config: RlRuntimeConfig) -> Res
     }
     if seed.contract.job_id != seed.job.job_id {
         return Err(RlRuntimeError::ContractJobMismatch);
+    }
+    let claim_decision = authorize_runtime_request(
+        &seed.security,
+        &AuthorizationRequest {
+            request_id: format!("{}-claim-role", seed.job.job_id),
+            network_id: seed.assignment.network_id.clone(),
+            principal_device_id: Some(seed.assignment.device_id.clone()),
+            principal_user_id: None,
+            action: SensitiveActionKind::ClaimRole,
+            role: Some(seed.assignment.role),
+            workload_kind: Some(seed.job.workload_kind),
+            resource_kind: None,
+            resource_id: None,
+            target_device_id: None,
+        },
+    );
+    if claim_decision.status == AuthorizationStatus::Denied {
+        return Err(RlRuntimeError::SecurityDenied {
+            action: SensitiveActionKind::ClaimRole,
+            reason: claim_decision
+                .denied_reason
+                .unwrap_or(AuthorizationDeniedReason::CapabilityMissing),
+        });
     }
     validate_replay_bindings(seed)?;
     validate_provider_support(&seed.assignment)?;
@@ -695,6 +795,7 @@ fn derive_runtime_seed_from_persisted_replay_state(
         replay_catalog,
         replay_candidates,
         actor_states: seed.actor_states,
+        security: seed.security,
     })
 }
 
@@ -726,6 +827,31 @@ fn validate_replay_bindings(seed: &RlRuntimeSeed) -> Result<(), RlRuntimeError> 
     }
     if catalog_replays != candidate_replays {
         return Err(RlRuntimeError::AssignmentReplayMismatch);
+    }
+    for replay_trace_id in &candidate_replays {
+        let decision = authorize_runtime_request(
+            &seed.security,
+            &AuthorizationRequest {
+                request_id: format!("{}-replay-{}", seed.job.job_id, replay_trace_id),
+                network_id: seed.assignment.network_id.clone(),
+                principal_device_id: Some(seed.assignment.device_id.clone()),
+                principal_user_id: None,
+                action: SensitiveActionKind::ReadReplayTrace,
+                role: Some(seed.assignment.role),
+                workload_kind: Some(seed.job.workload_kind),
+                resource_kind: Some(SecuredResourceKind::ReplayTrace),
+                resource_id: Some(replay_trace_id.clone()),
+                target_device_id: None,
+            },
+        );
+        if decision.status == AuthorizationStatus::Denied {
+            return Err(RlRuntimeError::SecurityDenied {
+                action: SensitiveActionKind::ReadReplayTrace,
+                reason: decision
+                    .denied_reason
+                    .unwrap_or(AuthorizationDeniedReason::ReplayAccessDenied),
+            });
+        }
     }
     Ok(())
 }

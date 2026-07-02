@@ -18,8 +18,8 @@
 
 ## Engineer 15
 
-- extend role permission and capability verification into runtime lease, worker, and session admission paths
-- extend artifact access policy enforcement into runtime artifact transfer, restore, and writer paths
-- extend replay and dataset access controls into runtime lease, cursor, and replay execution paths
+- extend role permission and capability verification into rollout, environment, and preference runtime admission paths
+- extend artifact access policy enforcement into artifact transfer, restore, and non-learner runtime artifact paths
+- extend replay and dataset access controls into rollout, environment, and preference runtime execution paths
 - extend peer allow/block enforcement into runtime connectivity orchestration and transport admission
-- extend sensitive action audit logging across runtime artifact, dataset/replay, and connectivity flows
+- extend sensitive action audit logging across rollout, environment, preference, artifact, and connectivity flows

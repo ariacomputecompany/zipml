@@ -3,11 +3,12 @@ use std::fmt::{Display, Formatter};
 use std::collections::BTreeMap;
 
 use zipml_shared::{
-    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace,
-    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode, RlActorVersionState,
-    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
-    RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
-    RoleKind, TrainingJob, WorkloadKind,
+    AuthorizationDeniedReason, CheckpointPublicationRecord, PersistedCheckpointRecord,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
+    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdateState,
+    RlPolicyPublicationRecord, RoleAssignment, RoleKind, RuntimeSecuritySnapshot,
+    SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub struct RlRuntimeSeed {
     pub replay_catalog: Vec<ReplayTrace>,
     pub replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
     pub actor_states: Vec<RlActorVersionState>,
+    pub security: RuntimeSecuritySnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,7 @@ pub struct RlPersistedReplaySeed {
     pub replay_actor_bindings: BTreeMap<String, RlActorVersionState>,
     pub actor_states: Vec<RlActorVersionState>,
     pub observed_at: String,
+    pub security: RuntimeSecuritySnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +113,7 @@ pub struct RlUpdateReport {
     pub commit: Option<RlLearnerCommitRecord>,
     pub publication: Option<RlPolicyPublicationRecord>,
     pub metrics: RlRuntimeMetrics,
+    pub security_audits: Vec<SensitiveActionAuditEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +138,10 @@ pub enum RlRuntimeError {
     MissingReplacementDevice { role: RoleKind },
     MissingRecoveryCheckpoint,
     UnsupportedResumeMode { role: RoleKind, resume_mode: ResumeMode },
+    SecurityDenied {
+        action: SensitiveActionKind,
+        reason: AuthorizationDeniedReason,
+    },
     Backend(String),
 }
 
@@ -194,6 +202,9 @@ impl Display for RlRuntimeError {
                 f,
                 "unsupported resume mode {resume_mode:?} for rl failover role {role:?}"
             ),
+            Self::SecurityDenied { action, reason } => {
+                write!(f, "runtime security denied {:?}: {:?}", action, reason)
+            }
             Self::Backend(message) => write!(f, "{message}"),
         }
     }
