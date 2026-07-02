@@ -1,4 +1,5 @@
-pub const MIGRATIONS: &[&str] = &[r#"
+pub const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL
@@ -369,4 +370,136 @@ CREATE TABLE IF NOT EXISTS control_plane_events (
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-"#];
+"#,
+    r#"
+CREATE TABLE IF NOT EXISTS dataset_shard_leases (
+    lease_id TEXT PRIMARY KEY,
+    dataset_shard_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    owner_device_id TEXT NOT NULL,
+    owner_role TEXT NOT NULL,
+    state TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    cursor_id TEXT,
+    lease_expires_at TEXT,
+    last_heartbeat_at TEXT,
+    requeue_reason TEXT,
+    requeue_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(dataset_shard_id) REFERENCES dataset_shards(dataset_shard_id),
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(owner_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS dataset_progress_cursors (
+    cursor_id TEXT PRIMARY KEY,
+    dataset_shard_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    owner_device_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    cursor_kind TEXT NOT NULL,
+    next_sample_offset INTEGER NOT NULL,
+    consumed_samples INTEGER NOT NULL,
+    consumed_bytes INTEGER NOT NULL,
+    completed_epochs INTEGER NOT NULL,
+    last_sample_key TEXT,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    FOREIGN KEY(dataset_shard_id) REFERENCES dataset_shards(dataset_shard_id),
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(session_id) REFERENCES work_sessions(session_id),
+    FOREIGN KEY(owner_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS dataset_cache_entries (
+    cache_entry_id TEXT PRIMARY KEY,
+    dataset_shard_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cache_key TEXT,
+    local_path TEXT,
+    bytes_cached INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(dataset_shard_id) REFERENCES dataset_shards(dataset_shard_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS replay_trace_ingestions (
+    ingestion_id TEXT PRIMARY KEY,
+    replay_trace_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    integrity_status TEXT NOT NULL,
+    sample_count INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    actor_model_version_id TEXT NOT NULL,
+    reference_model_version_id TEXT,
+    reward_model_version_id TEXT,
+    content_hash TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    indexed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(replay_trace_id) REFERENCES replay_traces(replay_trace_id),
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(actor_model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(reference_model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(reward_model_version_id) REFERENCES model_versions(model_version_id)
+);
+
+CREATE TABLE IF NOT EXISTS replay_trace_indexes (
+    index_id TEXT PRIMARY KEY,
+    replay_trace_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    integrity_status TEXT NOT NULL,
+    actor_model_version_id TEXT NOT NULL,
+    reference_model_version_id TEXT,
+    reward_model_version_id TEXT,
+    sample_count INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(replay_trace_id) REFERENCES replay_traces(replay_trace_id),
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id),
+    FOREIGN KEY(actor_model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(reference_model_version_id) REFERENCES model_versions(model_version_id),
+    FOREIGN KEY(reward_model_version_id) REFERENCES model_versions(model_version_id)
+);
+
+CREATE TABLE IF NOT EXISTS replay_cache_entries (
+    cache_entry_id TEXT PRIMARY KEY,
+    replay_trace_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    network_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cache_key TEXT,
+    local_path TEXT,
+    bytes_cached INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(replay_trace_id) REFERENCES replay_traces(replay_trace_id),
+    FOREIGN KEY(device_id) REFERENCES devices(device_id),
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS replay_dedup_records (
+    dedup_id TEXT PRIMARY KEY,
+    replay_trace_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    canonical_replay_trace_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(replay_trace_id) REFERENCES replay_traces(replay_trace_id),
+    FOREIGN KEY(canonical_replay_trace_id) REFERENCES replay_traces(replay_trace_id)
+);
+"#,
+];

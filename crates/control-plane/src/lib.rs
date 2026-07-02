@@ -13,7 +13,8 @@ use zipml_shared::{
     ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
     ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
     CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DatasetShard,
-    DeviceConnectivityState, HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
+    DatasetProgressCursorRecord, DatasetShardLeaseRecord, DeviceConnectivityState,
+    HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
     JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
     NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PersistedCheckpointRecord,
     PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
@@ -21,7 +22,8 @@ use zipml_shared::{
     FailoverDecision, PausePlan, RecoveryEventRecord, RecoveryEventStatus,
     RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
     RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot, RegisterDeviceRequest,
-    RegisterDeviceResponse, RegroupStrategy, ReplayTrace, RestoreOperationRecord, ResumeMode,
+    RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord, ResumeMode,
     ResumePlan, RetentionPolicyRecord, RoleKind, SchedulerBatchMetrics, SchedulerEventRecord,
     SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
     SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, StaleWorkAction,
@@ -352,6 +354,169 @@ impl ControlPlane {
         Ok(())
     }
 
+    pub fn upsert_dataset_shard_lease(&self, lease: DatasetShardLeaseRecord) -> Result<()> {
+        self.ensure_job_exists(&lease.job_id)?;
+        self.ensure_work_session_exists(&lease.session_id)?;
+        self.ensure_device_id_exists(&lease.owner_device_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO dataset_shard_leases (
+                lease_id, dataset_shard_id, job_id, session_id, assignment_id,
+                owner_device_id, owner_role, state, lease_epoch, cursor_id,
+                lease_expires_at, last_heartbeat_at, requeue_reason, requeue_count, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(lease_id) DO UPDATE SET
+                owner_device_id = excluded.owner_device_id,
+                owner_role = excluded.owner_role,
+                state = excluded.state,
+                lease_epoch = excluded.lease_epoch,
+                cursor_id = excluded.cursor_id,
+                lease_expires_at = excluded.lease_expires_at,
+                last_heartbeat_at = excluded.last_heartbeat_at,
+                requeue_reason = excluded.requeue_reason,
+                requeue_count = excluded.requeue_count,
+                updated_at = excluded.updated_at",
+            params![
+                lease.lease_id,
+                lease.dataset_shard_id,
+                lease.job_id,
+                lease.session_id,
+                lease.assignment_id,
+                lease.owner_device_id,
+                serde_json::to_string(&lease.owner_role)?,
+                serde_json::to_string(&lease.state)?,
+                lease.lease_epoch as i64,
+                lease.cursor_id,
+                lease.lease_expires_at,
+                lease.last_heartbeat_at,
+                lease.requeue_reason
+                    .map(|value| serde_json::to_string(&value))
+                    .transpose()?,
+                lease.requeue_count as i64,
+                lease.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn dataset_shard_leases(
+        &self,
+        dataset_shard_id: &str,
+    ) -> Result<Vec<DatasetShardLeaseRecord>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT lease_id, dataset_shard_id, job_id, session_id, assignment_id,
+                    owner_device_id, owner_role, state, lease_epoch, cursor_id,
+                    lease_expires_at, last_heartbeat_at, requeue_reason, requeue_count, updated_at
+             FROM dataset_shard_leases
+             WHERE dataset_shard_id = ?1
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([dataset_shard_id], |row| {
+            Ok(DatasetShardLeaseRecord {
+                lease_id: row.get(0)?,
+                dataset_shard_id: row.get(1)?,
+                job_id: row.get(2)?,
+                session_id: row.get(3)?,
+                assignment_id: row.get(4)?,
+                owner_device_id: row.get(5)?,
+                owner_role: parse_json_column(row.get(6)?)?,
+                state: parse_json_column(row.get(7)?)?,
+                lease_epoch: row.get::<_, i64>(8)? as u32,
+                cursor_id: row.get(9)?,
+                lease_expires_at: row.get(10)?,
+                last_heartbeat_at: row.get(11)?,
+                requeue_reason: parse_json_column_opt(row.get(12)?)?,
+                requeue_count: row.get::<_, i64>(13)? as u32,
+                updated_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_dataset_progress_cursor(
+        &self,
+        cursor: DatasetProgressCursorRecord,
+    ) -> Result<()> {
+        self.ensure_job_exists(&cursor.job_id)?;
+        self.ensure_work_session_exists(&cursor.session_id)?;
+        self.ensure_device_id_exists(&cursor.owner_device_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO dataset_progress_cursors (
+                cursor_id, dataset_shard_id, job_id, session_id, assignment_id,
+                owner_device_id, state, cursor_kind, next_sample_offset, consumed_samples,
+                consumed_bytes, completed_epochs, last_sample_key, updated_at, completed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(cursor_id) DO UPDATE SET
+                owner_device_id = excluded.owner_device_id,
+                state = excluded.state,
+                cursor_kind = excluded.cursor_kind,
+                next_sample_offset = excluded.next_sample_offset,
+                consumed_samples = excluded.consumed_samples,
+                consumed_bytes = excluded.consumed_bytes,
+                completed_epochs = excluded.completed_epochs,
+                last_sample_key = excluded.last_sample_key,
+                updated_at = excluded.updated_at,
+                completed_at = excluded.completed_at",
+            params![
+                cursor.cursor_id,
+                cursor.dataset_shard_id,
+                cursor.job_id,
+                cursor.session_id,
+                cursor.assignment_id,
+                cursor.owner_device_id,
+                serde_json::to_string(&cursor.state)?,
+                serde_json::to_string(&cursor.cursor_kind)?,
+                cursor.next_sample_offset as i64,
+                cursor.consumed_samples as i64,
+                cursor.consumed_bytes as i64,
+                cursor.completed_epochs as i64,
+                cursor.last_sample_key,
+                cursor.updated_at,
+                cursor.completed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn dataset_progress_cursors(
+        &self,
+        dataset_shard_id: &str,
+    ) -> Result<Vec<DatasetProgressCursorRecord>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT cursor_id, dataset_shard_id, job_id, session_id, assignment_id,
+                    owner_device_id, state, cursor_kind, next_sample_offset, consumed_samples,
+                    consumed_bytes, completed_epochs, last_sample_key, updated_at, completed_at
+             FROM dataset_progress_cursors
+             WHERE dataset_shard_id = ?1
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([dataset_shard_id], |row| {
+            Ok(DatasetProgressCursorRecord {
+                cursor_id: row.get(0)?,
+                dataset_shard_id: row.get(1)?,
+                job_id: row.get(2)?,
+                session_id: row.get(3)?,
+                assignment_id: row.get(4)?,
+                owner_device_id: row.get(5)?,
+                state: parse_json_column(row.get(6)?)?,
+                cursor_kind: parse_json_column(row.get(7)?)?,
+                next_sample_offset: row.get::<_, i64>(8)? as u64,
+                consumed_samples: row.get::<_, i64>(9)? as u64,
+                consumed_bytes: row.get::<_, i64>(10)? as u64,
+                completed_epochs: row.get::<_, i64>(11)? as u32,
+                last_sample_key: row.get(12)?,
+                updated_at: row.get(13)?,
+                completed_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn publish_version(&self, publication: VersionPublicationRecord) -> Result<()> {
         self.ensure_network_exists(&publication.network_id)?;
         self.ensure_device_exists(&publication.network_id, &publication.published_by_device_id)?;
@@ -531,6 +696,210 @@ impl ControlPlane {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn upsert_replay_trace_ingestion(
+        &self,
+        ingestion: ReplayTraceIngestionRecord,
+    ) -> Result<()> {
+        self.ensure_job_exists(&ingestion.job_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO replay_trace_ingestions (
+                ingestion_id, replay_trace_id, job_id, state, integrity_status,
+                sample_count, token_count, actor_model_version_id, reference_model_version_id,
+                reward_model_version_id, content_hash, storage_uri, indexed_at, created_at,
+                updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(ingestion_id) DO UPDATE SET
+                state = excluded.state,
+                integrity_status = excluded.integrity_status,
+                sample_count = excluded.sample_count,
+                token_count = excluded.token_count,
+                actor_model_version_id = excluded.actor_model_version_id,
+                reference_model_version_id = excluded.reference_model_version_id,
+                reward_model_version_id = excluded.reward_model_version_id,
+                content_hash = excluded.content_hash,
+                storage_uri = excluded.storage_uri,
+                indexed_at = excluded.indexed_at,
+                updated_at = excluded.updated_at",
+            params![
+                ingestion.ingestion_id,
+                ingestion.replay_trace_id,
+                ingestion.job_id,
+                serde_json::to_string(&ingestion.state)?,
+                serde_json::to_string(&ingestion.integrity_status)?,
+                ingestion.sample_count as i64,
+                ingestion.token_count as i64,
+                ingestion.actor_model_version_id,
+                ingestion.reference_model_version_id,
+                ingestion.reward_model_version_id,
+                ingestion.content_hash,
+                ingestion.storage_uri,
+                ingestion.indexed_at,
+                ingestion.created_at,
+                ingestion.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay_trace_ingestions(
+        &self,
+        replay_trace_id: &str,
+    ) -> Result<Vec<ReplayTraceIngestionRecord>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT ingestion_id, replay_trace_id, job_id, state, integrity_status,
+                    sample_count, token_count, actor_model_version_id, reference_model_version_id,
+                    reward_model_version_id, content_hash, storage_uri, indexed_at, created_at,
+                    updated_at
+             FROM replay_trace_ingestions
+             WHERE replay_trace_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([replay_trace_id], |row| {
+            Ok(ReplayTraceIngestionRecord {
+                ingestion_id: row.get(0)?,
+                replay_trace_id: row.get(1)?,
+                job_id: row.get(2)?,
+                state: parse_json_column(row.get(3)?)?,
+                integrity_status: parse_json_column(row.get(4)?)?,
+                sample_count: row.get::<_, i64>(5)? as u64,
+                token_count: row.get::<_, i64>(6)? as u64,
+                actor_model_version_id: row.get(7)?,
+                reference_model_version_id: row.get(8)?,
+                reward_model_version_id: row.get(9)?,
+                content_hash: row.get(10)?,
+                storage_uri: row.get(11)?,
+                indexed_at: row.get(12)?,
+                created_at: row.get(13)?,
+                updated_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_replay_trace_index(&self, index: ReplayTraceIndexRecord) -> Result<()> {
+        self.ensure_job_exists(&index.job_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO replay_trace_indexes (
+                index_id, replay_trace_id, job_id, state, integrity_status,
+                actor_model_version_id, reference_model_version_id, reward_model_version_id,
+                sample_count, token_count, content_hash, dedup_key, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(index_id) DO UPDATE SET
+                state = excluded.state,
+                integrity_status = excluded.integrity_status,
+                actor_model_version_id = excluded.actor_model_version_id,
+                reference_model_version_id = excluded.reference_model_version_id,
+                reward_model_version_id = excluded.reward_model_version_id,
+                sample_count = excluded.sample_count,
+                token_count = excluded.token_count,
+                content_hash = excluded.content_hash,
+                dedup_key = excluded.dedup_key",
+            params![
+                index.index_id,
+                index.replay_trace_id,
+                index.job_id,
+                serde_json::to_string(&index.state)?,
+                serde_json::to_string(&index.integrity_status)?,
+                index.actor_model_version_id,
+                index.reference_model_version_id,
+                index.reward_model_version_id,
+                index.sample_count as i64,
+                index.token_count as i64,
+                index.content_hash,
+                index.dedup_key,
+                index.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay_trace_indexes(
+        &self,
+        replay_trace_id: &str,
+    ) -> Result<Vec<ReplayTraceIndexRecord>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT index_id, replay_trace_id, job_id, state, integrity_status,
+                    actor_model_version_id, reference_model_version_id, reward_model_version_id,
+                    sample_count, token_count, content_hash, dedup_key, created_at
+             FROM replay_trace_indexes
+             WHERE replay_trace_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([replay_trace_id], |row| {
+            Ok(ReplayTraceIndexRecord {
+                index_id: row.get(0)?,
+                replay_trace_id: row.get(1)?,
+                job_id: row.get(2)?,
+                state: parse_json_column(row.get(3)?)?,
+                integrity_status: parse_json_column(row.get(4)?)?,
+                actor_model_version_id: row.get(5)?,
+                reference_model_version_id: row.get(6)?,
+                reward_model_version_id: row.get(7)?,
+                sample_count: row.get::<_, i64>(8)? as u64,
+                token_count: row.get::<_, i64>(9)? as u64,
+                content_hash: row.get(10)?,
+                dedup_key: row.get(11)?,
+                created_at: row.get(12)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn register_replay_dedup_record(&self, record: ReplayDedupRecordRow) -> Result<()> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO replay_dedup_records (
+                dedup_id, replay_trace_id, scope, dedup_key, canonical_replay_trace_id,
+                status, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(dedup_id) DO UPDATE SET
+                scope = excluded.scope,
+                dedup_key = excluded.dedup_key,
+                canonical_replay_trace_id = excluded.canonical_replay_trace_id,
+                status = excluded.status",
+            params![
+                record.dedup_id,
+                record.replay_trace_id,
+                serde_json::to_string(&record.scope)?,
+                record.dedup_key,
+                record.canonical_replay_trace_id,
+                record.status,
+                record.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay_dedup_records(&self, replay_trace_id: &str) -> Result<Vec<ReplayDedupRecordRow>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT dedup_id, replay_trace_id, scope, dedup_key, canonical_replay_trace_id,
+                    status, created_at
+             FROM replay_dedup_records
+             WHERE replay_trace_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([replay_trace_id], |row| {
+            Ok(ReplayDedupRecordRow {
+                dedup_id: row.get(0)?,
+                replay_trace_id: row.get(1)?,
+                scope: parse_json_column(row.get(2)?)?,
+                dedup_key: row.get(3)?,
+                canonical_replay_trace_id: row.get(4)?,
+                status: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn replay_trace(&self, replay_trace_id: &str) -> Result<Option<ReplayTrace>> {

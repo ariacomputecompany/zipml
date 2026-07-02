@@ -7,14 +7,17 @@ use zipml_shared::{
     ArtifactFormat, ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
     ArtifactTierLocationRecord, ArtifactTransferDirection, ArtifactTransferSessionRecord,
     BackendContractDescriptor, CheckpointPublicationRecord, ConnectivityPath, ConnectivityStatus,
-    CreateNetworkRequest, DatasetShard, DeviceCapabilities, DeviceConnectivityState,
+    CreateNetworkRequest, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
+    DataCursorKind, DataLeaseState, DataRequeueReason, DeviceCapabilities, DeviceConnectivityState,
     DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
     ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest, IntegrityAlgorithm,
     MemoryModel, ModelVersion, NetworkConnectivity, PersistedCheckpointRecord,
     PersistedWorkSessionRecord, RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState,
-    RegisterDeviceRequest, ReplayTrace, RestoreOperationRecord, RestoreTargetKind,
-    RetentionClass, RetentionPolicyRecord, RoleKind, SchedulerEventRecord, SubmitWorkRequest,
-    Tier, TransportPolicy, WorkSchedulingPolicy, WorkloadKind,
+    RegisterDeviceRequest, ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
+    RestoreOperationRecord, RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind,
+    SchedulerEventRecord, SubmitWorkRequest, Tier, TransportPolicy, WorkSchedulingPolicy,
+    WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -346,6 +349,244 @@ fn engineer_two_flow_is_durable_and_queryable() {
             .token_count,
         65_536
     );
+}
+
+#[test]
+fn dataset_and_replay_lifecycle_records_round_trip() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-data".to_string(),
+            name: "zipml-data".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-data".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::Actor],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-data".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect("submit job");
+
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-data".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "ready".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(3),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    control_plane
+        .register_replay_trace(ReplayTrace {
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 512,
+            token_count: 65_536,
+            storage_uri: "s3://zipml/replay/trace-1".to_string(),
+            content_hash: "trace-hash".to_string(),
+            created_at: "2026-07-01T00:10:00Z".to_string(),
+        })
+        .expect("register replay trace");
+
+    control_plane
+        .upsert_dataset_shard_lease(DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Requeued,
+            lease_epoch: 2,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T00:20:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:15:00Z".to_string()),
+            requeue_reason: Some(DataRequeueReason::WorkerLost),
+            requeue_count: 1,
+            updated_at: "2026-07-01T00:15:00Z".to_string(),
+        })
+        .expect("upsert dataset lease");
+
+    control_plane
+        .upsert_dataset_progress_cursor(DatasetProgressCursorRecord {
+            cursor_id: "cursor-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: zipml_shared::DatasetShardState::Requeued,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 128,
+            consumed_samples: 128,
+            consumed_bytes: 4096,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-128".to_string()),
+            updated_at: "2026-07-01T00:15:10Z".to_string(),
+            completed_at: None,
+        })
+        .expect("upsert dataset cursor");
+
+    control_plane
+        .upsert_replay_trace_ingestion(ReplayTraceIngestionRecord {
+            ingestion_id: "ingest-1".to_string(),
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            sample_count: 512,
+            token_count: 65_536,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            content_hash: "trace-hash".to_string(),
+            storage_uri: "s3://zipml/replay/trace-1".to_string(),
+            indexed_at: Some("2026-07-01T00:16:00Z".to_string()),
+            created_at: "2026-07-01T00:15:30Z".to_string(),
+            updated_at: "2026-07-01T00:16:00Z".to_string(),
+        })
+        .expect("upsert replay ingestion");
+
+    control_plane
+        .upsert_replay_trace_index(ReplayTraceIndexRecord {
+            index_id: "index-1".to_string(),
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            sample_count: 512,
+            token_count: 65_536,
+            content_hash: "trace-hash".to_string(),
+            dedup_key: "job-1:trace-hash".to_string(),
+            created_at: "2026-07-01T00:16:00Z".to_string(),
+        })
+        .expect("upsert replay index");
+
+    control_plane
+        .register_replay_dedup_record(ReplayDedupRecordRow {
+            dedup_id: "dedup-1".to_string(),
+            replay_trace_id: "trace-1".to_string(),
+            scope: ReplayDedupScope::JobScoped,
+            dedup_key: "job-1:trace-hash".to_string(),
+            canonical_replay_trace_id: "trace-1".to_string(),
+            status: "canonical".to_string(),
+            created_at: "2026-07-01T00:16:00Z".to_string(),
+        })
+        .expect("register replay dedup");
+
+    let leases = control_plane
+        .dataset_shard_leases("dataset-1")
+        .expect("load dataset leases");
+    let cursors = control_plane
+        .dataset_progress_cursors("dataset-1")
+        .expect("load dataset cursors");
+    let ingestions = control_plane
+        .replay_trace_ingestions("trace-1")
+        .expect("load replay ingestions");
+    let indexes = control_plane
+        .replay_trace_indexes("trace-1")
+        .expect("load replay indexes");
+    let dedup_records = control_plane
+        .replay_dedup_records("trace-1")
+        .expect("load replay dedup");
+
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].requeue_reason, Some(DataRequeueReason::WorkerLost));
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(cursors[0].next_sample_offset, 128);
+    assert_eq!(ingestions.len(), 1);
+    assert_eq!(ingestions[0].integrity_status, ReplayIntegrityStatus::Verified);
+    assert_eq!(indexes.len(), 1);
+    assert_eq!(indexes[0].dedup_key, "job-1:trace-hash");
+    assert_eq!(dedup_records.len(), 1);
+    assert_eq!(dedup_records[0].scope, ReplayDedupScope::JobScoped);
 }
 
 #[test]

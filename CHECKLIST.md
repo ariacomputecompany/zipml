@@ -18,8 +18,8 @@
 
 ## Engineer 14
 
-- implement dataset shard assignment and lease/ownership semantics
-- implement replay ingestion and indexing
+- wire dataset shard assignment through runtime and scheduler paths using durable lease/ownership semantics
+- wire replay ingestion and indexed replay selection through runtime admission and consumption paths
 - implement shard requeue after worker loss
 - add runtime and control-plane tests for lease ownership, partial consumption, duplication, and replay corruption
 
