@@ -3,21 +3,23 @@ use zipml_control_plane::{
     ErrorCode, VersionPublicationKind, VersionPublicationRecord,
 };
 use zipml_shared::{
-    AdapterVersion, ArtifactChecksum, ArtifactChunkRecord, ArtifactCleanupRecord,
-    ArtifactFormat, ArtifactKind, ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTier,
-    ArtifactTierLocationRecord, ArtifactTransferDirection, ArtifactTransferSessionRecord,
+    AdapterVersion, ArtifactAccessPolicyRecord, ArtifactChecksum, ArtifactChunkRecord,
+    ArtifactCleanupRecord, ArtifactFormat, ArtifactKind, ArtifactLineageRecord,
+    ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
+    ArtifactTransferSessionRecord, AuthorizationRequest, AuthorizationStatus,
     BackendContractDescriptor, CheckpointPublicationRecord, ConnectivityPath, ConnectivityStatus,
     CreateNetworkRequest, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
     DataCursorKind, DataLeaseState, DataRequeueReason, DeviceCapabilities, DeviceConnectivityState,
     DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
     ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest, IntegrityAlgorithm,
-    MemoryModel, ModelVersion, NetworkConnectivity, PersistedCheckpointRecord,
-    PersistedWorkSessionRecord, RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState,
-    RegisterDeviceRequest, ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus,
-    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
-    RestoreOperationRecord, RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind,
-    RolePermissionPolicyRecord, SchedulerEventRecord, SubmitWorkRequest, Tier, TransportPolicy,
-    WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
+    MemoryModel, ModelVersion, NetworkConnectivity, PeerConnectivityPolicyRecord,
+    PersistedCheckpointRecord, PersistedWorkSessionRecord, RecoveryEventRecord,
+    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
+    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
+    RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
+    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
+    TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -54,12 +56,13 @@ fn sample_direct_candidate() -> DirectPeerCandidate {
     }
 }
 
-fn authorize_submitter(
+fn authorize_device(
     control_plane: &ControlPlane,
     network_id: &str,
     device_id: &str,
     roles: &[RoleKind],
     workloads: &[WorkloadKind],
+    capabilities: &[&str],
 ) {
     let role_labels = roles
         .iter()
@@ -104,7 +107,7 @@ fn authorize_submitter(
                 rule_id: format!("rule-{device_id}-{index}"),
                 network_id: network_id.to_string(),
                 role: role.clone(),
-                allowed_capabilities: vec!["claim_role".to_string()],
+                allowed_capabilities: capabilities.iter().map(|value| value.to_string()).collect(),
                 required_trust_tier: "standard".to_string(),
                 allowed_workloads: workload_labels.clone(),
                 allow_cross_pool_claims: false,
@@ -112,6 +115,23 @@ fn authorize_submitter(
             })
             .expect("upsert role permission");
     }
+}
+
+fn authorize_submitter(
+    control_plane: &ControlPlane,
+    network_id: &str,
+    device_id: &str,
+    roles: &[RoleKind],
+    workloads: &[WorkloadKind],
+) {
+    authorize_device(
+        control_plane,
+        network_id,
+        device_id,
+        roles,
+        workloads,
+        &["claim_role"],
+    );
 }
 
 #[test]
@@ -1081,6 +1101,448 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             && event.principal_device_id.as_deref() == Some("device-1")
             && event.resource_id.as_deref() == Some("job-allowed")
     }));
+}
+
+#[test]
+fn secured_data_paths_deny_then_allow_with_audit_trail() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-auth".to_string(),
+            name: "zipml-auth".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-auth".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register learner");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-2".to_string(),
+            network_id: "net-auth".to_string(),
+            name: "worker-2".to_string(),
+            public_key: vec![5, 6, 7, 8],
+            peer_id: "peer-2".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Actor],
+            contributed_memory: Some(8 * 1024 * 1024 * 1024),
+        })
+        .expect("register actor");
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "train-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 2048,
+            size_bytes: 32_768,
+            content_hash: "sha256:dataset-1".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+
+    authorize_submitter(
+        &control_plane,
+        "net-auth",
+        "device-1",
+        &[RoleKind::Learner],
+        &[WorkloadKind::Sft],
+    );
+    authorize_device(
+        &control_plane,
+        "net-auth",
+        "device-2",
+        &[RoleKind::Actor],
+        &[WorkloadKind::Sft],
+        &["read_artifact", "read_dataset", "read_replay", "manage_peers"],
+    );
+
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-auth".to_string(),
+            workload_kind: WorkloadKind::Sft,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner],
+        })
+        .expect("submit job");
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-auth".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "running".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(64),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert session");
+    control_plane
+        .upsert_dataset_shard_lease(DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Active,
+            lease_epoch: 1,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T00:18:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:11:30Z".to_string()),
+            requeue_reason: None,
+            requeue_count: 0,
+            updated_at: "2026-07-01T00:11:30Z".to_string(),
+        })
+        .expect("upsert dataset lease");
+    control_plane
+        .upsert_dataset_progress_cursor(DatasetProgressCursorRecord {
+            cursor_id: "cursor-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: zipml_shared::DatasetShardState::Consuming,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 256,
+            consumed_samples: 256,
+            consumed_bytes: 8_192,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-256".to_string()),
+            updated_at: "2026-07-01T00:11:31Z".to_string(),
+            completed_at: None,
+        })
+        .expect("upsert dataset cursor");
+    control_plane
+        .register_replay_trace(ReplayTrace {
+            replay_trace_id: "replay-1".to_string(),
+            job_id: "job-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: Some("model-v1".to_string()),
+            reward_model_version_id: None,
+            verifier_model_version_id: None,
+            sample_count: 128,
+            token_count: 4096,
+            storage_uri: "s3://zipml/replay/replay-1".to_string(),
+            content_hash: "sha256:replay-1".to_string(),
+            created_at: "2026-07-01T00:12:00Z".to_string(),
+        })
+        .expect("register replay trace");
+    control_plane
+        .register_artifact(ArtifactRegistration {
+            manifest: ArtifactManifestRecord {
+                manifest_id: "manifest-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                artifact_kind: ArtifactKind::ModelCheckpoint,
+                format: ArtifactFormat::Safetensors,
+                job_id: "job-1".to_string(),
+                workload_kind: WorkloadKind::Sft,
+                role: RoleKind::Learner,
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: None,
+                created_by_device_id: "device-1".to_string(),
+                size_bytes: 16_384,
+                chunk_size_bytes: 4_096,
+                checksum: ArtifactChecksum {
+                    algorithm: IntegrityAlgorithm::Sha256,
+                    value: "sha256:artifact-1".to_string(),
+                },
+                components: Vec::new(),
+                chunks: vec![ArtifactChunkRecord {
+                    chunk_id: "chunk-1".to_string(),
+                    chunk_index: 0,
+                    byte_offset: 0,
+                    size_bytes: 4_096,
+                    checksum: ArtifactChecksum {
+                        algorithm: IntegrityAlgorithm::Sha256,
+                        value: "sha256:chunk-1".to_string(),
+                    },
+                }],
+                tiers: Vec::new(),
+                created_at: "2026-07-01T00:13:00Z".to_string(),
+            },
+            tier_locations: vec![ArtifactTierLocationRecord {
+                tier_location_id: "loc-1".to_string(),
+                manifest_id: "manifest-1".to_string(),
+                tier: ArtifactTier::Warm,
+                storage_uri: "s3://zipml/checkpoints/manifest-1".to_string(),
+                content_hash: "sha256:artifact-1".to_string(),
+                size_bytes: 16_384,
+                available: true,
+                updated_at: "2026-07-01T00:13:30Z".to_string(),
+            }],
+            lineage: Some(ArtifactLineageRecord {
+                lineage_id: "lineage-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                artifact_kind: "model_checkpoint".to_string(),
+                parent_artifact_id: None,
+                source_job_id: "job-1".to_string(),
+                source_kind: "dataset_shard".to_string(),
+                content_hash: "sha256:artifact-1".to_string(),
+                created_at: "2026-07-01T00:13:45Z".to_string(),
+            }),
+            retention_policies: vec![RetentionPolicyRecord {
+                policy_id: "ret-1".to_string(),
+                artifact_id: "artifact-1".to_string(),
+                retention_class: RetentionClass::PublishedVersion,
+                keep_hot_until: None,
+                keep_warm_until: Some("2026-07-09T00:00:00Z".to_string()),
+                delete_after: "2026-08-01T00:00:00Z".to_string(),
+                pinned: true,
+                updated_at: "2026-07-01T00:14:00Z".to_string(),
+            }],
+        })
+        .expect("register artifact");
+
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "artifact-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "checkpoint".to_string(),
+            resource_id: "artifact-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string()],
+            allowed_device_ids: vec!["device-1".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:10Z".to_string(),
+        })
+        .expect("upsert artifact policy");
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "dataset-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "dataset_shard".to_string(),
+            resource_id: "dataset-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string()],
+            allowed_device_ids: vec!["device-1".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:11Z".to_string(),
+        })
+        .expect("upsert dataset policy");
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "replay-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "replay_trace".to_string(),
+            resource_id: "replay-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string()],
+            allowed_device_ids: vec!["device-1".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:12Z".to_string(),
+        })
+        .expect("upsert replay policy");
+    control_plane
+        .upsert_peer_connectivity_policy(PeerConnectivityPolicyRecord {
+            policy_id: "peer-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            source_device_id: "device-2".to_string(),
+            target_device_id: "device-1".to_string(),
+            direction: "one_way".to_string(),
+            disposition: "block".to_string(),
+            reason: "actor may not contact learner directly".to_string(),
+            updated_at: "2026-07-01T00:14:13Z".to_string(),
+        })
+        .expect("upsert peer policy");
+
+    let actor_request = |request_id: &str, action: SensitiveActionKind| AuthorizationRequest {
+        request_id: request_id.to_string(),
+        network_id: "net-auth".to_string(),
+        principal_device_id: Some("device-2".to_string()),
+        principal_user_id: None,
+        action,
+        role: Some(RoleKind::Actor),
+        workload_kind: Some(WorkloadKind::Sft),
+        resource_kind: None,
+        resource_id: None,
+        target_device_id: Some("device-1".to_string()),
+    };
+
+    let artifact_denied = control_plane
+        .authorized_artifact_inventory(
+            actor_request("artifact-denied", SensitiveActionKind::ReadArtifact),
+            "manifest-1",
+        )
+        .expect_err("artifact read should deny")
+        .as_detail();
+    assert_eq!(artifact_denied.code, ErrorCode::Rejected);
+    assert_eq!(artifact_denied.reason, "resource_access_denied");
+
+    let dataset_denied = control_plane
+        .authorized_dataset_shard_leases(
+            actor_request("dataset-denied", SensitiveActionKind::ReadDatasetShard),
+            "dataset-1",
+        )
+        .expect_err("dataset read should deny")
+        .as_detail();
+    assert_eq!(dataset_denied.reason, "resource_access_denied");
+
+    let replay_denied = control_plane
+        .authorized_replay_trace(
+            actor_request("replay-denied", SensitiveActionKind::ReadReplayTrace),
+            "replay-1",
+        )
+        .expect_err("replay read should deny")
+        .as_detail();
+    assert_eq!(replay_denied.reason, "resource_access_denied");
+
+    let peer_denied = control_plane
+        .authorize_peer_connection(actor_request("peer-denied", SensitiveActionKind::ConnectPeer))
+        .expect_err("peer connect should deny")
+        .as_detail();
+    assert_eq!(peer_denied.reason, "peer_blocked");
+
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "artifact-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "checkpoint".to_string(),
+            resource_id: "artifact-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string(), "actor".to_string()],
+            allowed_device_ids: vec!["device-1".to_string(), "device-2".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:20Z".to_string(),
+        })
+        .expect("expand artifact policy");
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "dataset-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "dataset_shard".to_string(),
+            resource_id: "dataset-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string(), "actor".to_string()],
+            allowed_device_ids: vec!["device-1".to_string(), "device-2".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:21Z".to_string(),
+        })
+        .expect("expand dataset policy");
+    control_plane
+        .upsert_artifact_access_policy(ArtifactAccessPolicyRecord {
+            policy_id: "replay-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            resource_kind: "replay_trace".to_string(),
+            resource_id: "replay-1".to_string(),
+            access_mode: "read".to_string(),
+            allowed_roles: vec!["learner".to_string(), "actor".to_string()],
+            allowed_device_ids: vec!["device-1".to_string(), "device-2".to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:14:22Z".to_string(),
+        })
+        .expect("expand replay policy");
+    control_plane
+        .upsert_peer_connectivity_policy(PeerConnectivityPolicyRecord {
+            policy_id: "peer-policy".to_string(),
+            network_id: "net-auth".to_string(),
+            source_device_id: "device-2".to_string(),
+            target_device_id: "device-1".to_string(),
+            direction: "one_way".to_string(),
+            disposition: "allow".to_string(),
+            reason: "actor may contact learner for secured control-plane flow".to_string(),
+            updated_at: "2026-07-01T00:14:23Z".to_string(),
+        })
+        .expect("allow peer policy");
+
+    let inventory = control_plane
+        .authorized_artifact_inventory(
+            actor_request("artifact-allowed", SensitiveActionKind::ReadArtifact),
+            "manifest-1",
+        )
+        .expect("artifact read succeeds")
+        .expect("artifact present");
+    let leases = control_plane
+        .authorized_dataset_shard_leases(
+            actor_request("dataset-allowed", SensitiveActionKind::ReadDatasetShard),
+            "dataset-1",
+        )
+        .expect("dataset leases succeed");
+    let cursors = control_plane
+        .authorized_dataset_progress_cursors(
+            actor_request("dataset-cursor-allowed", SensitiveActionKind::ReadDatasetShard),
+            "dataset-1",
+        )
+        .expect("dataset cursors succeed");
+    let replay = control_plane
+        .authorized_replay_trace(
+            actor_request("replay-allowed", SensitiveActionKind::ReadReplayTrace),
+            "replay-1",
+        )
+        .expect("replay read succeeds")
+        .expect("replay present");
+    let peer_decision = control_plane
+        .authorize_peer_connection(actor_request("peer-allowed", SensitiveActionKind::ConnectPeer))
+        .expect("peer allow succeeds");
+
+    assert_eq!(inventory.manifest.artifact_id, "artifact-1");
+    assert_eq!(leases.len(), 1);
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(replay.replay_trace_id, "replay-1");
+    assert_eq!(peer_decision.status, AuthorizationStatus::Allowed);
+
+    let audits = control_plane
+        .security_audit_events("net-auth")
+        .expect("load security audits");
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "denied"));
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("dataset-1") && event.status == "denied"));
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("replay-1") && event.status == "denied"));
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("device-1") && event.status == "denied"));
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("artifact-1") && event.status == "allowed"));
+    assert!(audits.iter().any(|event| event.resource_id.as_deref() == Some("replay-1") && event.status == "allowed"));
 }
 
 #[test]

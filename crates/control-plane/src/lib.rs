@@ -10,7 +10,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use zipml_shared::{
     canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
-    AuthorizationDeniedReason,
+    ArtifactAccessMode, ArtifactAccessPolicyRecord, AuthorizationDecision,
+    AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
     ArtifactCleanupRecord, ArtifactChunkRecord, ArtifactLineageRecord, ArtifactManifestRecord,
     ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
     CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DataLeaseState,
@@ -24,14 +25,14 @@ use zipml_shared::{
     FailoverDecision, PausePlan, RecoveryEventRecord, RecoveryEventStatus,
     RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
     RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot, RegisterDeviceRequest,
-    RolePermissionPolicyRecord,
+    PeerConnectivityPolicyRecord, RolePermissionPolicyRecord,
     RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow, ReplayTrace,
     ReplayTraceIndexRecord, ReplayTraceIngestionRecord, RestoreOperationRecord, ResumeMode,
     ResumePlan, RetentionPolicyRecord, RoleKind, SchedulerBatchMetrics, SchedulerEventRecord,
-    SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
+    SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus, SecuredResourceKind,
     SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecurityCapability,
-    SensitiveActionAuditEventRecord, StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent,
-    SubmitWorkRequest, SubmitWorkResponse,
+    SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
+    StaleWorkReclamationPlan, StructuredEvent, SubmitWorkRequest, SubmitWorkResponse,
     TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse, WorkQueueEntryStatus,
     WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
 };
@@ -614,6 +615,76 @@ impl ControlPlane {
         Ok(())
     }
 
+    pub fn upsert_artifact_access_policy(&self, policy: ArtifactAccessPolicyRecord) -> Result<()> {
+        self.ensure_network_exists(&policy.network_id)?;
+        self.ensure_secured_resource_exists(&policy.resource_kind, &policy.resource_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO artifact_access_policies (
+                policy_id, network_id, resource_kind, resource_id, access_mode,
+                allowed_roles_json, allowed_device_ids_json, allowed_job_ids_json,
+                require_same_network, require_trusted_worker, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(policy_id) DO UPDATE SET
+                network_id = excluded.network_id,
+                resource_kind = excluded.resource_kind,
+                resource_id = excluded.resource_id,
+                access_mode = excluded.access_mode,
+                allowed_roles_json = excluded.allowed_roles_json,
+                allowed_device_ids_json = excluded.allowed_device_ids_json,
+                allowed_job_ids_json = excluded.allowed_job_ids_json,
+                require_same_network = excluded.require_same_network,
+                require_trusted_worker = excluded.require_trusted_worker,
+                updated_at = excluded.updated_at",
+            params![
+                policy.policy_id,
+                policy.network_id,
+                policy.resource_kind,
+                policy.resource_id,
+                policy.access_mode,
+                serde_json::to_string(&policy.allowed_roles)?,
+                serde_json::to_string(&policy.allowed_device_ids)?,
+                serde_json::to_string(&policy.allowed_job_ids)?,
+                policy.require_same_network,
+                policy.require_trusted_worker,
+                policy.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_peer_connectivity_policy(&self, policy: PeerConnectivityPolicyRecord) -> Result<()> {
+        self.ensure_network_exists(&policy.network_id)?;
+        self.ensure_device_exists(&policy.network_id, &policy.source_device_id)?;
+        self.ensure_device_exists(&policy.network_id, &policy.target_device_id)?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        conn.execute(
+            "INSERT INTO peer_connectivity_policies (
+                policy_id, network_id, source_device_id, target_device_id,
+                direction, disposition, reason, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(policy_id) DO UPDATE SET
+                network_id = excluded.network_id,
+                source_device_id = excluded.source_device_id,
+                target_device_id = excluded.target_device_id,
+                direction = excluded.direction,
+                disposition = excluded.disposition,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at",
+            params![
+                policy.policy_id,
+                policy.network_id,
+                policy.source_device_id,
+                policy.target_device_id,
+                policy.direction,
+                policy.disposition,
+                policy.reason,
+                policy.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn security_audit_events(
         &self,
         network_id: &str,
@@ -621,6 +692,104 @@ impl ControlPlane {
         self.ensure_network_exists(network_id)?;
         let conn = self.conn.lock().expect("control plane mutex poisoned");
         self.security_audit_events_locked(&conn, network_id)
+    }
+
+    pub fn authorized_artifact_inventory(
+        &self,
+        request: AuthorizationRequest,
+        manifest_id: &str,
+    ) -> Result<Option<ArtifactInventoryStatus>> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let manifest = self.artifact_manifest_locked(&conn, manifest_id)?;
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        self.authorize_security_request_locked(
+            &conn,
+            &request,
+            SensitiveActionKind::ReadArtifact,
+            SecuredResourceKind::Checkpoint,
+            &manifest.artifact_id,
+            ArtifactAccessMode::Read,
+        )?;
+        let tier_locations = self.artifact_tier_locations_locked(&conn, manifest_id)?;
+        let lineage = self.artifact_lineage_locked(&conn, &manifest.artifact_id)?;
+        let retention_policies = self.retention_policies_locked(&conn, &manifest.artifact_id)?;
+        let transfer_sessions = self.artifact_transfer_sessions_locked(&conn, manifest_id)?;
+        let restore_operations = self.restore_operations_for_manifest_locked(&conn, manifest_id)?;
+        Ok(Some(ArtifactInventoryStatus {
+            manifest,
+            tier_locations,
+            lineage,
+            retention_policies,
+            transfer_sessions,
+            restore_operations,
+        }))
+    }
+
+    pub fn authorized_dataset_shard_leases(
+        &self,
+        request: AuthorizationRequest,
+        dataset_shard_id: &str,
+    ) -> Result<Vec<DatasetShardLeaseRecord>> {
+        self.authorize_security_request(
+            &request,
+            SensitiveActionKind::ReadDatasetShard,
+            SecuredResourceKind::DatasetShard,
+            dataset_shard_id,
+            ArtifactAccessMode::Read,
+        )?;
+        self.dataset_shard_leases(dataset_shard_id)
+    }
+
+    pub fn authorized_dataset_progress_cursors(
+        &self,
+        request: AuthorizationRequest,
+        dataset_shard_id: &str,
+    ) -> Result<Vec<DatasetProgressCursorRecord>> {
+        self.authorize_security_request(
+            &request,
+            SensitiveActionKind::ReadDatasetShard,
+            SecuredResourceKind::DatasetShard,
+            dataset_shard_id,
+            ArtifactAccessMode::Read,
+        )?;
+        self.dataset_progress_cursors(dataset_shard_id)
+    }
+
+    pub fn authorized_replay_trace(
+        &self,
+        request: AuthorizationRequest,
+        replay_trace_id: &str,
+    ) -> Result<Option<ReplayTrace>> {
+        self.authorize_security_request(
+            &request,
+            SensitiveActionKind::ReadReplayTrace,
+            SecuredResourceKind::ReplayTrace,
+            replay_trace_id,
+            ArtifactAccessMode::Read,
+        )?;
+        self.replay_trace(replay_trace_id)
+    }
+
+    pub fn authorize_peer_connection(
+        &self,
+        request: AuthorizationRequest,
+    ) -> Result<AuthorizationDecision> {
+        let target_device_id = request.target_device_id.clone().ok_or_else(|| {
+            ControlPlaneError::rejected(
+                "target_device_required",
+                "peer connectivity decisions require a target device",
+            )
+        })?;
+        self.ensure_device_exists(&request.network_id, &target_device_id)?;
+        self.authorize_security_request(
+            &request,
+            SensitiveActionKind::ConnectPeer,
+            SecuredResourceKind::PolicyDocument,
+            &target_device_id,
+            ArtifactAccessMode::Admin,
+        )
     }
 
     pub fn submit_job(&self, request: SubmitWorkRequest) -> Result<SubmitWorkResponse> {
@@ -2227,6 +2396,39 @@ impl ControlPlane {
         Ok(())
     }
 
+    fn ensure_secured_resource_exists(&self, resource_kind: &str, resource_id: &str) -> Result<()> {
+        match resource_kind {
+            "model_version" => self.ensure_model_exists(resource_id),
+            "adapter_version" => self.ensure_adapter_exists(resource_id),
+            "dataset_shard" => {
+                if self.dataset_exists(resource_id)? {
+                    Ok(())
+                } else {
+                    Err(ControlPlaneError::not_found(
+                        "dataset_missing",
+                        format!("dataset shard {} is not published", resource_id),
+                    ))
+                }
+            }
+            "replay_trace" => {
+                if self.replay_trace(resource_id)?.is_some() {
+                    Ok(())
+                } else {
+                    Err(ControlPlaneError::not_found(
+                        "replay_missing",
+                        format!("replay trace {} is not registered", resource_id),
+                    ))
+                }
+            }
+            "checkpoint" => self.ensure_artifact_exists(resource_id),
+            "policy_document" => Ok(()),
+            other => Err(ControlPlaneError::rejected(
+                "unsupported_secured_resource",
+                format!("resource kind {} is not supported by control-plane security", other),
+            )),
+        }
+    }
+
     fn ensure_adapter_exists(&self, adapter_version_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("control plane mutex poisoned");
         let exists: Option<String> = conn
@@ -3241,6 +3443,72 @@ impl ControlPlane {
             .map_err(Into::into)
     }
 
+    fn artifact_access_policies_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+        resource_kind: &SecuredResourceKind,
+        resource_id: &str,
+    ) -> Result<Vec<ArtifactAccessPolicyRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT policy_id, network_id, resource_kind, resource_id, access_mode,
+                    allowed_roles_json, allowed_device_ids_json, allowed_job_ids_json,
+                    require_same_network, require_trusted_worker, updated_at
+             FROM artifact_access_policies
+             WHERE network_id = ?1 AND resource_kind = ?2 AND resource_id = ?3
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map(params![network_id, enum_label(resource_kind)?, resource_id], |row| {
+            Ok(ArtifactAccessPolicyRecord {
+                policy_id: row.get(0)?,
+                network_id: row.get(1)?,
+                resource_kind: row.get(2)?,
+                resource_id: row.get(3)?,
+                access_mode: row.get(4)?,
+                allowed_roles: parse_json_column(row.get(5)?)?,
+                allowed_device_ids: parse_json_column(row.get(6)?)?,
+                allowed_job_ids: parse_json_column(row.get(7)?)?,
+                require_same_network: row.get(8)?,
+                require_trusted_worker: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn peer_connectivity_policies_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+        source_device_id: &str,
+        target_device_id: &str,
+    ) -> Result<Vec<PeerConnectivityPolicyRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT policy_id, network_id, source_device_id, target_device_id,
+                    direction, disposition, reason, updated_at
+             FROM peer_connectivity_policies
+             WHERE network_id = ?1
+               AND ((source_device_id = ?2 AND target_device_id = ?3)
+                 OR (source_device_id = ?3 AND target_device_id = ?2))
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map(params![network_id, source_device_id, target_device_id], |row| {
+            Ok(PeerConnectivityPolicyRecord {
+                policy_id: row.get(0)?,
+                network_id: row.get(1)?,
+                source_device_id: row.get(2)?,
+                target_device_id: row.get(3)?,
+                direction: row.get(4)?,
+                disposition: row.get(5)?,
+                reason: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     fn security_audit_events_locked(
         &self,
         conn: &Connection,
@@ -3291,6 +3559,318 @@ impl ControlPlane {
                 principal_user_id: None,
                 resource_kind: None,
                 resource_id: Some(request.request_id.clone()),
+                policy_ids,
+                occurred_at: now()?,
+                detail: Some(format!("{detail} ({denied_reason:?})")),
+            },
+        )
+    }
+
+    fn authorize_security_request(
+        &self,
+        request: &AuthorizationRequest,
+        action: SensitiveActionKind,
+        resource_kind: SecuredResourceKind,
+        resource_id: &str,
+        requested_access_mode: ArtifactAccessMode,
+    ) -> Result<AuthorizationDecision> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        self.authorize_security_request_locked(
+            &conn,
+            request,
+            action,
+            resource_kind,
+            resource_id,
+            requested_access_mode,
+        )
+    }
+
+    fn authorize_security_request_locked(
+        &self,
+        conn: &Connection,
+        request: &AuthorizationRequest,
+        action: SensitiveActionKind,
+        resource_kind: SecuredResourceKind,
+        resource_id: &str,
+        requested_access_mode: ArtifactAccessMode,
+    ) -> Result<AuthorizationDecision> {
+        let principal_device_id = request.principal_device_id.clone().ok_or_else(|| {
+            ControlPlaneError::rejected(
+                "principal_device_required",
+                "security authorization requires a principal device",
+            )
+        })?;
+        let role = request.role.ok_or_else(|| {
+            ControlPlaneError::rejected(
+                "role_required",
+                "security authorization requires an active role",
+            )
+        })?;
+        let trust = self
+            .worker_trust_profile_locked(conn, &principal_device_id)?
+            .ok_or_else(|| {
+                ControlPlaneError::rejected(
+                    "worker_trust_missing",
+                    format!(
+                        "device {} is missing an active worker trust profile",
+                        principal_device_id
+                    ),
+                )
+            })?;
+        if trust.network_id != request.network_id {
+            self.audit_security_denial_locked(
+                conn,
+                request,
+                action,
+                resource_kind,
+                resource_id,
+                AuthorizationDeniedReason::NetworkMismatch,
+                Vec::new(),
+                "worker trust profile targets another network".to_string(),
+            )?;
+            return Err(ControlPlaneError::rejected(
+                "worker_trust_network_mismatch",
+                format!(
+                    "device {} trust profile does not apply to network {}",
+                    principal_device_id, request.network_id
+                ),
+            ));
+        }
+
+        let capability = capability_for_action(action);
+        let role_label = enum_label(role)?;
+        if !trust.allowed_roles.iter().any(|allowed| allowed == &role_label) {
+            self.audit_security_denial_locked(
+                conn,
+                request,
+                action,
+                resource_kind,
+                resource_id,
+                AuthorizationDeniedReason::RoleNotPermitted,
+                vec![format!("trust:{}", principal_device_id)],
+                format!("role {:?} is not permitted for this worker trust profile", role),
+            )?;
+            return Err(ControlPlaneError::rejected(
+                "role_not_permitted",
+                format!("device {} is not trusted for role {:?}", principal_device_id, role),
+            ));
+        }
+
+        let rules = self.role_permission_policies_locked(conn, &request.network_id, &role)?;
+        let matched_rule = rules.iter().find(|rule| {
+            rule.allowed_capabilities
+                .iter()
+                .any(|allowed| allowed == &enum_label(capability).unwrap())
+                && trust_tier_allows(&trust.trust_tier, &rule.required_trust_tier)
+                && match request.workload_kind {
+                    Some(workload_kind) => rule
+                        .allowed_workloads
+                        .iter()
+                        .any(|allowed| allowed == &enum_label(workload_kind).unwrap()),
+                    None => true,
+                }
+        });
+        let Some(rule) = matched_rule else {
+            self.audit_security_denial_locked(
+                conn,
+                request,
+                action,
+                resource_kind,
+                resource_id,
+                AuthorizationDeniedReason::CapabilityMissing,
+                rules.iter().map(|rule| rule.rule_id.clone()).collect(),
+                format!(
+                    "device {} lacks {:?} capability or sufficient trust tier for role {:?}",
+                    principal_device_id, capability, role
+                ),
+            )?;
+            return Err(ControlPlaneError::rejected(
+                "security_capability_denied",
+                format!(
+                    "device {} is not authorized for {:?} as role {:?}",
+                    principal_device_id, action, role
+                ),
+            ));
+        };
+
+        let mut policy_ids = vec![rule.rule_id.clone()];
+        match action {
+            SensitiveActionKind::ReadArtifact
+            | SensitiveActionKind::ReadDatasetShard
+            | SensitiveActionKind::ReadReplayTrace => {
+                let policies = self.artifact_access_policies_locked(
+                    conn,
+                    &request.network_id,
+                    &resource_kind,
+                    resource_id,
+                )?;
+                let matched_policy = policies.iter().find(|policy| {
+                    access_mode_allows(&policy.access_mode, requested_access_mode)
+                        && (!policy.require_same_network || policy.network_id == trust.network_id)
+                        && (!policy.require_trusted_worker || trust.network_id == request.network_id)
+                        && (policy.allowed_roles.is_empty()
+                            || policy.allowed_roles.iter().any(|allowed| allowed == &role_label))
+                        && (policy.allowed_device_ids.is_empty()
+                            || policy
+                                .allowed_device_ids
+                                .iter()
+                                .any(|allowed| allowed == &principal_device_id))
+                        && policy.allowed_job_ids.is_empty()
+                });
+                let Some(policy) = matched_policy else {
+                    let denied_reason = match action {
+                        SensitiveActionKind::ReadArtifact => {
+                            AuthorizationDeniedReason::ArtifactAccessDenied
+                        }
+                        SensitiveActionKind::ReadDatasetShard => {
+                            AuthorizationDeniedReason::DatasetAccessDenied
+                        }
+                        SensitiveActionKind::ReadReplayTrace => {
+                            AuthorizationDeniedReason::ReplayAccessDenied
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.audit_security_denial_locked(
+                        conn,
+                        request,
+                        action,
+                        resource_kind,
+                        resource_id,
+                        denied_reason,
+                        policies.iter().map(|policy| policy.policy_id.clone()).collect(),
+                        format!(
+                            "resource {} is not readable by device {} with role {:?}",
+                            resource_id, principal_device_id, role
+                        ),
+                    )?;
+                    return Err(ControlPlaneError::rejected(
+                        "resource_access_denied",
+                        format!(
+                            "device {} is not authorized to read {}",
+                            principal_device_id, resource_id
+                        ),
+                    ));
+                };
+                policy_ids.push(policy.policy_id.clone());
+            }
+            SensitiveActionKind::ConnectPeer => {
+                let target_device_id = request.target_device_id.clone().ok_or_else(|| {
+                    ControlPlaneError::rejected(
+                        "target_device_required",
+                        "peer connectivity decisions require a target device",
+                    )
+                })?;
+                let policies = self.peer_connectivity_policies_locked(
+                    conn,
+                    &request.network_id,
+                    &principal_device_id,
+                    &target_device_id,
+                )?;
+                if let Some(policy) = policies.iter().find(|policy| {
+                    policy.disposition == "block"
+                        && policy.source_device_id == principal_device_id
+                        && policy.target_device_id == target_device_id
+                }) {
+                    self.audit_security_denial_locked(
+                        conn,
+                        request,
+                        action,
+                        resource_kind,
+                        resource_id,
+                        AuthorizationDeniedReason::PeerBlocked,
+                        vec![rule.rule_id.clone(), policy.policy_id.clone()],
+                        policy.reason.clone(),
+                    )?;
+                    return Err(ControlPlaneError::rejected(
+                        "peer_blocked",
+                        format!(
+                            "peer connectivity from {} to {} is blocked",
+                            principal_device_id, target_device_id
+                        ),
+                    ));
+                }
+                let Some(policy) = policies.iter().find(|policy| {
+                    policy.disposition == "allow"
+                        && policy.source_device_id == principal_device_id
+                        && policy.target_device_id == target_device_id
+                }) else {
+                    self.audit_security_denial_locked(
+                        conn,
+                        request,
+                        action,
+                        resource_kind,
+                        resource_id,
+                        AuthorizationDeniedReason::PeerBlocked,
+                        vec![rule.rule_id.clone()],
+                        format!(
+                            "peer connectivity from {} to {} has no live allow policy",
+                            principal_device_id, target_device_id
+                        ),
+                    )?;
+                    return Err(ControlPlaneError::rejected(
+                        "peer_allow_policy_missing",
+                        format!(
+                            "peer connectivity from {} to {} is not authorized",
+                            principal_device_id, target_device_id
+                        ),
+                    ));
+                };
+                policy_ids.push(policy.policy_id.clone());
+            }
+            SensitiveActionKind::ClaimRole
+            | SensitiveActionKind::WriteArtifact
+            | SensitiveActionKind::PublishPolicy => {}
+        }
+
+        self.record_sensitive_action_audit_locked(
+            conn,
+            SensitiveActionAuditEventRecord {
+                audit_id: format!("audit-allow-{}-{:?}", request.request_id, action),
+                network_id: request.network_id.clone(),
+                action: enum_label(action)?,
+                status: enum_label(AuthorizationStatus::Allowed)?,
+                principal_device_id: Some(principal_device_id),
+                principal_user_id: request.principal_user_id.clone(),
+                resource_kind: Some(enum_label(resource_kind)?),
+                resource_id: Some(resource_id.to_string()),
+                policy_ids: policy_ids.clone(),
+                occurred_at: now()?,
+                detail: Some(format!("{:?} authorized for resource {}", action, resource_id)),
+            },
+        )?;
+
+        Ok(AuthorizationDecision {
+            request_id: request.request_id.clone(),
+            status: AuthorizationStatus::Allowed,
+            denied_reason: None,
+            policy_ids,
+            audit_required: true,
+            expires_at: None,
+        })
+    }
+
+    fn audit_security_denial_locked(
+        &self,
+        conn: &Connection,
+        request: &AuthorizationRequest,
+        action: SensitiveActionKind,
+        resource_kind: SecuredResourceKind,
+        resource_id: &str,
+        denied_reason: AuthorizationDeniedReason,
+        policy_ids: Vec<String>,
+        detail: String,
+    ) -> Result<()> {
+        self.record_sensitive_action_audit_locked(
+            conn,
+            SensitiveActionAuditEventRecord {
+                audit_id: format!("audit-deny-{}-{:?}", request.request_id, action),
+                network_id: request.network_id.clone(),
+                action: enum_label(action)?,
+                status: enum_label(AuthorizationStatus::Denied)?,
+                principal_device_id: request.principal_device_id.clone(),
+                principal_user_id: request.principal_user_id.clone(),
+                resource_kind: Some(enum_label(resource_kind)?),
+                resource_id: Some(resource_id.to_string()),
                 policy_ids,
                 occurred_at: now()?,
                 detail: Some(format!("{detail} ({denied_reason:?})")),
@@ -3480,6 +4060,29 @@ fn trust_tier_allows(actual: &str, required: &str) -> bool {
 
     match (rank(actual), rank(required)) {
         (Some(actual), Some(required)) => actual >= required,
+        _ => false,
+    }
+}
+
+fn capability_for_action(action: SensitiveActionKind) -> SecurityCapability {
+    match action {
+        SensitiveActionKind::ClaimRole => SecurityCapability::ClaimRole,
+        SensitiveActionKind::ReadArtifact => SecurityCapability::ReadArtifact,
+        SensitiveActionKind::WriteArtifact => SecurityCapability::WriteArtifact,
+        SensitiveActionKind::ReadDatasetShard => SecurityCapability::ReadDataset,
+        SensitiveActionKind::ReadReplayTrace => SecurityCapability::ReadReplay,
+        SensitiveActionKind::PublishPolicy => SecurityCapability::PublishPolicy,
+        SensitiveActionKind::ConnectPeer => SecurityCapability::ManagePeers,
+    }
+}
+
+fn access_mode_allows(policy_mode: &str, requested_mode: ArtifactAccessMode) -> bool {
+    match (policy_mode, requested_mode) {
+        ("read", ArtifactAccessMode::Read) => true,
+        ("write", ArtifactAccessMode::Write) => true,
+        ("read_write", ArtifactAccessMode::Read) => true,
+        ("read_write", ArtifactAccessMode::Write) => true,
+        ("admin", _) => true,
         _ => false,
     }
 }
