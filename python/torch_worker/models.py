@@ -83,6 +83,57 @@ class TrainingAssignmentBootstrap:
 
 
 @dataclass(slots=True)
+class WorkerRpcRequest:
+    request_id: str
+    method: str
+    session_id: str | None
+    payload: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> "WorkerRpcRequest":
+        return cls(
+            request_id=str(payload["request_id"]),
+            method=str(payload["method"]),
+            session_id=(
+                None
+                if payload.get("session_id") is None
+                else str(payload["session_id"])
+            ),
+            payload=dict(payload.get("payload") or {}),
+        )
+
+
+@dataclass(slots=True)
+class WorkerRpcError:
+    code: str
+    message: str
+    retriable: bool
+
+    def to_json(self) -> JsonDict:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "retriable": self.retriable,
+        }
+
+
+@dataclass(slots=True)
+class WorkerRpcResponse:
+    request_id: str
+    success: bool
+    payload: JsonDict | None
+    error: WorkerRpcError | None
+
+    def to_json(self) -> JsonDict:
+        return {
+            "request_id": self.request_id,
+            "success": self.success,
+            "payload": self.payload,
+            "error": None if self.error is None else self.error.to_json(),
+        }
+
+
+@dataclass(slots=True)
 class SftSessionState:
     session: WorkerSession
     assets: JsonDict

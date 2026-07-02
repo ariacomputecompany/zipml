@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
+from typing import Callable
 
 from .common import atomic_json_write, torch_is_available, utc_now
 from .models import (
@@ -12,6 +13,9 @@ from .models import (
     SftSessionState,
     TrainingAssignmentBootstrap,
     WorkerPaths,
+    WorkerRpcError,
+    WorkerRpcRequest,
+    WorkerRpcResponse,
     WorkerSession,
 )
 from .preference import PreferenceBackend
@@ -189,55 +193,68 @@ class TrainerWorkerRuntime:
             response_path = self.paths.responses_dir / request_path.name
             if response_path.exists():
                 continue
-            request = json.loads(request_path.read_text(encoding="utf-8"))
-            response = self.handle_request(request)
-            atomic_json_write(response_path, response)
+            request = WorkerRpcRequest.from_json(
+                json.loads(request_path.read_text(encoding="utf-8"))
+            )
+            response = self.dispatch_request(request)
+            atomic_json_write(response_path, response.to_json())
 
     def handle_request(self, request: JsonDict) -> JsonDict:
-        request_id = str(request["request_id"])
-        method = str(request["method"])
-        session_id = request.get("session_id")
-        payload = request.get("payload") or {}
+        return self.dispatch_request(WorkerRpcRequest.from_json(request)).to_json()
+
+    def dispatch_request(self, request: WorkerRpcRequest) -> WorkerRpcResponse:
+        handler = self._request_handlers().get(request.method)
+        if handler is None:
+            return self._error(
+                request.request_id,
+                code="method_not_implemented",
+                message=(
+                    f"{request.method} is not implemented in the internal PyTorch worker yet"
+                ),
+                retriable=False,
+            )
 
         try:
-            if method == "health_check":
-                return self._ok(request_id, self.health_payload())
-            if method == "start_session":
-                return self._ok(request_id, self._start_session(session_id, payload))
-            if method == "restore_checkpoint":
-                return self._ok(request_id, self._restore_checkpoint(session_id, payload))
-            if method == "run_micro_batch":
-                return self._ok(request_id, self._run_micro_batch(session_id, payload))
-            if method == "run_preference_window":
-                return self._ok(request_id, self._run_preference_window(session_id, payload))
-            if method == "run_rl_update":
-                return self._ok(request_id, self._run_rl_update(session_id, payload))
-            if method == "finish_optimizer_step":
-                return self._ok(request_id, self._finish_optimizer_step(session_id, payload))
-            if method == "write_checkpoint":
-                return self._ok(request_id, self._write_checkpoint(session_id, payload))
-            if method == "publish_export":
-                return self._ok(request_id, self._publish_export(session_id, payload))
-            if method == "publish_metrics":
-                return self._ok(request_id, self._publish_metrics(session_id, payload))
-            if method == "publish_policy":
-                return self._ok(request_id, self._publish_policy(session_id, payload))
-            if method == "shutdown":
-                self.should_exit = True
-                return self._ok(request_id, {"status": "shutting_down"})
-            return self._error(
-                request_id,
-                code="method_not_implemented",
-                message=f"{method} is not implemented in the internal PyTorch worker yet",
-                retriable=False,
+            return self._ok(
+                request.request_id,
+                handler(request.session_id, request.payload),
             )
         except Exception as exc:
             return self._error(
-                request_id,
+                request.request_id,
                 code="worker_request_failed",
                 message=str(exc),
                 retriable=False,
             )
+
+    def _request_handlers(
+        self,
+    ) -> dict[str, Callable[[str | None, JsonDict], JsonDict]]:
+        return {
+            "health_check": self._health_request,
+            "start_session": self._start_session,
+            "restore_checkpoint": self._restore_checkpoint,
+            "run_micro_batch": self._run_micro_batch,
+            "run_preference_window": self._run_preference_window,
+            "run_rl_update": self._run_rl_update,
+            "finish_optimizer_step": self._finish_optimizer_step,
+            "write_checkpoint": self._write_checkpoint,
+            "publish_export": self._publish_export,
+            "publish_metrics": self._publish_metrics,
+            "publish_policy": self._publish_policy,
+            "shutdown": self._shutdown_request,
+        }
+
+    def _health_request(self, _session_id: str | None, _payload: JsonDict) -> JsonDict:
+        return self.health_payload()
+
+    def _shutdown_request(self, _session_id: str | None, _payload: JsonDict) -> JsonDict:
+        self.should_exit = True
+        self.write_terminal_state(
+            status="completed",
+            message="trainer worker shutdown acknowledged",
+        )
+        return {"status": "shutting_down"}
 
     def _start_session(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_kind = str(payload.get("trainer_kind") or "").strip()
@@ -384,25 +401,25 @@ class TrainerWorkerRuntime:
             raise ValueError(f"unknown session_id {session_id}") from exc
 
     @staticmethod
-    def _ok(request_id: str, payload: JsonDict) -> JsonDict:
-        return {
-            "request_id": request_id,
-            "success": True,
-            "payload": payload,
-            "error": None,
-        }
+    def _ok(request_id: str, payload: JsonDict) -> WorkerRpcResponse:
+        return WorkerRpcResponse(
+            request_id=request_id,
+            success=True,
+            payload=payload,
+            error=None,
+        )
 
     @staticmethod
     def _error(
         request_id: str, *, code: str, message: str, retriable: bool
-    ) -> JsonDict:
-        return {
-            "request_id": request_id,
-            "success": False,
-            "payload": None,
-            "error": {
-                "code": code,
-                "message": message,
-                "retriable": retriable,
-            },
-        }
+    ) -> WorkerRpcResponse:
+        return WorkerRpcResponse(
+            request_id=request_id,
+            success=False,
+            payload=None,
+            error=WorkerRpcError(
+                code=code,
+                message=message,
+                retriable=retriable,
+            ),
+        )
