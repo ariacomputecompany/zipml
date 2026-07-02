@@ -121,6 +121,7 @@ class TrainerWorkerRuntime:
     def run(self, poll_interval_ms: int) -> int:
         self.paths.ensure()
         try:
+            self.recover_persisted_rollout_state()
             self.initialize_from_bootstrap()
             self.health_payload()
             self.publish_runtime_metrics()
@@ -143,6 +144,28 @@ class TrainerWorkerRuntime:
         if not self.sessions:
             return None
         return next(iter(self.sessions))
+
+    def recover_persisted_rollout_state(self) -> None:
+        if self.runtime_family != "rollout" or self.sessions:
+            return
+        path = self.paths.rollout_state_path
+        if not path.exists():
+            return
+        payload = cast(
+            JsonDict, json.loads(path.read_text(encoding="utf-8"))
+        )
+        if str(payload.get("runtime_family") or "") != "rollout":
+            raise ValueError("persisted rollout state has incompatible runtime_family")
+        persisted_worker_id = str(payload.get("worker_id") or "").strip()
+        if persisted_worker_id and persisted_worker_id != self.worker_id:
+            raise ValueError(
+                "persisted rollout state belongs to a different worker_id "
+                f"{persisted_worker_id}"
+            )
+        session_state = RolloutSessionState.from_json(dict(payload["rollout_session"]))
+        session_state.session.metadata["recovered_from_persisted_state"] = True
+        self.sessions[session_state.session.session_id] = session_state.session
+        self.rollout_sessions[session_state.session.session_id] = session_state
 
     def initialize_from_bootstrap(self) -> None:
         if self.bootstrap is None or self.sessions:
@@ -207,8 +230,32 @@ class TrainerWorkerRuntime:
                         "worker_id": self.worker_id,
                         "runtime_family": session.runtime_family,
                         "optimizer_step": session.optimizer_step,
+                        "recovered_from_persisted_state": bool(
+                            session.metadata.get("recovered_from_persisted_state")
+                        ),
                     },
                 },
+            },
+        )
+
+    def persist_rollout_state(self, session_id: str) -> None:
+        if self.runtime_family != "rollout":
+            return
+        try:
+            state = self.rollout_sessions[session_id]
+        except KeyError as exc:
+            raise ValueError(
+                f"cannot persist unknown rollout session_id {session_id}"
+            ) from exc
+        atomic_json_write(
+            self.paths.rollout_state_path,
+            {
+                "worker_id": self.worker_id,
+                "runtime_family": "rollout",
+                "runtime_generation": self.runtime_generation,
+                "worker_version": self.worker_version,
+                "persisted_at": utc_now(),
+                "rollout_session": state.to_json(),
             },
         )
 

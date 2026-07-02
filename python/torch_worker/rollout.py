@@ -77,6 +77,7 @@ class RolloutBackend:
         )
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
+        self.runtime.persist_rollout_state(session.session_id)
         return {
             "session_id": session.session_id,
             "backend_name": "pytorch_rollout",
@@ -92,6 +93,7 @@ class RolloutBackend:
         state.active_routing = dict(payload.routing)
         state.active_weight_version_label = publication.get("weight_version_label")
         state.session.model_ref = publication.get("model_version_id")
+        self.runtime.persist_rollout_state(state.session.session_id)
         return {
             "binding": dict(state.binding),
             "active_weight_version_label": state.active_weight_version_label,
@@ -116,6 +118,7 @@ class RolloutBackend:
                 "result": result,
             }
         )
+        self.runtime.persist_rollout_state(state.session.session_id)
         return result
 
     def generate_batch(
@@ -157,6 +160,7 @@ class RolloutBackend:
             )
         actor_compute_ms = math.ceil((token_count * 1000) / 1500) + expert_count
         state.session.processed_items += len(prompts)
+        self.runtime.persist_rollout_state(state.session.session_id)
         resolved_torch_version: str | None = None
         resolved_cuda_available = False
         if torch_is_available():

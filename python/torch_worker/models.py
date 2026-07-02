@@ -89,6 +89,10 @@ class WorkerPaths:
         self.responses_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def rollout_state_path(self) -> Path:
+        return self.control_dir / "rollout-state.json"
+
 
 @dataclass(slots=True)
 class WorkerSession:
@@ -100,6 +104,39 @@ class WorkerSession:
     processed_items: int = 0
     started_at: str | None = None
     metadata: JsonDict = field(default_factory=_empty_json_dict)
+
+    def to_json(self) -> JsonDict:
+        return {
+            "session_id": self.session_id,
+            "runtime_family": self.runtime_family,
+            "model_ref": self.model_ref,
+            "checkpoint_path": self.checkpoint_path,
+            "optimizer_step": self.optimizer_step,
+            "processed_items": self.processed_items,
+            "started_at": self.started_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> WorkerSession:
+        return cls(
+            session_id=str(payload["session_id"]),
+            runtime_family=str(payload["runtime_family"]),
+            model_ref=(
+                None if payload.get("model_ref") is None else str(payload["model_ref"])
+            ),
+            checkpoint_path=(
+                None
+                if payload.get("checkpoint_path") is None
+                else str(payload["checkpoint_path"])
+            ),
+            optimizer_step=int(payload.get("optimizer_step", 0)),
+            processed_items=int(payload.get("processed_items", 0)),
+            started_at=(
+                None if payload.get("started_at") is None else str(payload["started_at"])
+            ),
+            metadata=dict(payload.get("metadata") or {}),
+        )
 
 
 @dataclass(slots=True)
@@ -465,6 +502,59 @@ class RolloutSessionState:
     active_routing: JsonDict = field(default_factory=_empty_json_dict)
     active_weight_version_label: str | None = None
     refresh_history: list[JsonDict] = field(default_factory=_empty_json_dict_list)
+
+    def to_json(self) -> JsonDict:
+        return {
+            "session": self.session.to_json(),
+            "assets": dict(self.assets),
+            "config": dict(self.config),
+            "binding": dict(self.binding),
+            "active_policy": (
+                None if self.active_policy is None else dict(self.active_policy)
+            ),
+            "active_routing": dict(self.active_routing),
+            "active_weight_version_label": self.active_weight_version_label,
+            "refresh_history": [dict(item) for item in self.refresh_history],
+            "recovery_contract": {
+                "inflight_generation_resumable": False,
+                "preserved_state": [
+                    "policy_identity",
+                    "weight_version_label",
+                    "routing_provenance",
+                    "processed_items",
+                    "refit_history",
+                ],
+                "non_resumable_state": [
+                    "inflight_generation_batches",
+                    "partial_decode_steps",
+                    "kv_cache_residency",
+                    "activation_buffers",
+                ],
+            },
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutSessionState:
+        return cls(
+            session=WorkerSession.from_json(dict(payload["session"])),
+            assets=dict(payload["assets"]),
+            config=dict(payload["config"]),
+            binding=dict(payload["binding"]),
+            active_policy=(
+                None
+                if payload.get("active_policy") is None
+                else dict(cast(JsonDict, payload["active_policy"]))
+            ),
+            active_routing=dict(payload.get("active_routing") or {}),
+            active_weight_version_label=(
+                None
+                if payload.get("active_weight_version_label") is None
+                else str(payload["active_weight_version_label"])
+            ),
+            refresh_history=[
+                dict(cast(JsonDict, item)) for item in payload.get("refresh_history", [])
+            ],
+        )
 
 
 @dataclass(slots=True)

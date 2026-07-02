@@ -81,12 +81,16 @@ class PreferenceBackend:
                 )
             restored = bundle["state"]
         state.method = restored["method"]
-        state.model_params = [float(value) for value in restored.get("model_params", [1.0, 0.0, 0.0])]
+        state.model_params = [
+            float(value) for value in restored.get("model_params", [1.0, 0.0, 0.0])
+        ]
         state.optimizer_first_moment_vec = [
-            float(value) for value in restored.get("optimizer_first_moment_vec", [0.0, 0.0, 0.0])
+            float(value)
+            for value in restored.get("optimizer_first_moment_vec", [0.0, 0.0, 0.0])
         ]
         state.optimizer_second_moment_vec = [
-            float(value) for value in restored.get("optimizer_second_moment_vec", [0.0, 0.0, 0.0])
+            float(value)
+            for value in restored.get("optimizer_second_moment_vec", [0.0, 0.0, 0.0])
         ]
         state.pending_gradient_vec = [
             float(value) for value in restored.get("pending_gradient_vec", [0.0, 0.0, 0.0])

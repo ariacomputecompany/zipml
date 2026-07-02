@@ -152,10 +152,6 @@ class RlKernel:
                 int(state.config["reward_normalization_epsilon_micros"])
             ),
         )
-        minibatch_count = max(
-            1,
-            math.ceil(len(samples) / max(1, int(state.config["minibatch_target_samples"]))),
-        )
         clip = self.micros_to_unit_positive(int(state.config["clip_range_micros"]))
         value_coef = self.micros_to_unit_positive(
             int(state.config["value_loss_coef_micros"])
@@ -170,7 +166,11 @@ class RlKernel:
         gradient_accumulation_steps = max(1, int(state.config["gradient_accumulation_steps"]))
         minibatch_target_samples = max(1, int(state.config["minibatch_target_samples"]))
 
-        group_means = self.group_mean_rewards(samples) if state.config["algorithm"] == "grpo" else {}
+        group_means = (
+            self.group_mean_rewards(samples)
+            if state.config["algorithm"] == "grpo"
+            else {}
+        )
         grouped_rewards = torch.tensor(
             [group_means.get(str(sample["replay_trace_id"]), reward_mean) for sample in samples],
             dtype=torch.float32,
