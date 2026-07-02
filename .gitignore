@@ -3,3 +3,6 @@
 /.tmp
 .DS_Store
 /artifacts
+.venv
+__pycache__/
+.pytest_cache/

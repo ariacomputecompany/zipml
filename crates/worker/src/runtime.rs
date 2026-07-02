@@ -242,6 +242,7 @@ mod tests {
             ],
             env: Vec::new(),
             cwd: None,
+            trainer_launch: None,
             heartbeat_ttl_ms: 500,
             restart_policy: RestartPolicy {
                 max_restarts: 0,
@@ -313,6 +314,7 @@ mod tests {
             ],
             env: Vec::new(),
             cwd: None,
+            trainer_launch: None,
             heartbeat_ttl_ms: 500,
             restart_policy: RestartPolicy::default(),
             capacity_units: 2,

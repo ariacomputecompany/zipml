@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shared::{
-    NodeIdentity, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
-    WorkerProcessStatus,
+    NodeIdentity, TrainerWorkerHealth, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord,
+    WorkerProcessSpec, WorkerProcessStatus,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -46,6 +50,7 @@ impl WorkerSupervisor {
         validate_worker_process_spec(&spec)?;
         self.home
             .ensure_worker_dirs(&self.node.node_id, &spec.worker_id)?;
+        self.prepare_worker_control_plane(&spec.worker_id)?;
         self.home.write_json(
             &self
                 .home
@@ -86,11 +91,15 @@ impl WorkerSupervisor {
         let worker_ids = self.workers.keys().cloned().collect::<Vec<_>>();
         for worker_id in worker_ids {
             let mut restart = None::<(WorkerProcessSpec, u64, u32)>;
+            let home = self.home.clone();
+            let node_id = self.node.node_id.clone();
             {
                 let managed = self
                     .workers
                     .get_mut(&worker_id)
                     .ok_or_else(|| WorkerRuntimeError::UnknownWorker(worker_id.clone()))?;
+
+                refresh_heartbeat_from_disk(&home, &node_id, managed)?;
 
                 if let Some(status) = managed.child.try_wait()? {
                     managed.record.pid = None;
@@ -170,6 +179,25 @@ impl WorkerSupervisor {
             .collect()
     }
 
+    pub fn trainer_health(
+        &self,
+        worker_id: &str,
+        timeout: Duration,
+    ) -> Result<TrainerWorkerHealth, WorkerRuntimeError> {
+        let response = self.trainer_rpc(
+            worker_id,
+            TrainerWorkerRpcMethod::HealthCheck,
+            serde_json::json!({}),
+            timeout,
+        )?;
+        serde_json::from_value(response.payload.ok_or_else(|| {
+            WorkerRuntimeError::InvalidState(
+                "trainer health response payload is missing".to_string(),
+            )
+        })?)
+        .map_err(WorkerRuntimeError::from)
+    }
+
     pub fn read_logs(
         &self,
         worker_id: &str,
@@ -218,6 +246,46 @@ impl WorkerSupervisor {
             command.current_dir(cwd);
         }
         command.envs(spec.env.iter().cloned());
+        if spec.trainer_launch.is_some() {
+            command.env("ZIPML_HOME", self.home.root());
+            command.env("ZIPML_NODE_ID", &self.node.node_id);
+            command.env("ZIPML_WORKER_ID", &spec.worker_id);
+            command.env(
+                "ZIPML_WORKER_CONTROL_DIR",
+                self.home
+                    .worker_control_dir(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_REQUESTS_DIR",
+                self.home
+                    .worker_requests_dir(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_RESPONSES_DIR",
+                self.home
+                    .worker_responses_dir(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_HEARTBEAT_PATH",
+                self.home
+                    .worker_heartbeat_path(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_HEALTH_PATH",
+                self.home
+                    .worker_health_path(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_METRICS_PATH",
+                self.home
+                    .worker_metrics_path(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
+                "ZIPML_WORKER_CHECKPOINTS_DIR",
+                self.home
+                    .worker_checkpoints_dir(&self.node.node_id, &spec.worker_id),
+            );
+        }
         command.stdin(Stdio::null());
         command.stdout(Stdio::from(log_file));
         command.stderr(Stdio::from(stderr_file));
@@ -247,6 +315,88 @@ impl WorkerSupervisor {
         };
         Ok((child, record))
     }
+
+    fn prepare_worker_control_plane(&self, worker_id: &str) -> Result<(), WorkerRuntimeError> {
+        for dir in [
+            self.home.worker_requests_dir(&self.node.node_id, worker_id),
+            self.home
+                .worker_responses_dir(&self.node.node_id, worker_id),
+            self.home
+                .worker_checkpoints_dir(&self.node.node_id, worker_id),
+        ] {
+            fs::create_dir_all(&dir)?;
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_file() {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+
+        for path in [
+            self.home
+                .worker_heartbeat_path(&self.node.node_id, worker_id),
+            self.home.worker_health_path(&self.node.node_id, worker_id),
+            self.home.worker_metrics_path(&self.node.node_id, worker_id),
+        ] {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn trainer_rpc(
+        &self,
+        worker_id: &str,
+        method: TrainerWorkerRpcMethod,
+        payload: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<TrainerWorkerRpcResponse, WorkerRuntimeError> {
+        let managed = self
+            .workers
+            .get(worker_id)
+            .ok_or_else(|| WorkerRuntimeError::UnknownWorker(worker_id.to_string()))?;
+        if managed.spec.trainer_launch.is_none() {
+            return Err(WorkerRuntimeError::InvalidSpec(format!(
+                "worker {worker_id} is not a trainer worker"
+            )));
+        }
+
+        let request_id = next_request_id(worker_id);
+        let request = TrainerWorkerRpcRequest {
+            request_id: request_id.clone(),
+            session_id: None,
+            method,
+            payload,
+        };
+        let request_path = self
+            .home
+            .worker_requests_dir(&self.node.node_id, worker_id)
+            .join(format!("{request_id}.json"));
+        let response_path = self
+            .home
+            .worker_responses_dir(&self.node.node_id, worker_id)
+            .join(format!("{request_id}.json"));
+        if response_path.exists() {
+            fs::remove_file(&response_path)?;
+        }
+        self.home.write_json(&request_path, &request)?;
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if response_path.exists() {
+                let response: TrainerWorkerRpcResponse = self.home.read_json(&response_path)?;
+                return Ok(response);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(WorkerRuntimeError::InvalidState(format!(
+                    "trainer rpc timed out for worker {worker_id}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 fn validate_worker_process_spec(spec: &WorkerProcessSpec) -> Result<(), WorkerRuntimeError> {
@@ -263,6 +413,9 @@ fn validate_worker_process_spec(spec: &WorkerProcessSpec) -> Result<(), WorkerRu
         return Err(WorkerRuntimeError::InvalidSpec(
             "heartbeat_ttl_ms and capacity_units must be positive".to_string(),
         ));
+    }
+    if let Some(launch) = &spec.trainer_launch {
+        launch.validate().map_err(WorkerRuntimeError::InvalidSpec)?;
     }
     Ok(())
 }
@@ -291,14 +444,46 @@ fn missed_heartbeat(
     Ok((now - heartbeat).whole_milliseconds() > i128::from(ttl_ms))
 }
 
+fn refresh_heartbeat_from_disk(
+    home: &RuntimeHome,
+    node_id: &str,
+    managed: &mut ManagedWorker,
+) -> Result<(), WorkerRuntimeError> {
+    if managed.spec.trainer_launch.is_none() {
+        return Ok(());
+    }
+    let path = home.worker_heartbeat_path(node_id, &managed.spec.worker_id);
+    if !path.exists() {
+        return Ok(());
+    }
+    let heartbeat: WorkerHeartbeat = home.read_json(&path)?;
+    if managed.record.last_heartbeat_at.as_deref() != Some(heartbeat.observed_at.as_str()) {
+        managed.record.last_heartbeat_at = Some(heartbeat.observed_at);
+        managed.record.status = WorkerProcessStatus::Running;
+        managed.record.last_error = None;
+    }
+    Ok(())
+}
+
+fn next_request_id(worker_id: &str) -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("{worker_id}-{nonce}")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
 
     use shared::{
-        DrainCoordinatorConfig, DrainDirectiveKind, PlacementRequest, PlacementWorkerState,
-        RestartPolicy, RoleKind, SampleEnvelope, SampleTransportConfig, WorkloadKind,
+        DrainCoordinatorConfig, DrainDirectiveKind, ExternalTrainerBackend, PlacementRequest,
+        PlacementWorkerState, PythonRuntimeManager, RestartPolicy, RoleKind, SampleEnvelope,
+        SampleTransportConfig, TrainerWorkerFramework, TrainerWorkerLaunchSpec,
+        TrainerWorkerProtocol, TrainerWorkerRpcMethod, WorkloadKind,
     };
     use tempfile::TempDir;
 
@@ -435,6 +620,7 @@ mod tests {
                 ],
                 env: Vec::new(),
                 cwd: None,
+                trainer_launch: None,
                 heartbeat_ttl_ms: 50,
                 restart_policy: RestartPolicy {
                     max_restarts: 1,
@@ -485,6 +671,7 @@ mod tests {
                 ],
                 env: Vec::new(),
                 cwd: None,
+                trainer_launch: None,
                 heartbeat_ttl_ms: 10,
                 restart_policy: RestartPolicy {
                     max_restarts: 1,
@@ -517,5 +704,79 @@ mod tests {
             .worker_record("worker-timeout")
             .expect("worker record");
         assert_eq!(record.status, WorkerProcessStatus::Restarting);
+    }
+
+    #[test]
+    fn supervisor_launches_internal_pytorch_worker_and_serves_health_rpc() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let mut supervisor = WorkerSupervisor::new(RuntimeHome::new(tempdir.path()))
+            .expect("supervisor should build");
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let python_root = workspace_root.join("python");
+        let launch = TrainerWorkerLaunchSpec {
+            backend: ExternalTrainerBackend::PytorchWorker,
+            runtime_family: shared::RuntimeFamily::Sft,
+            framework: TrainerWorkerFramework::Pytorch,
+            runtime_manager: PythonRuntimeManager::Uv,
+            protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            project_root: workspace_root.clone(),
+            module: "zipml_torch_worker".to_string(),
+            args: vec!["--poll-interval-ms".to_string(), "20".to_string()],
+            env: vec![("PYTHONPATH".to_string(), python_root.display().to_string())],
+            frozen_lockfile: false,
+        };
+        let mut env = launch.required_env();
+        env.extend(launch.env.clone());
+        supervisor
+            .launch(WorkerProcessSpec {
+                worker_id: "worker-pytorch".to_string(),
+                network_id: "net-1".to_string(),
+                device_id: "device-pytorch".to_string(),
+                role: RoleKind::Learner,
+                workload_kind: WorkloadKind::Sft,
+                command: vec![
+                    "python3".to_string(),
+                    "-m".to_string(),
+                    "zipml_torch_worker".to_string(),
+                    "--poll-interval-ms".to_string(),
+                    "20".to_string(),
+                ],
+                env,
+                cwd: Some(workspace_root),
+                trainer_launch: Some(launch),
+                heartbeat_ttl_ms: 1_000,
+                restart_policy: RestartPolicy {
+                    max_restarts: 0,
+                    restart_backoff_ms: 0,
+                    restart_on_clean_exit: false,
+                },
+                capacity_units: 2,
+            })
+            .expect("worker should launch");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let health = loop {
+            match supervisor.trainer_health("worker-pytorch", Duration::from_millis(500)) {
+                Ok(health) => break health,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50))
+                }
+                Err(error) => panic!("trainer health failed: {error}"),
+            }
+        };
+        assert_eq!(health.backend, ExternalTrainerBackend::PytorchWorker);
+        assert!(matches!(
+            health.status.as_str(),
+            "ready" | "degraded_missing_torch"
+        ));
+
+        supervisor
+            .trainer_rpc(
+                "worker-pytorch",
+                TrainerWorkerRpcMethod::Shutdown,
+                serde_json::json!({}),
+                Duration::from_secs(1),
+            )
+            .expect("shutdown request should succeed");
     }
 }

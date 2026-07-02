@@ -30,14 +30,14 @@ use shared::{
     PersistenceEntityKind, PlannerIntent, PlannerWorkloadRequest, PolicyPublication,
     PolicyPublicationAuthorization, PolicyPublicationAuthorizationRecord, PolicyScope,
     PrecisionMode, ProviderCompatibilityClass, ProviderMemoryBudget, ProviderRejectionCode,
-    PublicationChannelKind, PunchPathReason, PunchPathStrategy, RecoveryEventRecord,
-    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
-    ReleaseGateReportRecord, ReleaseStage, ReplayCacheEntryRecord, ReplayTrace, RestoreTargetKind,
-    ResumeMode, ResumePlan, RetentionClass, RewardAttachment, RlActorStatus, RlActorVersionState,
-    RlLearnWorkloadContract, RlLearnerCommitRecord, RlLearnerPolicyMode, RlLearnerStatusSnapshot,
-    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
-    RlProvenanceBinding, RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy,
+    PublicationChannelKind, PunchPathReason, PunchPathStrategy, PythonRuntimeManager,
+    RecoveryEventRecord, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
+    RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
+    RegroupStrategy, ReleaseGateReportRecord, ReleaseStage, ReplayCacheEntryRecord, ReplayTrace,
+    RestoreTargetKind, ResumeMode, ResumePlan, RetentionClass, RewardAttachment, RlActorStatus,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerCommitRecord, RlLearnerPolicyMode,
+    RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord,
+    RlPolicyVersion, RlProvenanceBinding, RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy,
     RlReplayCandidate, RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy,
     RoleAssignment, RoleGroup, RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord,
     RolePermissionRule, RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
@@ -51,16 +51,17 @@ use shared::{
     SensitiveActionAuditEvent, SensitiveActionAuditEventRecord, SensitiveActionKind,
     StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, StructuredEventField,
     TeacherModelProviderKind, TeacherModelRunProvenance, TeacherModelRunProvenanceRecord, Tier,
-    TrainingJob, TrainingJobRecord, TransportAdmissionRejectionReason, TransportBandwidthDemand,
-    TransportCapabilityTier, TransportClassTelemetry, TransportDataplaneStatus,
-    TransportDropAccounting, TransportDropReason, TransportEnvelope, TransportPathKind,
-    TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy, TransportQueueDirection,
-    TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationMetricSnapshot,
-    VerificationProviderShape, VerificationRunRecord, VerificationRunnerKind, VerifierAttachment,
-    WorkAssignmentRecord, WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord,
-    WorkSchedulingPolicy, WorkSegment, WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk,
-    WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus, WorkerTrustProfile,
-    WorkerTrustRecord, WorkloadKind,
+    TrainerWorkerFramework, TrainerWorkerLaunchSpec, TrainerWorkerProtocol, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob, TrainingJobRecord,
+    TransportAdmissionRejectionReason, TransportBandwidthDemand, TransportCapabilityTier,
+    TransportClassTelemetry, TransportDataplaneStatus, TransportDropAccounting,
+    TransportDropReason, TransportEnvelope, TransportPathKind, TransportPeerCapabilities,
+    TransportPeerPathStatus, TransportPolicy, TransportQueueDirection, TransportQueueOccupancy,
+    TransportTrafficClass, TrustTier, VerificationMetricSnapshot, VerificationProviderShape,
+    VerificationRunRecord, VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord,
+    WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
+    WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
+    WorkerProcessStatus, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
 };
 
 #[test]
@@ -118,7 +119,14 @@ fn canonical_agentic_stack_contracts_bind_roles_transport_and_verification() {
 fn trainer_interop_is_explicit_and_scoped() {
     let policies = canonical_trainer_interop_policies();
 
-    assert_eq!(policies.len(), 4);
+    assert_eq!(policies.len(), 5);
+    assert!(policies.iter().any(
+        |policy| policy.backend == ExternalTrainerBackend::PytorchWorker
+            && policy.allowed_roles == vec![RoleKind::Learner]
+            && policy
+                .supported_runtime_families
+                .contains(&RuntimeFamily::Preference)
+    ));
     assert!(policies
         .iter()
         .any(|policy| policy.backend == ExternalTrainerBackend::OpenRlhf
@@ -147,6 +155,7 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
         ],
         env: vec![("ZIPML_ENV".to_string(), "prod".to_string())],
         cwd: Some("/tmp".into()),
+        trainer_launch: None,
         heartbeat_ttl_ms: 5_000,
         restart_policy: shared::RestartPolicy {
             max_restarts: 3,
@@ -202,6 +211,94 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
         serde_json::to_value(&chunk).expect("serialize worker log")["next_offset"],
         10
     );
+}
+
+#[test]
+fn trainer_worker_launch_contracts_are_uv_managed_and_round_trip() {
+    let launch = TrainerWorkerLaunchSpec {
+        backend: ExternalTrainerBackend::PytorchWorker,
+        runtime_family: RuntimeFamily::Sft,
+        framework: TrainerWorkerFramework::Pytorch,
+        runtime_manager: PythonRuntimeManager::Uv,
+        protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+        project_root: "/tmp/zipml".into(),
+        module: "zipml_torch_worker".to_string(),
+        args: vec!["--worker-mode".to_string(), "learner".to_string()],
+        env: vec![("ZIPML_LOG_LEVEL".to_string(), "info".to_string())],
+        frozen_lockfile: true,
+    };
+
+    let spec = WorkerProcessSpec::trainer_worker(
+        "worker-trainer",
+        "net-zipml",
+        "device-trainer",
+        RoleKind::Learner,
+        WorkloadKind::Sft,
+        Some("/tmp/zipml".into()),
+        5_000,
+        shared::RestartPolicy::default(),
+        4,
+        launch.clone(),
+    )
+    .expect("trainer worker spec");
+
+    assert_eq!(
+        spec.command,
+        vec![
+            "uv",
+            "run",
+            "--project",
+            "/tmp/zipml",
+            "--frozen",
+            "python",
+            "-m",
+            "zipml_torch_worker",
+            "--worker-mode",
+            "learner",
+        ]
+    );
+    assert!(spec.env.contains(&(
+        "ZIPML_TRAINER_BACKEND".to_string(),
+        "pytorch_worker".to_string()
+    )));
+    assert!(spec.trainer_launch.is_some());
+
+    let json = serde_json::to_value(&spec).expect("serialize trainer worker spec");
+    assert_eq!(json["trainer_launch"]["runtime_manager"], "uv");
+    assert_eq!(
+        json["trainer_launch"]["protocol"],
+        "zipml_trainer_worker_v1"
+    );
+}
+
+#[test]
+fn trainer_worker_rpc_contracts_round_trip_with_payloads() {
+    let request = TrainerWorkerRpcRequest {
+        request_id: "req-1".to_string(),
+        session_id: Some("session-1".to_string()),
+        method: TrainerWorkerRpcMethod::RunMicroBatch,
+        payload: serde_json::json!({
+            "batch_size": 8,
+            "sequence_length": 4096
+        }),
+    };
+    let response = TrainerWorkerRpcResponse {
+        request_id: request.request_id.clone(),
+        success: true,
+        payload: Some(serde_json::json!({
+            "loss": 1.25,
+            "tokens_processed": 32768
+        })),
+        error: None,
+    };
+
+    let request_json = serde_json::to_value(&request).expect("serialize trainer request");
+    assert_eq!(request_json["method"], "run_micro_batch");
+    assert_eq!(request_json["payload"]["batch_size"], 8);
+
+    let response_json = serde_json::to_value(&response).expect("serialize trainer response");
+    assert_eq!(response_json["success"], true);
+    assert_eq!(response_json["payload"]["tokens_processed"], 32768);
 }
 
 #[test]

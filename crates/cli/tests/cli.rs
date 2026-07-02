@@ -270,6 +270,7 @@ fn seed_live_worker_runtime(temp: &TempDir) -> (PathBuf, String, String) {
         ],
         env: Vec::new(),
         cwd: None,
+        trainer_launch: None,
         heartbeat_ttl_ms: 5_000,
         restart_policy: shared::RestartPolicy {
             max_restarts: 0,

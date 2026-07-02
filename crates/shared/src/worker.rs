@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::architecture::{ExternalTrainerBackend, RuntimeFamily};
 use crate::runtime::{RoleKind, WorkloadKind};
 use crate::scheduler::SchedulerBlockedReason;
 
@@ -163,10 +165,190 @@ pub struct WorkerProcessSpec {
     pub env: Vec<(String, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trainer_launch: Option<TrainerWorkerLaunchSpec>,
     pub heartbeat_ttl_ms: u64,
     #[serde(default)]
     pub restart_policy: RestartPolicy,
     pub capacity_units: u32,
+}
+
+impl WorkerProcessSpec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn trainer_worker(
+        worker_id: impl Into<String>,
+        network_id: impl Into<String>,
+        device_id: impl Into<String>,
+        role: RoleKind,
+        workload_kind: WorkloadKind,
+        cwd: Option<PathBuf>,
+        heartbeat_ttl_ms: u64,
+        restart_policy: RestartPolicy,
+        capacity_units: u32,
+        launch: TrainerWorkerLaunchSpec,
+    ) -> Result<Self, String> {
+        launch.validate()?;
+        let mut env = launch.required_env();
+        env.extend(launch.env.clone());
+        Ok(Self {
+            worker_id: worker_id.into(),
+            network_id: network_id.into(),
+            device_id: device_id.into(),
+            role,
+            workload_kind,
+            command: launch.build_command()?,
+            env,
+            cwd,
+            trainer_launch: Some(launch),
+            heartbeat_ttl_ms,
+            restart_policy,
+            capacity_units,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonRuntimeManager {
+    Uv,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainerWorkerFramework {
+    Pytorch,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainerWorkerProtocol {
+    ZipmlTrainerWorkerV1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerLaunchSpec {
+    pub backend: ExternalTrainerBackend,
+    pub runtime_family: RuntimeFamily,
+    pub framework: TrainerWorkerFramework,
+    pub runtime_manager: PythonRuntimeManager,
+    pub protocol: TrainerWorkerProtocol,
+    pub project_root: PathBuf,
+    pub module: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default = "default_true")]
+    pub frozen_lockfile: bool,
+}
+
+impl TrainerWorkerLaunchSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.backend != ExternalTrainerBackend::PytorchWorker {
+            return Err("trainer worker launch spec must use pytorch_worker backend".to_string());
+        }
+        if self.framework != TrainerWorkerFramework::Pytorch {
+            return Err("trainer worker launch spec must use pytorch framework".to_string());
+        }
+        if self.runtime_manager != PythonRuntimeManager::Uv {
+            return Err("trainer workers must be launched with uv".to_string());
+        }
+        if self.module.trim().is_empty() {
+            return Err("trainer worker module is required".to_string());
+        }
+        if self.project_root.as_os_str().is_empty() {
+            return Err("trainer worker project_root is required".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn build_command(&self) -> Result<Vec<String>, String> {
+        self.validate()?;
+        let mut command = vec![
+            "uv".to_string(),
+            "run".to_string(),
+            "--project".to_string(),
+            self.project_root.display().to_string(),
+        ];
+        if self.frozen_lockfile {
+            command.push("--frozen".to_string());
+        }
+        command.push("python".to_string());
+        command.push("-m".to_string());
+        command.push(self.module.clone());
+        command.extend(self.args.iter().cloned());
+        Ok(command)
+    }
+
+    pub fn required_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "ZIPML_TRAINER_BACKEND".to_string(),
+                "pytorch_worker".to_string(),
+            ),
+            (
+                "ZIPML_TRAINER_PROTOCOL".to_string(),
+                "zipml_trainer_worker_v1".to_string(),
+            ),
+            (
+                "ZIPML_RUNTIME_FAMILY".to_string(),
+                runtime_family_label(self.runtime_family).to_string(),
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainerWorkerRpcMethod {
+    HealthCheck,
+    StartSession,
+    RestoreCheckpoint,
+    RunMicroBatch,
+    FinishOptimizerStep,
+    WriteCheckpoint,
+    PublishExport,
+    RunPreferenceWindow,
+    PublishMetrics,
+    RunRlUpdate,
+    PublishPolicy,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerRpcRequest {
+    pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub method: TrainerWorkerRpcMethod,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerRpcError {
+    pub code: String,
+    pub message: String,
+    pub retriable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerRpcResponse {
+    pub request_id: String,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<TrainerWorkerRpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerHealth {
+    pub backend: ExternalTrainerBackend,
+    pub runtime_family: RuntimeFamily,
+    pub framework: TrainerWorkerFramework,
+    pub runtime_manager: PythonRuntimeManager,
+    pub protocol: TrainerWorkerProtocol,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,4 +400,19 @@ pub struct WorkerLogChunk {
     pub worker_id: String,
     pub next_offset: u64,
     pub chunk: String,
+}
+
+fn runtime_family_label(value: RuntimeFamily) -> &'static str {
+    match value {
+        RuntimeFamily::Rollout => "rollout",
+        RuntimeFamily::Sft => "sft",
+        RuntimeFamily::Preference => "preference",
+        RuntimeFamily::Rl => "rl",
+        RuntimeFamily::SyncTrain => "sync_train",
+        RuntimeFamily::AsyncTrain => "async_train",
+    }
+}
+
+fn default_true() -> bool {
+    true
 }

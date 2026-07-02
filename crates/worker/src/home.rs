@@ -80,6 +80,39 @@ impl RuntimeHome {
         self.worker_dir(node_id, worker_id).join("state.json")
     }
 
+    pub fn worker_control_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_dir(node_id, worker_id).join("control")
+    }
+
+    pub fn worker_requests_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id).join("requests")
+    }
+
+    pub fn worker_responses_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("responses")
+    }
+
+    pub fn worker_heartbeat_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("heartbeat.json")
+    }
+
+    pub fn worker_health_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("health.json")
+    }
+
+    pub fn worker_metrics_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("metrics.json")
+    }
+
+    pub fn worker_checkpoints_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("checkpoints")
+    }
+
     pub fn worker_log_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
         self.logs_dir()
             .join(node_id)
@@ -99,6 +132,9 @@ impl RuntimeHome {
         worker_id: &str,
     ) -> Result<(), WorkerRuntimeError> {
         fs::create_dir_all(self.worker_dir(node_id, worker_id))?;
+        fs::create_dir_all(self.worker_requests_dir(node_id, worker_id))?;
+        fs::create_dir_all(self.worker_responses_dir(node_id, worker_id))?;
+        fs::create_dir_all(self.worker_checkpoints_dir(node_id, worker_id))?;
         fs::create_dir_all(self.logs_dir().join(node_id))?;
         Ok(())
     }

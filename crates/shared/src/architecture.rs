@@ -40,6 +40,7 @@ pub enum RuntimeOwnershipMode {
 #[serde(rename_all = "snake_case")]
 pub enum ExternalTrainerBackend {
     ZipmlNative,
+    PytorchWorker,
     Trl,
     OpenRlhf,
     Unsloth,
@@ -190,6 +191,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::Unsloth,
                 ExternalTrainerBackend::LlamaFactory,
@@ -208,6 +210,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::Unsloth,
                 ExternalTrainerBackend::LlamaFactory,
@@ -222,6 +225,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::LlamaFactory,
             ],
@@ -239,6 +243,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -257,6 +262,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -275,6 +281,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -298,6 +305,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -321,6 +329,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
             allowed_trainer_backends: vec![
                 ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::PytorchWorker,
                 ExternalTrainerBackend::OpenRlhf,
             ],
         },
@@ -354,6 +363,19 @@ pub fn canonical_workload_support_policy(workload_kind: WorkloadKind) -> Workloa
 
 pub fn canonical_trainer_interop_policies() -> Vec<TrainerInteropPolicy> {
     vec![
+        TrainerInteropPolicy {
+            backend: ExternalTrainerBackend::PytorchWorker,
+            supported_runtime_families: vec![
+                RuntimeFamily::Sft,
+                RuntimeFamily::Preference,
+                RuntimeFamily::Rl,
+            ],
+            allowed_roles: vec![RoleKind::Learner],
+            required_boundaries: vec![
+                "zipml owns worker supervision, placement, replay lineage, checkpoint lineage, and publication".to_string(),
+                "PyTorch worker executes only the local learner loop over the rust-owned worker protocol and uv-managed runtime".to_string(),
+            ],
+        },
         TrainerInteropPolicy {
             backend: ExternalTrainerBackend::Trl,
             supported_runtime_families: vec![RuntimeFamily::Sft, RuntimeFamily::Preference],
