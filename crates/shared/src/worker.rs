@@ -338,6 +338,50 @@ impl<T> TrainerWorkerPayload<T> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerStartPayload<R, A, C> {
+    pub request: R,
+    pub assets: A,
+    pub config: C,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerArtifactStartPayload<R> {
+    pub request: R,
+    pub artifact_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerCheckpointPayload<C> {
+    pub checkpoint: C,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerSlicePayload<S> {
+    pub slice: S,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerRequestPayload<R> {
+    pub request: R,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerFinishOptimizerStepPayload {
+    pub window_id: String,
+    pub optimizer_step: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerExportPayload<E> {
+    pub export: E,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerPublicationPayload<P> {
+    pub publication: P,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrainerWorkerRpcRequest {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

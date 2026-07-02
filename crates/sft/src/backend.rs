@@ -5,8 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use shared::{
-    ExternalTrainerBackend, RoleAssignment, TrainerWorkerKind, TrainerWorkerPayload,
-    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob,
+    ExternalTrainerBackend, RoleAssignment, TrainerWorkerCheckpointPayload,
+    TrainerWorkerExportPayload, TrainerWorkerFinishOptimizerStepPayload, TrainerWorkerKind,
+    TrainerWorkerPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainerWorkerSlicePayload, TrainerWorkerStartPayload, TrainingJob,
 };
 
 use crate::types::{
@@ -282,39 +284,6 @@ pub struct NativeSftTrainerBackend {
     config: NativeTrainerConfig,
     datasets: HashMap<PathBuf, Vec<NativeTrainingSample>>,
     sessions: HashMap<String, ActiveSessionState>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftStartPayload {
-    request: BackendStartRequest,
-    assets: NativeTrainerAssets,
-    config: NativeTrainerConfig,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftRestorePayload {
-    checkpoint: LearnerCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftMicroBatchPayload {
-    slice: MicroBatchSlice,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftFinishPayload {
-    window_id: String,
-    optimizer_step: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftCheckpointPayload {
-    checkpoint: LearnerCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchSftExportPayload {
-    export: ExportArtifact,
 }
 
 impl NativeSftTrainerBackend {
@@ -962,7 +931,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             None,
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftStartPayload {
+                TrainerWorkerStartPayload {
                     request: request.clone(),
                     assets: self.assets.clone(),
                     config: self.config.clone(),
@@ -981,7 +950,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftRestorePayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -999,7 +968,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftMicroBatchPayload {
+                TrainerWorkerSlicePayload {
                     slice: slice.clone(),
                 },
             ),
@@ -1017,7 +986,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftFinishPayload {
+                TrainerWorkerFinishOptimizerStepPayload {
                     window_id: window_id.to_string(),
                     optimizer_step,
                 },
@@ -1035,7 +1004,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftCheckpointPayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -1053,7 +1022,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Sft,
-                PytorchSftExportPayload {
+                TrainerWorkerExportPayload {
                     export: export.clone(),
                 },
             ),

@@ -2,8 +2,9 @@ use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRunti
 use serde::{Deserialize, Serialize};
 use shared::{
     ExternalTrainerBackend, ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace,
-    RolloutTraceEnvelope, TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerRpcMethod,
-    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob,
+    RolloutTraceEnvelope, TrainerWorkerCheckpointPayload, TrainerWorkerKind, TrainerWorkerPayload,
+    TrainerWorkerPublicationPayload, TrainerWorkerRequestPayload, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainerWorkerStartPayload, TrainingJob,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -105,33 +106,6 @@ pub struct PytorchRlTrainerBackend {
 pub enum SelectedRlTrainerBackend {
     Native(NativeRlTrainerBackend),
     Pytorch(PytorchRlTrainerBackend),
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchRlStartPayload {
-    request: BackendStartRequest,
-    assets: NativeRlTrainerAssets,
-    config: NativeRlConfig,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchRlRestorePayload {
-    checkpoint: RlLearnerCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchRlUpdatePayload {
-    request: BackendUpdateRequest,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchRlCheckpointPayload {
-    checkpoint: RlLearnerCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchRlPublicationPayload {
-    publication: RlPolicyPublicationRecord,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -996,7 +970,7 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
             None,
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
-                PytorchRlStartPayload {
+                TrainerWorkerStartPayload {
                     request: request.clone(),
                     assets: self.assets.clone(),
                     config: self.config.clone(),
@@ -1015,7 +989,7 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
-                PytorchRlRestorePayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -1033,7 +1007,7 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
-                PytorchRlUpdatePayload {
+                TrainerWorkerRequestPayload {
                     request: request.clone(),
                 },
             ),
@@ -1050,7 +1024,7 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
-                PytorchRlCheckpointPayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -1068,7 +1042,7 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
-                PytorchRlPublicationPayload {
+                TrainerWorkerPublicationPayload {
                     publication: publication.clone(),
                 },
             ),

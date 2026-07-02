@@ -51,16 +51,17 @@ use shared::{
     SensitiveActionAuditEvent, SensitiveActionAuditEventRecord, SensitiveActionKind,
     StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, StructuredEventField,
     TeacherModelProviderKind, TeacherModelRunProvenance, TeacherModelRunProvenanceRecord, Tier,
-    TrainerWorkerBootstrapRequest, TrainerWorkerFramework, TrainerWorkerLaunchSpec,
-    TrainerWorkerProtocol, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, TrainingJob, TrainingJobRecord, TransportAdmissionRejectionReason,
-    TransportBandwidthDemand, TransportCapabilityTier, TransportClassTelemetry,
-    TransportDataplaneStatus, TransportDropAccounting, TransportDropReason, TransportEnvelope,
-    TransportPathKind, TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy,
-    TransportQueueDirection, TransportQueueOccupancy, TransportTrafficClass, TrustTier,
-    VerificationMetricSnapshot, VerificationProviderShape, VerificationRunRecord,
-    VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord, WorkClaimMode,
-    WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
+    TrainerWorkerBootstrapRequest, TrainerWorkerFramework, TrainerWorkerKind,
+    TrainerWorkerLaunchSpec, TrainerWorkerPayload, TrainerWorkerProtocol,
+    TrainerWorkerRequestPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainerWorkerStartPayload, TrainingJob, TrainingJobRecord,
+    TransportAdmissionRejectionReason, TransportBandwidthDemand, TransportCapabilityTier,
+    TransportClassTelemetry, TransportDataplaneStatus, TransportDropAccounting,
+    TransportDropReason, TransportEnvelope, TransportPathKind, TransportPeerCapabilities,
+    TransportPeerPathStatus, TransportPolicy, TransportQueueDirection, TransportQueueOccupancy,
+    TransportTrafficClass, TrustTier, VerificationMetricSnapshot, VerificationProviderShape,
+    VerificationRunRecord, VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord,
+    WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
     WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
     WorkerProcessStatus, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
 };
@@ -290,14 +291,25 @@ fn trainer_worker_launch_contracts_are_uv_managed_and_round_trip() {
 
 #[test]
 fn trainer_worker_rpc_contracts_round_trip_with_payloads() {
+    let payload = TrainerWorkerPayload::new(
+        TrainerWorkerKind::Sft,
+        TrainerWorkerStartPayload {
+            request: serde_json::json!({
+                "samples_per_window": 8
+            }),
+            assets: serde_json::json!({
+                "model_version_id": "model-1"
+            }),
+            config: serde_json::json!({
+                "gradient_accumulation_steps": 4
+            }),
+        },
+    );
     let request = TrainerWorkerRpcRequest {
         request_id: "req-1".to_string(),
         session_id: Some("session-1".to_string()),
         method: TrainerWorkerRpcMethod::RunMicroBatch,
-        payload: serde_json::json!({
-            "batch_size": 8,
-            "sequence_length": 4096
-        }),
+        payload: serde_json::to_value(&payload).expect("serialize trainer worker payload"),
     };
     let response = TrainerWorkerRpcResponse {
         request_id: request.request_id.clone(),
@@ -311,7 +323,34 @@ fn trainer_worker_rpc_contracts_round_trip_with_payloads() {
 
     let request_json = serde_json::to_value(&request).expect("serialize trainer request");
     assert_eq!(request_json["method"], "run_micro_batch");
-    assert_eq!(request_json["payload"]["batch_size"], 8);
+    assert_eq!(request_json["payload"]["trainer_kind"], "sft");
+    assert_eq!(request_json["payload"]["request"]["samples_per_window"], 8);
+    assert_eq!(
+        request_json["payload"]["assets"]["model_version_id"],
+        "model-1"
+    );
+    assert_eq!(
+        request_json["payload"]["config"]["gradient_accumulation_steps"],
+        4
+    );
+
+    let request_payload: TrainerWorkerPayload<
+        TrainerWorkerStartPayload<serde_json::Value, serde_json::Value, serde_json::Value>,
+    > = serde_json::from_value(request.payload.clone()).expect("deserialize worker payload");
+    assert_eq!(request_payload.trainer_kind, TrainerWorkerKind::Sft);
+    assert_eq!(request_payload.body.request["samples_per_window"], 8);
+
+    let update_payload = TrainerWorkerPayload::new(
+        TrainerWorkerKind::Rl,
+        TrainerWorkerRequestPayload {
+            request: serde_json::json!({
+                "update_id": "update-1"
+            }),
+        },
+    );
+    let update_json = serde_json::to_value(&update_payload).expect("serialize update payload");
+    assert_eq!(update_json["trainer_kind"], "rl");
+    assert_eq!(update_json["request"]["update_id"], "update-1");
 
     let response_json = serde_json::to_value(&response).expect("serialize trainer response");
     assert_eq!(response_json["success"], true);

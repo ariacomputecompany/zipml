@@ -10,8 +10,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use shared::{
-    ExternalTrainerBackend, TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerRpcMethod,
-    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    ExternalTrainerBackend, TrainerWorkerArtifactStartPayload, TrainerWorkerCheckpointPayload,
+    TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerPublicationPayload,
+    TrainerWorkerRequestPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,32 +111,6 @@ pub struct PytorchPreferenceBackend {
 pub enum SelectedPreferenceBackend {
     Native(NativePreferenceBackend),
     Pytorch(PytorchPreferenceBackend),
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchPreferenceStartPayload {
-    request: BackendStartRequest,
-    artifact_root: PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchPreferenceRestorePayload {
-    checkpoint: RuntimeCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchPreferenceWindowPayload {
-    request: BackendWindowRequest,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchPreferenceCheckpointPayload {
-    checkpoint: RuntimeCheckpoint,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct PytorchPreferenceMetricsPayload {
-    publication: PreferenceMetricPublication,
 }
 
 #[derive(Debug, Clone)]
@@ -661,7 +637,7 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
             None,
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                PytorchPreferenceStartPayload {
+                TrainerWorkerArtifactStartPayload {
                     request: request.clone(),
                     artifact_root: self.artifact_root.clone(),
                 },
@@ -679,7 +655,7 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                PytorchPreferenceRestorePayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -697,7 +673,7 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                PytorchPreferenceWindowPayload {
+                TrainerWorkerRequestPayload {
                     request: request.clone(),
                 },
             ),
@@ -714,7 +690,7 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                PytorchPreferenceCheckpointPayload {
+                TrainerWorkerCheckpointPayload {
                     checkpoint: checkpoint.clone(),
                 },
             ),
@@ -732,7 +708,7 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                PytorchPreferenceMetricsPayload {
+                TrainerWorkerPublicationPayload {
                     publication: publication.clone(),
                 },
             ),
