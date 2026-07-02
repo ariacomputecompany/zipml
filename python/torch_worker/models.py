@@ -160,9 +160,154 @@ class PreferenceSessionState:
 
 
 @dataclass(slots=True)
+class RlUpdateSummary:
+    update_id: str
+    algorithm: str
+    optimizer_step: int
+    optimizer_steps_applied: int
+    admitted_replay_count: int
+    sample_count: int
+    minibatch_count: int
+    effective_learning_rate: float
+    policy_loss: float
+    value_loss: float
+    kl_penalty: float
+    entropy_bonus: float
+    reward_mean: float
+    reward_stddev: float
+    normalized_advantage_mean: float
+    importance_weight_mean: float
+    gradient_norm: float
+    clipped_gradient_norm: float
+    value_bias: float
+    off_policy_corrections: int
+
+    def to_json(self) -> JsonDict:
+        return {
+            "update_id": self.update_id,
+            "algorithm": self.algorithm,
+            "optimizer_step": self.optimizer_step,
+            "optimizer_steps_applied": self.optimizer_steps_applied,
+            "admitted_replay_count": self.admitted_replay_count,
+            "sample_count": self.sample_count,
+            "minibatch_count": self.minibatch_count,
+            "effective_learning_rate": self.effective_learning_rate,
+            "policy_loss": self.policy_loss,
+            "value_loss": self.value_loss,
+            "kl_penalty": self.kl_penalty,
+            "entropy_bonus": self.entropy_bonus,
+            "reward_mean": self.reward_mean,
+            "reward_stddev": self.reward_stddev,
+            "normalized_advantage_mean": self.normalized_advantage_mean,
+            "importance_weight_mean": self.importance_weight_mean,
+            "gradient_norm": self.gradient_norm,
+            "clipped_gradient_norm": self.clipped_gradient_norm,
+            "value_bias": self.value_bias,
+            "off_policy_corrections": self.off_policy_corrections,
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> "RlUpdateSummary":
+        return cls(
+            update_id=str(payload["update_id"]),
+            algorithm=str(payload["algorithm"]),
+            optimizer_step=int(payload["optimizer_step"]),
+            optimizer_steps_applied=int(payload["optimizer_steps_applied"]),
+            admitted_replay_count=int(payload["admitted_replay_count"]),
+            sample_count=int(payload["sample_count"]),
+            minibatch_count=int(payload["minibatch_count"]),
+            effective_learning_rate=float(payload["effective_learning_rate"]),
+            policy_loss=float(payload["policy_loss"]),
+            value_loss=float(payload["value_loss"]),
+            kl_penalty=float(payload["kl_penalty"]),
+            entropy_bonus=float(payload["entropy_bonus"]),
+            reward_mean=float(payload["reward_mean"]),
+            reward_stddev=float(payload["reward_stddev"]),
+            normalized_advantage_mean=float(payload["normalized_advantage_mean"]),
+            importance_weight_mean=float(payload["importance_weight_mean"]),
+            gradient_norm=float(payload["gradient_norm"]),
+            clipped_gradient_norm=float(payload["clipped_gradient_norm"]),
+            value_bias=float(payload["value_bias"]),
+            off_policy_corrections=int(payload["off_policy_corrections"]),
+        )
+
+
+@dataclass(slots=True)
+class RlSessionSnapshot:
+    session_id: str
+    job_id: str
+    policy_sequence: int = 0
+    optimizer_step: int = 0
+    published_policy_count: int = 0
+    processed_replay_count: int = 0
+    processed_sample_count: int = 0
+    processed_token_count: int = 0
+    running_reward_mean: float = 0.0
+    running_reward_variance: float = 0.0
+    running_kl_mean: float = 0.0
+    value_bias: float = 0.0
+    optimizer_momentum: float = 0.0
+    loss_scale: float = 1.0
+    last_backend_state_reference: str = ""
+    last_checkpoint_id: str | None = None
+    last_update: RlUpdateSummary | None = None
+    published_policy_ids: list[str] = field(default_factory=list)
+
+    def to_json(self) -> JsonDict:
+        return {
+            "session_id": self.session_id,
+            "job_id": self.job_id,
+            "policy_sequence": self.policy_sequence,
+            "optimizer_step": self.optimizer_step,
+            "published_policy_count": self.published_policy_count,
+            "processed_replay_count": self.processed_replay_count,
+            "processed_sample_count": self.processed_sample_count,
+            "processed_token_count": self.processed_token_count,
+            "running_reward_mean": self.running_reward_mean,
+            "running_reward_variance": self.running_reward_variance,
+            "running_kl_mean": self.running_kl_mean,
+            "value_bias": self.value_bias,
+            "optimizer_momentum": self.optimizer_momentum,
+            "loss_scale": self.loss_scale,
+            "last_backend_state_reference": self.last_backend_state_reference,
+            "last_checkpoint_id": self.last_checkpoint_id,
+            "last_update": None if self.last_update is None else self.last_update.to_json(),
+            "published_policy_ids": list(self.published_policy_ids),
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> "RlSessionSnapshot":
+        last_update = payload.get("last_update")
+        return cls(
+            session_id=str(payload["session_id"]),
+            job_id=str(payload["job_id"]),
+            policy_sequence=int(payload["policy_sequence"]),
+            optimizer_step=int(payload["optimizer_step"]),
+            published_policy_count=int(payload["published_policy_count"]),
+            processed_replay_count=int(payload["processed_replay_count"]),
+            processed_sample_count=int(payload["processed_sample_count"]),
+            processed_token_count=int(payload["processed_token_count"]),
+            running_reward_mean=float(payload["running_reward_mean"]),
+            running_reward_variance=float(payload["running_reward_variance"]),
+            running_kl_mean=float(payload["running_kl_mean"]),
+            value_bias=float(payload["value_bias"]),
+            optimizer_momentum=float(payload["optimizer_momentum"]),
+            loss_scale=float(payload["loss_scale"]),
+            last_backend_state_reference=str(payload["last_backend_state_reference"]),
+            last_checkpoint_id=(
+                None if payload.get("last_checkpoint_id") is None else str(payload["last_checkpoint_id"])
+            ),
+            last_update=(
+                None if last_update is None else RlUpdateSummary.from_json(dict(last_update))
+            ),
+            published_policy_ids=[str(value) for value in payload.get("published_policy_ids", [])],
+        )
+
+
+@dataclass(slots=True)
 class RlSessionState:
     session: WorkerSession
     assets: JsonDict
     config: JsonDict
-    snapshot: JsonDict
+    snapshot: RlSessionSnapshot
     checkpoints: dict[str, JsonDict] = field(default_factory=dict)

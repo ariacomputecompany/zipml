@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .common import atomic_json_write, utc_now
-from .models import JsonDict, RlSessionState, WorkerSession
+from .models import JsonDict, RlSessionSnapshot, RlSessionState, WorkerSession
 from .rl_kernel import RlKernel
 
 if TYPE_CHECKING:
@@ -42,26 +42,12 @@ class RlBackend:
             metadata={},
             started_at=utc_now(),
         )
-        snapshot = {
-            "session_id": session.session_id,
-            "job_id": job["job_id"],
-            "policy_sequence": 0,
-            "optimizer_step": 0,
-            "published_policy_count": 0,
-            "processed_replay_count": 0,
-            "processed_sample_count": 0,
-            "processed_token_count": 0,
-            "running_reward_mean": 0.0,
-            "running_reward_variance": 0.0,
-            "running_kl_mean": 0.0,
-            "value_bias": 0.0,
-            "optimizer_momentum": 0.0,
-            "loss_scale": float(config["initial_loss_scale"]),
-            "last_backend_state_reference": f"native-rl://{session.session_id}/boot",
-            "last_checkpoint_id": None,
-            "last_update": None,
-            "published_policy_ids": [],
-        }
+        snapshot = RlSessionSnapshot(
+            session_id=session.session_id,
+            job_id=str(job["job_id"]),
+            loss_scale=float(config["initial_loss_scale"]),
+            last_backend_state_reference=f"native-rl://{session.session_id}/boot",
+        )
         self.runtime.sessions[session.session_id] = session
         self.runtime.rl_sessions[session.session_id] = RlSessionState(
             session=session,
@@ -106,7 +92,7 @@ class RlBackend:
             raise ValueError(
                 f"checkpoint {checkpoint['record']['checkpoint_id']} assets do not match current native rl backend assets"
             )
-        state.snapshot = copy.deepcopy(persisted["snapshot"])
+        state.snapshot = RlSessionSnapshot.from_json(dict(persisted["snapshot"]))
         state.checkpoints[state_ref] = copy.deepcopy(persisted)
         state.session.checkpoint_path = str(
             Path(state.config["artifact_root"])
@@ -134,8 +120,8 @@ class RlBackend:
             )
         minibatch_target_samples = int(state.config["minibatch_target_samples"])
         gradient_accumulation_steps = int(state.config["gradient_accumulation_steps"])
-        current_optimizer_step = int(state.snapshot["optimizer_step"])
-        current_value_bias = float(state.snapshot["value_bias"])
+        current_optimizer_step = state.snapshot.optimizer_step
+        current_value_bias = state.snapshot.value_bias
         minibatch_count = max(1, math.ceil(len(samples) / minibatch_target_samples))
         optimizer_steps_applied = max(
             1, math.ceil(minibatch_count / gradient_accumulation_steps)
@@ -150,47 +136,47 @@ class RlBackend:
             optimizer_steps_applied,
             current_value_bias,
         )
-        effective_learning_rate = float(summary["effective_learning_rate"])
+        effective_learning_rate = summary.effective_learning_rate
         snapshot = state.snapshot
-        snapshot["optimizer_momentum"] = (
-            snapshot["optimizer_momentum"] * (1.0 - effective_learning_rate)
-            + summary["clipped_gradient_norm"] * effective_learning_rate
+        snapshot.optimizer_momentum = (
+            snapshot.optimizer_momentum * (1.0 - effective_learning_rate)
+            + summary.clipped_gradient_norm * effective_learning_rate
         )
-        snapshot["value_bias"] = (
-            snapshot["value_bias"] * (1.0 - effective_learning_rate)
-            + summary["reward_mean"] * effective_learning_rate
+        snapshot.value_bias = (
+            snapshot.value_bias * (1.0 - effective_learning_rate)
+            + summary.reward_mean * effective_learning_rate
         )
-        snapshot["running_reward_mean"] = (
-            snapshot["running_reward_mean"] * 0.7 + summary["reward_mean"] * 0.3
+        snapshot.running_reward_mean = (
+            snapshot.running_reward_mean * 0.7 + summary.reward_mean * 0.3
         )
-        snapshot["running_reward_variance"] = (
-            snapshot["running_reward_variance"] * 0.7
-            + (summary["reward_stddev"] ** 2) * 0.3
+        snapshot.running_reward_variance = (
+            snapshot.running_reward_variance * 0.7
+            + (summary.reward_stddev**2) * 0.3
         )
-        snapshot["running_kl_mean"] = (
-            snapshot["running_kl_mean"] * 0.7 + summary["kl_penalty"] * 0.3
+        snapshot.running_kl_mean = (
+            snapshot.running_kl_mean * 0.7 + summary.kl_penalty * 0.3
         )
-        snapshot["loss_scale"] = max(
-            snapshot["loss_scale"] * (1.0 - effective_learning_rate), 1.0
-        ) + summary["entropy_bonus"] * effective_learning_rate
-        snapshot["optimizer_step"] = next_optimizer_step
-        snapshot["policy_sequence"] = int(request["target_policy_sequence"])
-        snapshot["processed_replay_count"] += len(admitted_replays)
-        snapshot["processed_sample_count"] += len(samples)
-        snapshot["processed_token_count"] += sum(
+        snapshot.loss_scale = max(
+            snapshot.loss_scale * (1.0 - effective_learning_rate), 1.0
+        ) + summary.entropy_bonus * effective_learning_rate
+        snapshot.optimizer_step = next_optimizer_step
+        snapshot.policy_sequence = int(request["target_policy_sequence"])
+        snapshot.processed_replay_count += len(admitted_replays)
+        snapshot.processed_sample_count += len(samples)
+        snapshot.processed_token_count += sum(
             int(replay["token_count"]) for replay in admitted_replays
         )
-        state.session.processed_items = int(snapshot["processed_sample_count"])
+        state.session.processed_items = snapshot.processed_sample_count
         state.session.optimizer_step = next_optimizer_step
-        summary["value_bias"] = snapshot["value_bias"]
-        snapshot["last_backend_state_reference"] = (
+        summary.value_bias = snapshot.value_bias
+        snapshot.last_backend_state_reference = (
             f"native-rl://{state.session.session_id}/policy-"
             f"{request['target_policy_sequence']}/step-{next_optimizer_step}"
         )
-        snapshot["last_update"] = summary
+        snapshot.last_update = summary
         return {
             "committed_step": next_optimizer_step,
-            "backend_state_reference": snapshot["last_backend_state_reference"],
+            "backend_state_reference": snapshot.last_backend_state_reference,
             "applied_replay_trace_ids": [
                 replay["replay_trace_id"] for replay in admitted_replays
             ],
@@ -203,7 +189,7 @@ class RlBackend:
             "checkpoint_id": checkpoint["record"]["checkpoint_id"],
             "session_id": state.session.session_id,
             "backend_state_reference": checkpoint["backend_state_reference"],
-            "job_id": state.snapshot["job_id"],
+            "job_id": state.snapshot.job_id,
             "model_version_id": state.assets["model_version_id"],
             "adapter_version_id": state.assets.get("adapter_version_id"),
             "reference_model_version_id": state.assets.get("reference_model_version_id"),
@@ -211,7 +197,7 @@ class RlBackend:
             "verifier_model_version_id": state.assets.get("verifier_model_version_id"),
             "policy_sequence": checkpoint["policy_sequence"],
             "optimizer_step": checkpoint["committed_step"],
-            "snapshot": copy.deepcopy(state.snapshot),
+            "snapshot": state.snapshot.to_json(),
         }
         directory = (
             Path(state.config["artifact_root"])
@@ -221,10 +207,8 @@ class RlBackend:
         directory.mkdir(parents=True, exist_ok=True)
         atomic_json_write(directory / "state.json", bundle)
         state.checkpoints[checkpoint["backend_state_reference"]] = copy.deepcopy(bundle)
-        state.snapshot["last_checkpoint_id"] = checkpoint["record"]["checkpoint_id"]
-        state.snapshot["last_backend_state_reference"] = checkpoint[
-            "backend_state_reference"
-        ]
+        state.snapshot.last_checkpoint_id = checkpoint["record"]["checkpoint_id"]
+        state.snapshot.last_backend_state_reference = checkpoint["backend_state_reference"]
         state.session.checkpoint_path = str(directory / "state.json")
         return {
             "session_id": state.session.session_id,
@@ -235,9 +219,9 @@ class RlBackend:
     def publish_policy(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         state = self.require_session(session_id)
         publication = payload["publication"]
-        state.snapshot["policy_sequence"] = int(publication["policy"]["sequence"])
-        state.snapshot["published_policy_count"] += 1
-        state.snapshot["published_policy_ids"].append(publication["publication_id"])
+        state.snapshot.policy_sequence = int(publication["policy"]["sequence"])
+        state.snapshot.published_policy_count += 1
+        state.snapshot.published_policy_ids.append(publication["publication_id"])
         bundle = {
             "publication": publication,
             "backend_name": "pytorch_rl",

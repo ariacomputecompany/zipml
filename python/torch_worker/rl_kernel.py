@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .models import JsonDict, RlSessionState
+from .models import JsonDict, RlSessionState, RlUpdateSummary
 
 
 class RlKernel:
@@ -66,7 +66,7 @@ class RlKernel:
         optimizer_step: int,
         optimizer_steps_applied: int,
         value_bias: float,
-    ) -> JsonDict:
+    ) -> RlUpdateSummary:
         reward_mean = self.mean(sample["reward"] for sample in samples)
         reward_stddev = self.stddev((sample["reward"] for sample in samples), reward_mean)
         advantage_denominator = max(
@@ -133,28 +133,28 @@ class RlKernel:
             gradient_norm,
             self.micros_to_unit_positive(int(state.config["max_grad_norm_micros"])),
         )
-        return {
-            "update_id": update_id,
-            "algorithm": algorithm,
-            "optimizer_step": optimizer_step,
-            "optimizer_steps_applied": optimizer_steps_applied,
-            "admitted_replay_count": admitted_replay_count,
-            "sample_count": len(samples),
-            "minibatch_count": minibatch_count,
-            "effective_learning_rate": effective_learning_rate,
-            "policy_loss": policy_loss,
-            "value_loss": value_loss,
-            "kl_penalty": kl_penalty,
-            "entropy_bonus": entropy_bonus,
-            "reward_mean": reward_mean,
-            "reward_stddev": reward_stddev,
-            "normalized_advantage_mean": normalized_advantage_mean,
-            "importance_weight_mean": importance_weight_mean,
-            "gradient_norm": gradient_norm,
-            "clipped_gradient_norm": clipped_gradient_norm,
-            "value_bias": value_bias,
-            "off_policy_corrections": off_policy_corrections,
-        }
+        return RlUpdateSummary(
+            update_id=update_id,
+            algorithm=algorithm,
+            optimizer_step=optimizer_step,
+            optimizer_steps_applied=optimizer_steps_applied,
+            admitted_replay_count=admitted_replay_count,
+            sample_count=len(samples),
+            minibatch_count=minibatch_count,
+            effective_learning_rate=effective_learning_rate,
+            policy_loss=policy_loss,
+            value_loss=value_loss,
+            kl_penalty=kl_penalty,
+            entropy_bonus=entropy_bonus,
+            reward_mean=reward_mean,
+            reward_stddev=reward_stddev,
+            normalized_advantage_mean=normalized_advantage_mean,
+            importance_weight_mean=importance_weight_mean,
+            gradient_norm=gradient_norm,
+            clipped_gradient_norm=clipped_gradient_norm,
+            value_bias=value_bias,
+            off_policy_corrections=off_policy_corrections,
+        )
 
     @staticmethod
     def stable_fraction(value: str) -> float:
