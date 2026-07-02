@@ -638,7 +638,7 @@ fn fixture_scheduler() -> serde_json::Value {
         "members": [],
         "rollout_engine": {
           "engine_id": "actor-engine-1",
-          "backend": "zipml-native-rollout",
+          "backend": "zipml-rollout-test-fixture",
           "backend_version": "0.1.0",
           "active_weight_version_label": "policy-v3",
           "determinism_mode": "deterministic",
@@ -692,7 +692,7 @@ fn fixture_job_status() -> serde_json::Value {
         "recent_batches": [],
         "rollout_engine": {
           "engine_id": "actor-engine-1",
-          "backend": "zipml-native-rollout",
+          "backend": "zipml-rollout-test-fixture",
           "backend_version": "0.1.0",
           "active_weight_version_label": "policy-v3",
           "determinism_mode": "deterministic",

@@ -24,7 +24,7 @@ fn sample_replay_trace() -> ReplayTrace {
         reward_model_version_id: Some("reward-v5".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
         rollout_engine_id: "actor-engine".to_string(),
-        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend: "zipml-rollout-test-fixture".to_string(),
         rollout_backend_version: "0.1.0".to_string(),
         precision_recipe: "bf16".to_string(),
         determinism_mode: shared::RolloutDeterminismMode::Deterministic,

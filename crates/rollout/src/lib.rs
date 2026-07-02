@@ -475,25 +475,25 @@ pub trait RolloutGenerationBackend {
 }
 
 #[derive(Debug, Clone)]
-pub struct NativeRolloutBackend {
+pub struct RolloutTestFixtureBackend {
     tokenizer_namespace: String,
     runtime_family: String,
     active_weight_version_label: Option<String>,
 }
 
-impl Default for NativeRolloutBackend {
+impl Default for RolloutTestFixtureBackend {
     fn default() -> Self {
         Self {
-            tokenizer_namespace: "zipml-native".to_string(),
-            runtime_family: "native-rollout".to_string(),
+            tokenizer_namespace: "zipml-test-fixture".to_string(),
+            runtime_family: "rollout-test-fixture".to_string(),
             active_weight_version_label: None,
         }
     }
 }
 
-impl RolloutGenerationBackend for NativeRolloutBackend {
+impl RolloutGenerationBackend for RolloutTestFixtureBackend {
     fn backend_name(&self) -> &'static str {
-        "zipml-native-rollout"
+        "zipml-rollout-test-fixture"
     }
 
     fn backend_version(&self) -> &'static str {
@@ -1198,7 +1198,7 @@ struct RefitRollbackSnapshot {
 }
 
 impl ActorRuntime {
-    pub fn new(
+    pub fn test_fixture(
         config: ActorRuntimeConfig,
         identity: RolloutRuntimeIdentity,
         security: RolloutRuntimeSecurity,
@@ -1207,7 +1207,7 @@ impl ActorRuntime {
             config,
             identity,
             security,
-            Box::<NativeRolloutBackend>::default(),
+            Box::<RolloutTestFixtureBackend>::default(),
         )
     }
 
@@ -1513,10 +1513,11 @@ impl ActorRuntime {
                 method: request.policy.method,
             }
         })?;
-        if requested_backend != "zipml-native-rollout" {
+        let expected_backend = self.backend.backend_name().to_string();
+        if requested_backend != expected_backend {
             return Err(RolloutError::RefitBackendMismatch {
                 actor_device_id: self.config.actor_device_id.clone(),
-                expected_backend: "zipml-native-rollout".to_string(),
+                expected_backend,
                 requested_backend,
             });
         }

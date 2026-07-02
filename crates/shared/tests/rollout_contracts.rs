@@ -80,7 +80,7 @@ fn rollout_contracts_round_trip() {
         reward_model_version_id: Some("reward-v1".to_string()),
         verifier_model_version_id: Some("verifier-v1".to_string()),
         rollout_engine_id: "actor-1".to_string(),
-        rollout_backend: "zipml-native-rollout".to_string(),
+        rollout_backend: "zipml-rollout-test-fixture".to_string(),
         rollout_backend_version: "0.1.0".to_string(),
         precision_recipe: "bf16".to_string(),
         determinism_mode: RolloutDeterminismMode::Deterministic,
@@ -157,7 +157,7 @@ fn rollout_contracts_round_trip() {
             abort_all_requests: true,
             keep_paused: false,
             recapture_execution_graph: true,
-            update_group_backend: Some("zipml-native-rollout".to_string()),
+            update_group_backend: Some("zipml-rollout-test-fixture".to_string()),
         },
         source: RolloutWeightRefitSource::FromDistributed {
             update_group_id: "group-7".to_string(),

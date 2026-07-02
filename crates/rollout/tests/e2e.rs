@@ -170,7 +170,7 @@ fn refit_request(
             abort_all_requests: true,
             keep_paused: false,
             recapture_execution_graph: true,
-            update_group_backend: Some("zipml-native-rollout".to_string()),
+            update_group_backend: Some("zipml-rollout-test-fixture".to_string()),
         },
         source,
         requested_at: "2026-07-01T00:00:10Z".to_string(),
@@ -180,7 +180,7 @@ fn refit_request(
 #[test]
 fn rollout_throughput_batches_across_actors() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-a".to_string(),
                 actor_mode: ActorMode::Training,
@@ -190,7 +190,7 @@ fn rollout_throughput_batches_across_actors() {
             actor_identity("actor-a"),
             runtime_security("actor-a"),
         ),
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-b".to_string(),
                 actor_mode: ActorMode::Training,
@@ -250,7 +250,7 @@ fn rollout_coordinator_scales_large_fanout_throughput() {
         .iter()
         .enumerate()
         .map(|(idx, actor_id)| {
-            let mut actor = ActorRuntime::new(
+            let mut actor = ActorRuntime::test_fixture(
                 ActorRuntimeConfig {
                     actor_device_id: actor_id.clone(),
                     actor_mode: ActorMode::Training,
@@ -309,7 +309,7 @@ fn rollout_coordinator_scales_large_fanout_throughput() {
 
 #[test]
 fn actor_loss_recovery_continues_unfinished_rollout() {
-    let mut actor_a = ActorRuntime::new(
+    let mut actor_a = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -319,7 +319,7 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
         actor_identity("actor-a"),
         runtime_security("actor-a"),
     );
-    let mut actor_b = ActorRuntime::new(
+    let mut actor_b = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-b".to_string(),
             actor_mode: ActorMode::Training,
@@ -386,7 +386,7 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
 
 #[test]
 fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-control".to_string(),
             actor_mode: ActorMode::Training,
@@ -482,7 +482,7 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
         5
     );
     let trace = resumed.trace_envelope.as_ref().expect("trace envelope");
-    assert_eq!(trace.rollout_backend, "zipml-native-rollout");
+    assert_eq!(trace.rollout_backend, "zipml-rollout-test-fixture");
     assert!(trace
         .samples
         .iter()
@@ -490,14 +490,14 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
     assert!(trace
         .samples
         .iter()
-        .all(|sample| sample.completion_text.contains("native-rollout")));
+        .all(|sample| sample.completion_text.contains("rollout-test-fixture")));
 
     let final_status = actor.rollout_engine_status();
     assert_eq!(final_status.paused_request_count, 1);
     assert_eq!(final_status.resumed_request_count, 1);
     assert_eq!(
         final_status.bound_tokenizer_id.as_deref(),
-        Some("zipml-native:7:0")
+        Some("zipml-test-fixture:7:0")
     );
     assert!(final_status
         .memory_regions
@@ -520,7 +520,7 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
 
 #[test]
 fn rollout_backend_supplies_native_reward_and_verifier_roles_when_versions_are_present() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -572,7 +572,7 @@ fn rollout_backend_supplies_native_reward_and_verifier_roles_when_versions_are_p
 
 #[test]
 fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-refit".to_string(),
             actor_mode: ActorMode::Training,
@@ -633,7 +633,7 @@ fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
 
 #[test]
 fn parity_drift_rejects_rollout_when_policy_requires_strict_match() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-parity-reject".to_string(),
             actor_mode: ActorMode::Training,
@@ -664,7 +664,7 @@ fn parity_drift_rejects_rollout_when_policy_requires_strict_match() {
 
 #[test]
 fn parity_drift_recycles_prompts_when_policy_allows_mitigation() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-parity-recycle".to_string(),
             actor_mode: ActorMode::Training,
@@ -703,7 +703,7 @@ fn parity_drift_recycles_prompts_when_policy_allows_mitigation() {
 
 #[test]
 fn distributed_rollout_pipeline_applies_parity_probe_across_assignments() {
-    let mut coordinator = DistributedRolloutCoordinator::new(vec![ActorRuntime::new(
+    let mut coordinator = DistributedRolloutCoordinator::new(vec![ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-parity-coord".to_string(),
             actor_mode: ActorMode::Training,
@@ -740,7 +740,7 @@ fn distributed_rollout_pipeline_applies_parity_probe_across_assignments() {
 #[test]
 fn distributed_rollout_coordinator_refits_all_actors() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-a".to_string(),
                 actor_mode: ActorMode::Training,
@@ -750,7 +750,7 @@ fn distributed_rollout_coordinator_refits_all_actors() {
             actor_identity("actor-a"),
             runtime_security("actor-a"),
         ),
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-b".to_string(),
                 actor_mode: ActorMode::Training,
@@ -795,7 +795,7 @@ fn distributed_rollout_coordinator_refits_all_actors() {
 
 #[test]
 fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work() {
-    let mut actor_a = ActorRuntime::new(
+    let mut actor_a = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -805,7 +805,7 @@ fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_wo
         actor_identity("actor-a"),
         runtime_security("actor-a"),
     );
-    let mut actor_b = ActorRuntime::new(
+    let mut actor_b = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-b".to_string(),
             actor_mode: ActorMode::Training,
@@ -891,7 +891,7 @@ fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_wo
 #[test]
 fn actor_failover_decision_reassigns_shard_through_coordinator() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-a".to_string(),
                 actor_mode: ActorMode::Training,
@@ -901,7 +901,7 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
             actor_identity("actor-a"),
             runtime_security("actor-a"),
         ),
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-b".to_string(),
                 actor_mode: ActorMode::Training,
@@ -914,7 +914,7 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
     ]);
     coordinator.activate_policy_all(publication(13));
 
-    let mut actor_a = ActorRuntime::new(
+    let mut actor_a = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -975,7 +975,7 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
 #[test]
 fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-a".to_string(),
                 actor_mode: ActorMode::Training,
@@ -985,7 +985,7 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
             actor_identity("actor-a"),
             runtime_security("actor-a"),
         ),
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-b".to_string(),
                 actor_mode: ActorMode::Training,
@@ -998,7 +998,7 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
     ]);
     coordinator.activate_policy_all(publication(17));
 
-    let mut actor_a = ActorRuntime::new(
+    let mut actor_a = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1062,7 +1062,7 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
 
 #[test]
 fn verifier_slowness_is_visible_in_rollout_telemetry() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1100,7 +1100,7 @@ fn verifier_slowness_is_visible_in_rollout_telemetry() {
 
 #[test]
 fn stale_policy_and_version_skew_are_rejected_explicitly() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1143,7 +1143,7 @@ fn stale_policy_and_version_skew_are_rejected_explicitly() {
 
 #[test]
 fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
-    let mut stale_actor = ActorRuntime::new(
+    let mut stale_actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-stale".to_string(),
             actor_mode: ActorMode::Training,
@@ -1154,7 +1154,7 @@ fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
         runtime_security("actor-stale"),
     );
     stale_actor.activate_policy(publication(6));
-    let mut ahead_actor = ActorRuntime::new(
+    let mut ahead_actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-ahead".to_string(),
             actor_mode: ActorMode::Training,
@@ -1165,7 +1165,7 @@ fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
         runtime_security("actor-ahead"),
     );
     ahead_actor.activate_policy(publication(8));
-    let mut healthy_actor = ActorRuntime::new(
+    let mut healthy_actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-healthy".to_string(),
             actor_mode: ActorMode::Training,
@@ -1237,7 +1237,7 @@ fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
 
 #[test]
 fn evaluation_only_actor_rejects_training_shards() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-eval".to_string(),
             actor_mode: ActorMode::EvaluationOnly,
@@ -1270,7 +1270,7 @@ fn evaluation_only_actor_rejects_training_shards() {
 
 #[test]
 fn actor_runtime_rejects_shards_assigned_to_another_device() {
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1311,7 +1311,7 @@ fn rollout_runtime_rejects_replay_write_without_security_grant() {
         .snapshot
         .artifact_policies
         .retain(|policy| policy.resource_kind != "replay_trace");
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1350,7 +1350,7 @@ fn rollout_runtime_rejects_pause_without_rollout_control_grant() {
     security.snapshot.role_policies[0]
         .allowed_capabilities
         .retain(|capability| capability != "manage_rollout");
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1393,7 +1393,7 @@ fn rollout_runtime_rejects_routing_artifact_without_security_grant() {
         .snapshot
         .artifact_policies
         .retain(|policy| policy.resource_kind != "routing_provenance");
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1452,7 +1452,7 @@ fn rollout_runtime_rejects_distributed_refit_without_update_group_grant() {
         .snapshot
         .artifact_policies
         .retain(|policy| policy.resource_kind != "update_group");
-    let mut actor = ActorRuntime::new(
+    let mut actor = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -1495,7 +1495,7 @@ fn rollout_runtime_rejects_distributed_refit_without_update_group_grant() {
 #[test]
 fn rollout_failover_rejects_blocked_peer_recovery_path() {
     let mut coordinator = DistributedRolloutCoordinator::new(vec![
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-a".to_string(),
                 actor_mode: ActorMode::Training,
@@ -1505,7 +1505,7 @@ fn rollout_failover_rejects_blocked_peer_recovery_path() {
             actor_identity("actor-a"),
             runtime_security("actor-a"),
         ),
-        ActorRuntime::new(
+        ActorRuntime::test_fixture(
             ActorRuntimeConfig {
                 actor_device_id: "actor-b".to_string(),
                 actor_mode: ActorMode::Training,
@@ -1518,7 +1518,7 @@ fn rollout_failover_rejects_blocked_peer_recovery_path() {
     ]);
     coordinator.activate_policy_all(publication(23));
 
-    let mut actor_a = ActorRuntime::new(
+    let mut actor_a = ActorRuntime::test_fixture(
         ActorRuntimeConfig {
             actor_device_id: "actor-a".to_string(),
             actor_mode: ActorMode::Training,
@@ -2119,12 +2119,10 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         assert!(sample.verifier.is_some());
     }
 
+    let mut refit_request = refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live");
+    refit_request.policy.update_group_backend = Some("pytorch_rollout".to_string());
     let refit = actor
-        .apply_weight_refit(
-            &shard,
-            &refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live"),
-            14,
-        )
+        .apply_weight_refit(&shard, &refit_request, 14)
         .expect("apply weight refit");
     assert_eq!(refit.weight_version_label, "live");
 
