@@ -5,11 +5,19 @@
     { "type": "trace_event", "name": "verify-shared-contracts" },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "pub fn canonical_scenario_matrix|pub fn canonical_release_readiness_policy",
-        "crates/shared/src/verification.rs"
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "learner_parallelism_layout_tracks_active_learner_group_width",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -18,21 +26,37 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "pub fn canonical_scenario_matrix|pub fn canonical_release_readiness_policy",
-        "crates/shared/src/verification.rs"
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "learner_parallelism_layout_tracks_active_learner_group_width",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "VerificationRunRecord|ReleaseGateReportRecord|verification_runs|release_gate_reports",
-        "crates/shared/src/persistence.rs"
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "fixed_layout_checkpoint_rejects_changed_parallelism",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -41,11 +65,58 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "VerificationRunRecord|ReleaseGateReportRecord|verification_runs|release_gate_reports",
-        "crates/shared/src/persistence.rs"
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "fixed_layout_checkpoint_rejects_changed_parallelism",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "reshape_capability_allows_supported_parallelism_resize",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "contracts",
+        "--target-dir",
+        "/tmp/e18-shared-contracts-target",
+        "reshape_capability_allows_supported_parallelism_resize",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "expect_exit": 0
     }

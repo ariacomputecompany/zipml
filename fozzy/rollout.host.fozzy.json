@@ -54,6 +54,154 @@
         "/tmp/rollout-fozzy-host-target",
         "--test",
         "e2e",
+        "rollout_engine_controls_pause_resume_memory_and_continue_generation",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "rollout_engine_controls_pause_resume_memory_and_continue_generation",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "parity_drift_recycles_prompts_when_policy_allows_mitigation",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "parity_drift_recycles_prompts_when_policy_allows_mitigation",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "distributed_rollout_pipeline_applies_parity_probe_across_assignments",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "distributed_rollout_pipeline_applies_parity_probe_across_assignments",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
+        "distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "--manifest-path",
+        "crates/rollout/Cargo.toml",
+        "--target-dir",
+        "/tmp/rollout-fozzy-host-target",
+        "--test",
+        "e2e",
         "actor_loss_recovery_continues_unfinished_rollout",
         "--",
         "--exact"

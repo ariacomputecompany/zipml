@@ -1,13 +1,13 @@
+use shared::{
+    authorize_runtime_request, checkpoint_layout_is_compatible, learner_parallelism_layout,
+    ArtifactLineageRecord, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
+    CheckpointPublicationRecord, CheckpointRecord, CheckpointRestoreCompatibility,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
+    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
+    TrainingJob, WorkloadKind,
+};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use shared::{
-    authorize_runtime_request, ArtifactLineageRecord, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord,
-    CheckpointRestoreCompatibility, CheckpointRecord, DatasetProgressCursorRecord, DatasetShard,
-    DatasetShardLeaseRecord, ExecutionProviderKind, RoleAssignment, RoleKind,
-    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob,
-    WorkloadKind, learner_parallelism_layout,
-};
 
 use crate::backend::{
     BackendMicroBatchResult, BackendSession, BackendStartRequest, BackendUpdateResult,
@@ -221,6 +221,13 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         };
         let session = self.backend.start_session(&request)?;
         if let Some(checkpoint) = self.checkpoints.last().cloned() {
+            if !checkpoint_layout_is_compatible(
+                checkpoint.record.parallelism_layout.as_ref(),
+                checkpoint.record.restore_compatibility.as_ref(),
+                &self.identity.assignment,
+            ) {
+                return Err(SftRuntimeError::ResumeCheckpointMismatch);
+            }
             self.authorize(
                 SensitiveActionKind::ReadArtifact,
                 Some(SecuredResourceKind::Checkpoint),

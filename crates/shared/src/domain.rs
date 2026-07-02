@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::rollout::{RolloutDeterminismMode, RolloutParityMitigation, RolloutRoutingProvenance};
 use crate::runtime::{RoleKind, WorkloadKind};
 use crate::RoleAssignment;
-use crate::rollout::{RolloutDeterminismMode, RolloutParityMitigation, RolloutRoutingProvenance};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelVersion {
@@ -141,14 +141,44 @@ impl CheckpointRestoreCompatibility {
     }
 }
 
+pub fn checkpoint_layout_is_compatible(
+    checkpoint_layout: Option<&ParallelismLayout>,
+    restore_compatibility: Option<&CheckpointRestoreCompatibility>,
+    assignment: &RoleAssignment,
+) -> bool {
+    let Some(checkpoint_layout) = checkpoint_layout else {
+        return true;
+    };
+    let Some(active_layout) = learner_parallelism_layout(assignment) else {
+        return true;
+    };
+
+    if checkpoint_layout == &active_layout {
+        return true;
+    }
+
+    let Some(compatibility) = restore_compatibility else {
+        return false;
+    };
+    if !compatibility.reshape_allowed {
+        return false;
+    }
+
+    checkpoint_layout.data_parallel_degree == active_layout.data_parallel_degree
+        && (checkpoint_layout.tensor_parallel_degree == active_layout.tensor_parallel_degree
+            || compatibility.supports_tensor_parallel_resize)
+        && (checkpoint_layout.pipeline_parallel_degree == active_layout.pipeline_parallel_degree
+            || compatibility.supports_pipeline_parallel_resize)
+        && (checkpoint_layout.context_parallel_degree == active_layout.context_parallel_degree
+            || compatibility.supports_context_parallel_resize)
+        && (checkpoint_layout.expert_parallel_degree == active_layout.expert_parallel_degree
+            || compatibility.supports_expert_parallel_resize)
+}
+
 pub fn learner_parallelism_layout(assignment: &RoleAssignment) -> Option<ParallelismLayout> {
-    let learner_group = assignment
-        .execution_plan
-        .role_groups
-        .iter()
-        .find(|group| {
-            group.group_id == assignment.active_segment.role_group_id && group.role == RoleKind::Learner
-        })?;
+    let learner_group = assignment.execution_plan.role_groups.iter().find(|group| {
+        group.group_id == assignment.active_segment.role_group_id && group.role == RoleKind::Learner
+    })?;
     let data_parallel_degree = learner_group.members.len().max(1) as u32;
     Some(ParallelismLayout {
         data_parallel_degree,

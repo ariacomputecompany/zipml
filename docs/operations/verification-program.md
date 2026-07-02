@@ -17,12 +17,12 @@ The authoritative scenario matrix lives in
 It currently defines production scenarios for:
 
 - environment vector fanout and worker crash recovery
-- control-plane durability, publication, lineage, and rejection handling
+- control-plane durability, publication, lineage, rejection handling, and routing-provenance persistence
 - transport class governance, congestion handling, and payload rejection
-- rollout throughput and verifier pressure
-- adapter SFT resume and checkpoint recovery
+- rollout throughput, paused-generation recovery, refit rollback, and partial-rollout recycling
+- adapter SFT resume, checkpoint recovery, and fixed-layout checkpoint contracts
 - DPO determinism and stale reference rejection
-- RL learner restart and actor-loss recovery
+- RL learner restart, stale-replay correction, changed-layout rejection, and actor-loss recovery
 
 The RL learner scenario is exercised directly by:
 
@@ -57,6 +57,8 @@ fozzy doctor --deep --scenario tests/control_plane.det.fozzy.json --runs 5 --see
 fozzy test tests/control_plane.det.fozzy.json --det --strict-verify --json
 fozzy doctor --deep --scenario tests/transport_contracts.det.fozzy.json --runs 5 --seed 12 --strict --json
 fozzy test tests/transport_contracts.det.fozzy.json --det --strict-verify --json
+fozzy doctor --deep --scenario fozzy/rollout.strict.fozzy.json --runs 5 --seed 31 --strict --host-backends --json
+fozzy test fozzy/rollout.strict.fozzy.json --det --strict-verify --seed 31 --host-backends --json
 fozzy doctor --deep --scenario tests/cli_operator.det.fozzy.json --runs 5 --seed 17 --strict --host-backends --json
 fozzy test tests/cli_operator.det.fozzy.json --det --strict-verify --seed 17 --host-backends --json
 fozzy doctor --deep --scenario tests/sft_runtime.pass.fozzy.json --runs 5 --seed 18 --strict --host-backends --json
@@ -72,6 +74,10 @@ mkdir -p artifacts/fozzy
 cargo test -p environment remote_vectorized_runtime_scales_large_fanout_throughput -- --exact
 cargo test -p environment repeated_environment_crashes_recover_without_losing_fanout_capacity -- --exact
 cargo test -p rollout rollout_coordinator_scales_large_fanout_throughput -- --exact
+cargo test --manifest-path crates/rollout/Cargo.toml --test e2e rollout_engine_controls_pause_resume_memory_and_continue_generation -- --exact
+cargo test --manifest-path crates/rollout/Cargo.toml --test e2e parity_drift_recycles_prompts_when_policy_allows_mitigation -- --exact
+cargo test --manifest-path crates/rollout/Cargo.toml --test e2e distributed_rollout_pipeline_applies_parity_probe_across_assignments -- --exact
+cargo test --manifest-path crates/rollout/Cargo.toml --test e2e distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_work -- --exact
 fozzy run tests/control_plane.det.fozzy.json --det --record artifacts/fozzy/control-plane.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/control-plane.fozzy --strict --json
 fozzy replay artifacts/fozzy/control-plane.fozzy --json
@@ -98,6 +104,7 @@ fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json
 fozzy run tests/rl_contracts.host.fozzy.json --det --record artifacts/fozzy/rl-learner-restart.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/rl-learner-restart.trace.fozzy --json
+fozzy ci artifacts/fozzy/rl-learner-restart.trace.fozzy --json
 ```
 
 If a recorded trace path already exists, `fozzy run --record ...` may emit a

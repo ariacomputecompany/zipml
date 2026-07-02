@@ -157,6 +157,7 @@ pub enum RlRuntimeError {
         role: RoleKind,
     },
     MissingRecoveryCheckpoint,
+    ResumeCheckpointMismatch,
     UnsupportedResumeMode {
         role: RoleKind,
         resume_mode: ResumeMode,
@@ -237,6 +238,12 @@ impl Display for RlRuntimeError {
                 write!(
                     f,
                     "checkpoint transfer was requested but no durable checkpoint is available"
+                )
+            }
+            Self::ResumeCheckpointMismatch => {
+                write!(
+                    f,
+                    "resume checkpoint does not match the active runtime identity"
                 )
             }
             Self::UnsupportedResumeMode { role, resume_mode } => write!(

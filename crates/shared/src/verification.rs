@@ -284,7 +284,7 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                 workload_kind: WorkloadKind::RlRollout,
                 runtime_mode: RuntimeMode::ThroughputFirst,
                 class: VerificationScenarioClass::HostBackedEndToEnd,
-                description: "Record rollout traces under published actor versions and verify actor recovery after verifier slowness.".to_string(),
+                description: "Record rollout traces under published actor versions and verify paused-generation recovery, refit rollback, parity recycling, and actor recovery after verifier slowness.".to_string(),
                 required_roles: vec![RoleKind::Actor, RoleKind::Verifier, RoleKind::Aggregator],
                 provider_shapes: vec![
                     VerificationProviderShape::MetalOnly,
@@ -376,7 +376,7 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                 workload_kind: WorkloadKind::AdapterSft,
                 runtime_mode: RuntimeMode::SyncTrain,
                 class: VerificationScenarioClass::FailureInjection,
-                description: "Exercise deterministic batch windows, checkpoint resume, and merged export publication for adapter SFT.".to_string(),
+                description: "Exercise deterministic batch windows, checkpoint resume, merged export publication, and fixed-layout checkpoint restore contracts for adapter SFT.".to_string(),
                 required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore, RoleKind::DatasetCache],
                 provider_shapes: vec![
                     VerificationProviderShape::MetalOnly,
@@ -456,7 +456,7 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                 workload_kind: WorkloadKind::RlLearn,
                 runtime_mode: RuntimeMode::AsyncTrain,
                 class: VerificationScenarioClass::MixedPoolValidation,
-                description: "Verify actor-learner skew accounting, replay continuity, and learner restart safety across mixed provider pools.".to_string(),
+                description: "Verify actor-learner skew accounting, stale-replay correction, checkpoint layout compatibility, and learner restart safety across mixed provider pools.".to_string(),
                 required_roles: vec![RoleKind::Learner, RoleKind::Actor, RoleKind::Verifier],
                 provider_shapes: vec![
                     VerificationProviderShape::MixedProvider,

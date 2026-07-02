@@ -1,19 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use shared::{
+    authorize_runtime_request, checkpoint_layout_is_compatible, evaluate_rl_replay_candidate,
+    learner_parallelism_layout, recover_rl_learner_update, summarize_rl_actor_version_skew,
+    AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
+    CheckpointPublicationRecord, CheckpointRestoreCompatibility, FailoverDecision,
+    PersistedCheckpointRecord, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode, RlActorStatus, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
+    RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord,
+    RlPolicyVersion, RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent,
+    SensitiveActionKind, WorkloadKind,
+};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use shared::{
-    authorize_runtime_request, evaluate_rl_replay_candidate, recover_rl_learner_update,
-    summarize_rl_actor_version_skew, AuthorizationDeniedReason, AuthorizationRequest,
-    AuthorizationStatus, CheckpointPublicationRecord, CheckpointRestoreCompatibility,
-    FailoverDecision, PersistedCheckpointRecord, ReplayIntegrityStatus, ReplayTrace,
-    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode,
-    RlActorStatus, RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
-    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
-    RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind,
-    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, WorkloadKind,
-    learner_parallelism_layout,
-};
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
 use crate::types::{
@@ -470,6 +470,13 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             config: self.config,
         })?;
         if let Some(checkpoint) = self.checkpoint.clone() {
+            if !checkpoint_layout_is_compatible(
+                checkpoint.record.parallelism_layout.as_ref(),
+                checkpoint.record.restore_compatibility.as_ref(),
+                &self.identity.assignment,
+            ) {
+                return Err(RlRuntimeError::ResumeCheckpointMismatch);
+            }
             self.authorize(
                 SensitiveActionKind::ReadArtifact,
                 Some(SecuredResourceKind::Checkpoint),

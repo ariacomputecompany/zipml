@@ -5,11 +5,19 @@
     { "type": "trace_event", "name": "rl-learner-restart" },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
-        "crates/shared/src/verification.rs"
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_blocks_sync_mode_when_replay_is_stale",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -18,11 +26,136 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "scenario_id: \\\"rl-learner-restart\\\"|WorkloadKind::RlLearn|FailureInjectionKind::LearnerRestart|FailureInjectionKind::ActorLoss",
-        "crates/shared/src/verification.rs"
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_blocks_sync_mode_when_replay_is_stale",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_restart_resumes_from_checkpoint_after_publish_failure",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_restart_resumes_from_checkpoint_after_publish_failure",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_failover_reassigns_learner_and_restores_checkpoint",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rl",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/e9-rl-det-target",
+        "rl_runtime_failover_reassigns_learner_and_restores_checkpoint",
+        "--",
+        "--exact",
+        "--nocapture"
       ],
       "expect_exit": 0
     }

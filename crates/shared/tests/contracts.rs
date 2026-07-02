@@ -6,26 +6,26 @@ use shared::{
     canonical_interface_review_policy, canonical_observability_manifest,
     canonical_release_readiness_policy, canonical_scenario_matrix, canonical_schema_manifest,
     canonical_state_machines, canonical_trainer_interop_policies,
-    canonical_workload_support_matrix, evaluate_rl_replay_candidate, learner_parallelism_layout,
-    recover_rl_learner_update, summarize_rl_actor_version_skew, validate_single_production_path,
-    ActorLifecycleState, ActorMode, AdapterVersion, ArtifactAccessMode, ArtifactAccessPolicy,
+    canonical_workload_support_matrix, checkpoint_layout_is_compatible,
+    evaluate_rl_replay_candidate, learner_parallelism_layout, recover_rl_learner_update,
+    summarize_rl_actor_version_skew, validate_single_production_path, ActorLifecycleState,
+    ActorMode, AdapterVersion, ArtifactAccessMode, ArtifactAccessPolicy,
     ArtifactAccessPolicyRecord, ArtifactFormat, ArtifactKind, ArtifactShard, ArtifactTier,
     AuthorizationDecision, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
     BackendContractDescriptor, CheckpointFallbackPlan, CheckpointFallbackReason,
-    CheckpointPublicationRecord, ClaimWorkAssignmentRequest, ConnectivityPath,
-    CreateNetworkRequest, DataLocalityKind, DeviceCapabilities, DeviceStatusUpdate,
-    DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
-    EventCategory, EventSeverity, ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan,
-    ExecutionProtocolClass, ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend,
-    FailoverDecision, GateStatus, IntegrityAlgorithm, InterfaceReviewStage,
+    CheckpointPublicationRecord, CheckpointRestoreCompatibility, ClaimWorkAssignmentRequest,
+    ConnectivityPath, CreateNetworkRequest, DataLocalityKind, DeviceCapabilities,
+    DeviceStatusUpdate, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
+    DirectPeerCandidate, EventCategory, EventSeverity, ExecutionGroupMember, ExecutionIslandClass,
+    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderInfo, ExecutionProviderKind,
+    ExternalTrainerBackend, FailoverDecision, GateStatus, IntegrityAlgorithm, InterfaceReviewStage,
     LocalRuntimeBindingRequest, LocalRuntimeVariant, LowVramMode, LowVramPolicy, MachineState,
-    MemoryModel, NetworkConnectivity, PausePlan, PeerConnectivityPolicy,
+    MemoryModel, NetworkConnectivity, ParallelismLayout, PausePlan, PeerConnectivityPolicy,
     PeerConnectivityPolicyRecord, PeerPolicyDirection, PeerPolicyDisposition, PeerPunchPlan,
     PersistedCheckpointRecord, PersistedStateTransferRecord, PersistedWorkSessionRecord,
     PersistenceEntityKind, PlannerIntent, PlannerWorkloadRequest, PolicyPublication,
     PolicyPublicationAuthorization, PolicyPublicationAuthorizationRecord, PolicyScope,
     PrecisionMode, ProviderCompatibilityClass, ProviderMemoryBudget, ProviderRejectionCode,
-    ParallelismLayout,
     PunchPathReason, PunchPathStrategy, RecoveryEventRecord, RecoveryFailureKind,
     RecoveryRetryStatus, RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus,
     RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy, ReleaseGateReportRecord,
@@ -34,16 +34,14 @@ use shared::{
     RlLearnerCommitRecord, RlLearnerPolicyMode, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
     RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding,
     RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy, RlReplayCandidate,
-    RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy, RoleGroup,
-    RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord, RolePermissionRule,
-    RoleAssignment,
-    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
-    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
-    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
-    RolloutWeightRefitPolicy, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
-    RuntimeStateMachineKind, SchedulerBlockedReason,
-    SchedulerClaimContext, SchedulerDecision, SchedulerEventRecord, SchedulerPolicyMode,
-    SecuredResourceKind, SecurityCapability, SensitiveActionAuditEvent,
+    RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy, RoleAssignment,
+    RoleGroup, RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord, RolePermissionRule,
+    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation, RolloutParityPolicy,
+    RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance, RolloutSampleTrace,
+    RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitPolicy,
+    RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, RuntimeStateMachineKind,
+    SchedulerBlockedReason, SchedulerClaimContext, SchedulerDecision, SchedulerEventRecord,
+    SchedulerPolicyMode, SecuredResourceKind, SecurityCapability, SensitiveActionAuditEvent,
     SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
     StaleWorkReclamationPlan, StructuredEvent, StructuredEventField, Tier, TrainingJob,
     TrainingJobRecord, TransportAdmissionRejectionReason, TransportBandwidthDemand,
@@ -52,9 +50,8 @@ use shared::{
     TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy, TransportQueueDirection,
     TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationRunRecord,
     VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord, WorkClaimMode,
-    WorkSegment,
-    WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkerAttestationMode,
-    WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
+    WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
+    WorkerAttestationMode, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
 };
 
 #[test]
@@ -478,6 +475,121 @@ fn learner_parallelism_layout_tracks_active_learner_group_width() {
             expert_parallel_degree: 1,
         })
     );
+}
+
+fn learner_assignment_with_width(width: usize) -> RoleAssignment {
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Cuda);
+    let width_u32 = width as u32;
+    let learner_group = RoleGroup {
+        group_id: "group-learn".to_string(),
+        execution_island_id: "island-a".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        model_family: "llama".to_string(),
+        compatibility_class: ProviderCompatibilityClass::CudaFastPath,
+        backend_contract_hash: Some(contract.contract_hash.clone()),
+        fast_path_eligible: true,
+        protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,
+        island_class: ExecutionIslandClass::ProviderHomogeneousFastPod,
+        transport_tier: TransportCapabilityTier::DirectPreferred,
+        total_capacity_units: 12,
+        members: (0..width)
+            .map(|index| ExecutionGroupMember {
+                device_id: format!("device-{}", index + 1),
+                peer_id: format!("peer-{}", index + 1),
+                ring_position: index as u32,
+                status: "ready".to_string(),
+                contributed_memory: 24_u64 * 1024 * 1024 * 1024,
+                artifact_shard: ArtifactShard {
+                    artifact_family: "model".to_string(),
+                    shard_key: format!("replica-{index}"),
+                    estimated_memory: 12_u64 * 1024 * 1024 * 1024,
+                },
+                shard_worker_position: index as u32,
+                shard_total_workers: width_u32,
+                left_neighbor: format!("device-{}", ((index + width - 1) % width) + 1),
+                right_neighbor: format!("device-{}", ((index + 1) % width) + 1),
+                connectivity_state: None,
+                listen_addrs: Vec::new(),
+                direct_candidates: Vec::new(),
+                assigned_capacity_units: (12 / width.max(1)) as u32,
+                backend_contract: contract.clone(),
+                supported_roles: vec![RoleKind::Learner],
+                throughput_multiplier: None,
+                observed_tokens_per_second: None,
+                observed_deferred_ratio: None,
+                observed_fill_ratio: None,
+                instability_score: None,
+            })
+            .collect(),
+        peer_punch_plans: Vec::new(),
+    };
+    let segment = WorkSegment {
+        segment_id: "segment-1".to_string(),
+        session_id: "session-1".to_string(),
+        role_group_id: learner_group.group_id.clone(),
+        execution_island_id: learner_group.execution_island_id.clone(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        model_version_id: "model-v1".to_string(),
+        dataset_shard_ids: Vec::new(),
+        replay_trace_ids: vec!["replay-1".to_string()],
+        participant_device_ids: (0..width)
+            .map(|index| format!("device-{}", index + 1))
+            .collect(),
+    };
+
+    RoleAssignment {
+        assignment_id: "assign-1".to_string(),
+        job_id: "job-1".to_string(),
+        network_id: "net-1".to_string(),
+        device_id: "device-1".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        execution_plan: ExecutionPlan {
+            plan_id: "plan-1".to_string(),
+            runtime_mode: RuntimeMode::AsyncTrain,
+            role_groups: vec![learner_group],
+            auxiliary_groups: Vec::new(),
+            segments: vec![segment.clone()],
+            initial_segment_id: segment.segment_id.clone(),
+        },
+        active_segment: segment,
+    }
+}
+
+#[test]
+fn fixed_layout_checkpoint_rejects_changed_parallelism() {
+    let assignment = learner_assignment_with_width(2);
+
+    assert!(!checkpoint_layout_is_compatible(
+        Some(&ParallelismLayout::single_process()),
+        Some(&CheckpointRestoreCompatibility::fixed_layout_only()),
+        &assignment,
+    ));
+}
+
+#[test]
+fn reshape_capability_allows_supported_parallelism_resize() {
+    let assignment = learner_assignment_with_width(2);
+
+    assert!(checkpoint_layout_is_compatible(
+        Some(&ParallelismLayout {
+            data_parallel_degree: 2,
+            tensor_parallel_degree: 2,
+            pipeline_parallel_degree: 1,
+            context_parallel_degree: 1,
+            expert_parallel_degree: 1,
+        }),
+        Some(&CheckpointRestoreCompatibility {
+            reshape_allowed: true,
+            supports_tensor_parallel_resize: true,
+            supports_pipeline_parallel_resize: false,
+            supports_context_parallel_resize: false,
+            supports_expert_parallel_resize: false,
+        }),
+        &assignment,
+    ));
 }
 
 #[test]
@@ -2332,12 +2444,10 @@ fn scenario_matrix_marks_failure_and_performance_paths() {
     assert!(rollout.soak_budget.is_some());
     assert_eq!(rollout.failure_injections.len(), 1);
     assert_eq!(rl.failure_injections.len(), 2);
-    assert!(rl.required_gates.iter().any(|gate| {
-        matches!(
-            gate,
-            shared::ReadinessGateKind::FailureInjectionRecovery
-        )
-    }));
+    assert!(rl
+        .required_gates
+        .iter()
+        .any(|gate| { matches!(gate, shared::ReadinessGateKind::FailureInjectionRecovery) }));
 }
 
 #[test]
