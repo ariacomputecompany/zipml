@@ -3,8 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::connectivity::WorkSchedulingPolicy;
+use crate::data::{DataLeaseState, ReplayIntegrityStatus, ReplayTraceState};
 use crate::failover::StaleWorkAction;
 use crate::lifecycle::ClaimWorkAssignmentRequest;
+use crate::persistence::{
+    DatasetShardLeaseRecord, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+};
 use crate::runtime::{RoleKind, RuntimeMode, WorkClaimMode, WorkloadKind};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +98,30 @@ pub struct SchedulerBlockedWorkSession {
     pub job_id: String,
     pub assignment_id: String,
     pub reason: SchedulerBlockedReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchedulerDatasetBindingState {
+    #[serde(default)]
+    pub required_dataset_shard_ids: Vec<String>,
+    #[serde(default)]
+    pub lease_owner_device_ids: Vec<String>,
+    #[serde(default)]
+    pub missing_dataset_shard_ids: Vec<String>,
+    #[serde(default)]
+    pub stale_dataset_shard_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchedulerReplayBindingState {
+    #[serde(default)]
+    pub required_replay_trace_ids: Vec<String>,
+    #[serde(default)]
+    pub ready_replay_trace_ids: Vec<String>,
+    #[serde(default)]
+    pub missing_replay_trace_ids: Vec<String>,
+    #[serde(default)]
+    pub stale_replay_trace_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +287,10 @@ pub struct SchedulerAssignmentState {
     pub pool_id: String,
     pub model_key: String,
     pub required_capacity_units: u32,
+    #[serde(default)]
+    pub required_dataset_shard_ids: Vec<String>,
+    #[serde(default)]
+    pub required_replay_trace_ids: Vec<String>,
     pub queue_present: bool,
     pub dataset_ready: bool,
     pub replay_ready: bool,
@@ -268,6 +300,10 @@ pub struct SchedulerAssignmentState {
     pub cohort_ready: bool,
     pub recovery_ready: bool,
     pub topology_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_binding: Option<SchedulerDatasetBindingState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_binding: Option<SchedulerReplayBindingState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leased_to_device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -608,6 +644,23 @@ pub fn schedule_claim(
     }
 }
 
+pub fn schedule_claim_with_resource_state(
+    context: &SchedulerClaimContext,
+    worker: &SchedulerWorkerState,
+    assignments: &[SchedulerAssignmentState],
+    dataset_leases: &[DatasetShardLeaseRecord],
+    replay_ingestions: &[ReplayTraceIngestionRecord],
+    replay_indexes: &[ReplayTraceIndexRecord],
+) -> SchedulerClaimResult {
+    let hydrated = hydrate_resource_state(
+        assignments,
+        dataset_leases,
+        replay_ingestions,
+        replay_indexes,
+    );
+    schedule_claim(context, worker, &hydrated)
+}
+
 pub fn reconcile_assignments(
     network_id: &str,
     observed_at: &str,
@@ -723,6 +776,24 @@ pub fn reconcile_assignments(
         telemetry,
         events,
     }
+}
+
+pub fn reconcile_assignments_with_resource_state(
+    network_id: &str,
+    observed_at: &str,
+    workers: &[SchedulerWorkerState],
+    assignments: &[SchedulerAssignmentState],
+    dataset_leases: &[DatasetShardLeaseRecord],
+    replay_ingestions: &[ReplayTraceIngestionRecord],
+    replay_indexes: &[ReplayTraceIndexRecord],
+) -> SchedulerReconciliation {
+    let hydrated = hydrate_resource_state(
+        assignments,
+        dataset_leases,
+        replay_ingestions,
+        replay_indexes,
+    );
+    reconcile_assignments(network_id, observed_at, workers, &hydrated)
 }
 
 fn assignment_lease_expired(assignment: &SchedulerAssignmentState, observed_at: &str) -> bool {
@@ -841,6 +912,162 @@ fn blocked_reason_for_assignment(
         return Some(SchedulerBlockedReason::WorkerBusy);
     }
     fairness_block_reason(assignment, fairness)
+}
+
+fn hydrate_resource_state(
+    assignments: &[SchedulerAssignmentState],
+    dataset_leases: &[DatasetShardLeaseRecord],
+    replay_ingestions: &[ReplayTraceIngestionRecord],
+    replay_indexes: &[ReplayTraceIndexRecord],
+) -> Vec<SchedulerAssignmentState> {
+    assignments
+        .iter()
+        .cloned()
+        .map(|assignment| hydrate_assignment_resource_state(
+            assignment,
+            dataset_leases,
+            replay_ingestions,
+            replay_indexes,
+        ))
+        .collect()
+}
+
+fn hydrate_assignment_resource_state(
+    mut assignment: SchedulerAssignmentState,
+    dataset_leases: &[DatasetShardLeaseRecord],
+    replay_ingestions: &[ReplayTraceIngestionRecord],
+    replay_indexes: &[ReplayTraceIndexRecord],
+) -> SchedulerAssignmentState {
+    let mut dataset_binding = SchedulerDatasetBindingState {
+        required_dataset_shard_ids: Vec::new(),
+        lease_owner_device_ids: Vec::new(),
+        missing_dataset_shard_ids: Vec::new(),
+        stale_dataset_shard_ids: Vec::new(),
+    };
+    let mut replay_binding = SchedulerReplayBindingState {
+        required_replay_trace_ids: Vec::new(),
+        ready_replay_trace_ids: Vec::new(),
+        missing_replay_trace_ids: Vec::new(),
+        stale_replay_trace_ids: Vec::new(),
+    };
+
+    if !assignment.candidate.assignment_id.is_empty() {
+        let required_shards = assignment.required_dataset_shard_ids.clone();
+        dataset_binding.required_dataset_shard_ids = required_shards.clone();
+        for dataset_shard_id in required_shards {
+            match latest_dataset_lease(
+                dataset_leases,
+                &assignment.candidate.job_id,
+                &assignment.candidate.session_id,
+                &assignment.candidate.assignment_id,
+                &dataset_shard_id,
+            ) {
+                Some(lease)
+                    if matches!(
+                        lease.state,
+                        DataLeaseState::Active | DataLeaseState::Released
+                    ) =>
+                {
+                    dataset_binding
+                        .lease_owner_device_ids
+                        .push(lease.owner_device_id.clone());
+                }
+                Some(_) => dataset_binding.stale_dataset_shard_ids.push(dataset_shard_id),
+                None => dataset_binding.missing_dataset_shard_ids.push(dataset_shard_id),
+            }
+        }
+
+        dataset_binding.lease_owner_device_ids.sort();
+        dataset_binding.lease_owner_device_ids.dedup();
+
+        if !dataset_binding.required_dataset_shard_ids.is_empty() {
+            assignment.dataset_ready = dataset_binding.missing_dataset_shard_ids.is_empty()
+                && dataset_binding.stale_dataset_shard_ids.is_empty()
+                && dataset_binding.lease_owner_device_ids.len() == 1;
+            if assignment.dataset_ready {
+                if let Some(owner_device_id) = dataset_binding.lease_owner_device_ids.first() {
+                    assignment.preferred_device_id = Some(owner_device_id.clone());
+                    assignment.eligible_device_ids = vec![owner_device_id.clone()];
+                }
+            }
+            assignment.dataset_binding = Some(dataset_binding);
+        }
+
+        let required_replays = assignment.required_replay_trace_ids.clone();
+        replay_binding.required_replay_trace_ids = required_replays.clone();
+        for replay_trace_id in required_replays {
+            match (
+                latest_replay_ingestion_record(
+                    replay_ingestions,
+                    &assignment.candidate.job_id,
+                    &replay_trace_id,
+                ),
+                latest_replay_index_record(
+                    replay_indexes,
+                    &assignment.candidate.job_id,
+                    &replay_trace_id,
+                ),
+            ) {
+                (Some(ingestion), Some(index))
+                    if ingestion.state == ReplayTraceState::Ready
+                        && ingestion.integrity_status == ReplayIntegrityStatus::Verified
+                        && index.state == ReplayTraceState::Ready
+                        && index.integrity_status == ReplayIntegrityStatus::Verified =>
+                {
+                    replay_binding.ready_replay_trace_ids.push(replay_trace_id);
+                }
+                (None, _) | (_, None) => replay_binding.missing_replay_trace_ids.push(replay_trace_id),
+                _ => replay_binding.stale_replay_trace_ids.push(replay_trace_id),
+            }
+        }
+
+        if !replay_binding.required_replay_trace_ids.is_empty() {
+            assignment.replay_ready = replay_binding.missing_replay_trace_ids.is_empty()
+                && replay_binding.stale_replay_trace_ids.is_empty();
+            assignment.replay_binding = Some(replay_binding);
+        }
+    }
+
+    assignment
+}
+fn latest_dataset_lease<'a>(
+    dataset_leases: &'a [DatasetShardLeaseRecord],
+    job_id: &str,
+    session_id: &str,
+    assignment_id: &str,
+    dataset_shard_id: &str,
+) -> Option<&'a DatasetShardLeaseRecord> {
+    dataset_leases
+        .iter()
+        .filter(|lease| {
+            lease.job_id == job_id
+                && lease.session_id == session_id
+                && lease.assignment_id == assignment_id
+                && lease.dataset_shard_id == dataset_shard_id
+        })
+        .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+}
+
+fn latest_replay_ingestion_record<'a>(
+    replay_ingestions: &'a [ReplayTraceIngestionRecord],
+    job_id: &str,
+    replay_trace_id: &str,
+) -> Option<&'a ReplayTraceIngestionRecord> {
+    replay_ingestions
+        .iter()
+        .filter(|record| record.job_id == job_id && record.replay_trace_id == replay_trace_id)
+        .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+}
+
+fn latest_replay_index_record<'a>(
+    replay_indexes: &'a [ReplayTraceIndexRecord],
+    job_id: &str,
+    replay_trace_id: &str,
+) -> Option<&'a ReplayTraceIndexRecord> {
+    replay_indexes
+        .iter()
+        .filter(|record| record.job_id == job_id && record.replay_trace_id == replay_trace_id)
+        .max_by(|left, right| left.created_at.cmp(&right.created_at))
 }
 
 fn fairness_block_reason(
@@ -962,6 +1189,8 @@ fn map_job_counts(map: BTreeMap<String, BTreeSet<String>>) -> Vec<(String, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistence::{DatasetShardLeaseRecord, ReplayTraceIndexRecord, ReplayTraceIngestionRecord};
+    use crate::data::{DataLeaseState, ReplayIntegrityStatus, ReplayTraceState};
 
     fn worker(
         device_id: &str,
@@ -1025,6 +1254,8 @@ mod tests {
             pool_id: pool_id.to_string(),
             model_key: model_key.to_string(),
             required_capacity_units: 2,
+            required_dataset_shard_ids: Vec::new(),
+            required_replay_trace_ids: Vec::new(),
             queue_present: true,
             dataset_ready: true,
             replay_ready: true,
@@ -1034,6 +1265,8 @@ mod tests {
             cohort_ready: true,
             recovery_ready: true,
             topology_ready: true,
+            dataset_binding: None,
+            replay_binding: None,
             leased_to_device_id: None,
             lease_epoch: None,
             lease_expires_at: None,
@@ -1332,5 +1565,175 @@ mod tests {
                 && entry.reason == SchedulerBlockedReason::WaitingForDataset
                 && entry.count == 1
         }));
+    }
+
+    #[test]
+    fn persisted_dataset_lease_owner_constrains_scheduler_claim() {
+        let worker_1 = worker(
+            "worker-1",
+            "pool-a",
+            vec![RoleKind::Learner],
+            vec!["model-a"],
+        );
+        let worker_2 = worker(
+            "worker-2",
+            "pool-a",
+            vec![RoleKind::Learner],
+            vec!["model-a"],
+        );
+        let mut assignment = assignment(
+            "assign-dataset",
+            "job-dataset",
+            "session-dataset",
+            "submitter-a",
+            "pool-a",
+            RoleKind::Learner,
+            WorkloadKind::Sft,
+            "model-a",
+            "2026-07-01T10:00:00Z",
+        );
+        assignment.required_dataset_shard_ids = vec!["dataset-1".to_string()];
+        assignment.dataset_ready = false;
+
+        let leases = vec![DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-1".to_string(),
+            job_id: "job-dataset".to_string(),
+            session_id: "session-dataset".to_string(),
+            assignment_id: "assign-dataset".to_string(),
+            owner_device_id: "worker-2".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Active,
+            lease_epoch: 1,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T12:10:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T12:00:00Z".to_string()),
+            requeue_reason: None,
+            requeue_count: 0,
+            updated_at: "2026-07-01T12:00:00Z".to_string(),
+        }];
+
+        let result_wrong = schedule_claim_with_resource_state(
+            &context(WorkClaimMode::Learner),
+            &worker_1,
+            &[assignment.clone()],
+            &leases,
+            &[],
+            &[],
+        );
+        assert!(result_wrong.decision.selected_assignment_id.is_none());
+        assert!(result_wrong.decision.blocked.iter().any(|entry| {
+            entry.assignment_id == "assign-dataset"
+                && entry.reason == SchedulerBlockedReason::NotEligible
+        }));
+
+        let result_right = schedule_claim_with_resource_state(
+            &context(WorkClaimMode::Learner),
+            &worker_2,
+            &[assignment],
+            &leases,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            result_right.decision.selected_assignment_id.as_deref(),
+            Some("assign-dataset")
+        );
+    }
+
+    #[test]
+    fn persisted_replay_index_gates_scheduler_readiness() {
+        let worker = worker(
+            "worker-1",
+            "pool-a",
+            vec![RoleKind::Learner],
+            vec!["model-a"],
+        );
+        let mut assignment = assignment(
+            "assign-replay",
+            "job-replay",
+            "session-replay",
+            "submitter-a",
+            "pool-a",
+            RoleKind::Learner,
+            WorkloadKind::RlLearn,
+            "model-a",
+            "2026-07-01T10:00:00Z",
+        );
+        assignment.required_replay_trace_ids = vec!["replay-1".to_string()];
+        assignment.replay_ready = false;
+
+        let blocked = schedule_claim_with_resource_state(
+            &context(WorkClaimMode::Learner),
+            &worker,
+            &[assignment.clone()],
+            &[],
+            &[ReplayTraceIngestionRecord {
+                ingestion_id: "ingest-1".to_string(),
+                replay_trace_id: "replay-1".to_string(),
+                job_id: "job-replay".to_string(),
+                state: ReplayTraceState::Indexing,
+                integrity_status: ReplayIntegrityStatus::Pending,
+                sample_count: 128,
+                token_count: 4096,
+                actor_model_version_id: "model-a".to_string(),
+                reference_model_version_id: None,
+                reward_model_version_id: None,
+                content_hash: "hash".to_string(),
+                storage_uri: "s3://replay-1".to_string(),
+                indexed_at: None,
+                created_at: "2026-07-01T10:00:00Z".to_string(),
+                updated_at: "2026-07-01T10:01:00Z".to_string(),
+            }],
+            &[],
+        );
+        assert!(blocked.decision.selected_assignment_id.is_none());
+        assert!(blocked.decision.blocked.iter().any(|entry| {
+            entry.assignment_id == "assign-replay"
+                && entry.reason == SchedulerBlockedReason::WaitingForReplay
+        }));
+
+        let ready = schedule_claim_with_resource_state(
+            &context(WorkClaimMode::Learner),
+            &worker,
+            &[assignment],
+            &[],
+            &[ReplayTraceIngestionRecord {
+                ingestion_id: "ingest-1".to_string(),
+                replay_trace_id: "replay-1".to_string(),
+                job_id: "job-replay".to_string(),
+                state: ReplayTraceState::Ready,
+                integrity_status: ReplayIntegrityStatus::Verified,
+                sample_count: 128,
+                token_count: 4096,
+                actor_model_version_id: "model-a".to_string(),
+                reference_model_version_id: None,
+                reward_model_version_id: None,
+                content_hash: "hash".to_string(),
+                storage_uri: "s3://replay-1".to_string(),
+                indexed_at: Some("2026-07-01T10:02:00Z".to_string()),
+                created_at: "2026-07-01T10:00:00Z".to_string(),
+                updated_at: "2026-07-01T10:02:00Z".to_string(),
+            }],
+            &[ReplayTraceIndexRecord {
+                index_id: "index-1".to_string(),
+                replay_trace_id: "replay-1".to_string(),
+                job_id: "job-replay".to_string(),
+                state: ReplayTraceState::Ready,
+                integrity_status: ReplayIntegrityStatus::Verified,
+                actor_model_version_id: "model-a".to_string(),
+                reference_model_version_id: None,
+                reward_model_version_id: None,
+                sample_count: 128,
+                token_count: 4096,
+                content_hash: "hash".to_string(),
+                dedup_key: "job-replay:hash".to_string(),
+                created_at: "2026-07-01T10:02:00Z".to_string(),
+            }],
+        );
+        assert_eq!(
+            ready.decision.selected_assignment_id.as_deref(),
+            Some("assign-replay")
+        );
     }
 }
