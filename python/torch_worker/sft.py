@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .common import atomic_json_write, require_torch, utc_now
 from .models import JsonDict, SftSessionState, WorkerSession
+from .torch_ops import arange, int64_tensor, softmax, stack, tensor, zeros
 
 if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
@@ -57,6 +58,8 @@ class SftBackend:
             config=config,
             trainer_state=trainer_state,
             gradients=gradients,
+            token_to_id=self.build_token_to_id(assets["tokenizer"]),
+            base_weights=tensor(assets["model"]["base_weights"]),
         )
         return {
             "session_id": session.session_id,
@@ -95,9 +98,9 @@ class SftBackend:
             raise ValueError(
                 f"dataset slice {start}..{end} is out of range for {slice_payload['storage_uri']}"
             )
-        packed = self.prepare_packed_batch(state.assets, samples)
+        packed = self.prepare_packed_batch(state, samples)
         self.accumulate_batch_gradients(
-            state.assets,
+            state,
             state.trainer_state,
             state.gradients,
             packed,
@@ -168,9 +171,7 @@ class SftBackend:
         export = payload["export"]
         directory = Path(state.config["artifact_root"]) / "exports" / export["artifact_id"]
         directory.mkdir(parents=True, exist_ok=True)
-        merged_weights = self.merged_weights(
-            self.tensor(state.assets["model"]["base_weights"]), state.trainer_state
-        )
+        merged_weights = self.merged_weights(state.base_weights, state.trainer_state)
         atomic_json_write(
             directory / "export.json",
             {
@@ -277,18 +278,16 @@ class SftBackend:
         }
 
     def prepare_packed_batch(
-        self, assets: JsonDict, samples: list[dict[str, str]]
+        self, state: SftSessionState, samples: list[dict[str, str]]
     ) -> JsonDict:
-        tokenizer = assets["tokenizer"]
-        token_map = {
-            token: index for index, token in enumerate(tokenizer["vocab"])
-        }
-        max_sequence_length = int(assets["model"]["sequence_length"])
+        tokenizer = state.assets["tokenizer"]
+        token_map = state.token_to_id
+        max_sequence_length = int(state.assets["model"]["sequence_length"])
         if max_sequence_length < 2:
             raise ValueError("sequence length must be at least two tokens")
 
         input_token_ids: list[int] = []
-        label_token_ids: list[int | None] = []
+        label_token_ids: list[int] = []
         response_mask: list[bool] = []
         current_pack_len = 0
 
@@ -324,53 +323,56 @@ class SftBackend:
         }
 
     @staticmethod
+    def build_token_to_id(tokenizer: JsonDict) -> dict[str, int]:
+        return {token: index for index, token in enumerate(tokenizer["vocab"])}
+
+    @staticmethod
     def encode(tokenizer: JsonDict, token_map: dict[str, int], text: str) -> list[int]:
         unk = int(tokenizer["unk_token_id"])
         return [token_map.get(token, unk) for token in text.split()]
 
     def accumulate_batch_gradients(
         self,
-        assets: JsonDict,
+        state: SftSessionState,
         trainer_state: JsonDict,
         gradients: JsonDict,
         packed: JsonDict,
     ) -> None:
-        torch = require_torch()
         supervised_positions = sum(1 for masked in packed["response_mask"] if masked)
         if supervised_positions == 0:
             return
 
-        merged_weights = self.merged_weights(
-            self.tensor(assets["model"]["base_weights"]), trainer_state
-        )
+        merged_weights = self.merged_weights(state.base_weights, trainer_state)
+        input_ids = int64_tensor(packed["input_token_ids"])
+        target_ids = int64_tensor(packed["label_token_ids"])
+        logits = merged_weights.index_select(0, input_ids)
+        gradient_rows = softmax(logits, dim=1)
+        gradient_rows[arange(int(target_ids.shape[0])), target_ids] -= 1.0
         scale = 1.0 / supervised_positions
-        for index, include_loss in enumerate(packed["response_mask"]):
-            if not include_loss:
-                continue
-            input_id = int(packed["input_token_ids"][index])
-            target_id = int(packed["label_token_ids"][index])
-            logits = merged_weights[input_id]
-            probabilities = torch.softmax(logits, dim=0)
-            if trainer_state["update_mode"] == "full_weight":
-                gradients["full_weight"][input_id] += probabilities * scale
-                gradients["full_weight"][input_id, target_id] -= scale
-            else:
-                adapter = trainer_state["adapter"]
-                scale_factor = (
-                    0.0
-                    if int(adapter["rank"]) == 0
-                    else float(adapter["alpha"]) / int(adapter["rank"])
-                )
-                gradient_vector = probabilities.clone()
-                gradient_vector[target_id] -= 1.0
-                gradient_vector *= scale
-                for rank_index in range(int(adapter["rank"])):
-                    gradients["adapter_left"][input_id, rank_index] += (
-                        gradient_vector * adapter["right"][rank_index] * scale_factor
-                    ).sum()
-                    gradients["adapter_right"][rank_index] += (
-                        gradient_vector * adapter["left"][input_id, rank_index] * scale_factor
-                    )
+        gradient_rows *= scale
+
+        if not all(packed["response_mask"]):
+            include_indices = [
+                index for index, include_loss in enumerate(packed["response_mask"]) if include_loss
+            ]
+            include_index_tensor = int64_tensor(include_indices)
+            input_ids = input_ids.index_select(0, include_index_tensor)
+            gradient_rows = gradient_rows.index_select(0, include_index_tensor)
+
+        if trainer_state["update_mode"] == "full_weight":
+            gradients["full_weight"].index_add_(0, input_ids, gradient_rows)
+            return
+
+        adapter = trainer_state["adapter"]
+        rank = int(adapter["rank"])
+        scale_factor = 0.0 if rank == 0 else float(adapter["alpha"]) / rank
+        if scale_factor == 0.0:
+            return
+
+        left_grad_rows = gradient_rows @ adapter["right"].transpose(0, 1)
+        gradients["adapter_left"].index_add_(0, input_ids, left_grad_rows * scale_factor)
+        selected_left = adapter["left"].index_select(0, input_ids)
+        gradients["adapter_right"] += selected_left.transpose(0, 1) @ gradient_rows * scale_factor
 
     def apply_optimizer_step(
         self,
@@ -431,7 +433,6 @@ class SftBackend:
 
     @staticmethod
     def gradient_global_norm(gradients: JsonDict) -> float:
-        torch = require_torch()
         pieces = []
         for name in ["full_weight", "adapter_left", "adapter_right"]:
             tensor = gradients.get(name)
@@ -439,7 +440,7 @@ class SftBackend:
                 pieces.append((tensor * tensor).sum())
         if not pieces:
             return 1e-12
-        total = torch.stack(pieces).sum().sqrt().item()
+        total = stack(pieces).sum().sqrt().item()
         return max(float(total), 1e-12)
 
     @staticmethod
@@ -547,9 +548,7 @@ class SftBackend:
         }
 
     def tensor(self, value: Any) -> Any:
-        torch = require_torch()
-        return torch.tensor(value, dtype=torch.float32)
+        return tensor(value)
 
     def tensor_zeros(self, shape: tuple[int, int]) -> Any:
-        torch = require_torch()
-        return torch.zeros(shape, dtype=torch.float32)
+        return zeros(shape)

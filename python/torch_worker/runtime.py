@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import copy
 import json
 import time
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 
-from .common import atomic_json_write, require_torch, torch_is_available, utc_now
+from .common import atomic_json_write, torch_is_available, utc_now
 from .models import (
     JsonDict,
     PreferenceSessionState,
@@ -20,6 +17,7 @@ from .models import (
 from .preference import PreferenceBackend
 from .rl import RlBackend
 from .sft import SftBackend
+from .torch_ops import cuda_available, torch_version
 
 
 class TrainerWorkerRuntime:
@@ -58,12 +56,11 @@ class TrainerWorkerRuntime:
 
     def health_payload(self) -> JsonDict:
         status = "ready"
-        torch_version = None
-        cuda_available = False
+        resolved_torch_version = None
+        resolved_cuda_available = False
         if torch_is_available():
-            torch = require_torch()
-            torch_version = getattr(torch, "__version__", None)
-            cuda_available = bool(torch.cuda.is_available())
+            resolved_torch_version = torch_version()
+            resolved_cuda_available = cuda_available()
         else:
             status = "degraded_missing_torch"
         payload = {
@@ -73,8 +70,8 @@ class TrainerWorkerRuntime:
             "runtime_manager": "uv",
             "protocol": self.protocol,
             "status": status,
-            "torch_version": torch_version,
-            "cuda_available": cuda_available,
+            "torch_version": resolved_torch_version,
+            "cuda_available": resolved_cuda_available,
         }
         atomic_json_write(self.paths.health_path, payload)
         return payload

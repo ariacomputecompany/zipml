@@ -89,6 +89,8 @@ class SftSessionState:
     config: JsonDict
     trainer_state: JsonDict
     gradients: JsonDict
+    token_to_id: dict[str, int]
+    base_weights: Any
     dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
 
 
