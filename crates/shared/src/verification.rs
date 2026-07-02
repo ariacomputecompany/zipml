@@ -906,6 +906,34 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                 },
             },
             VerificationScenario {
+                scenario_id: "data-corpus-versioning".to_string(),
+                workload_kind: WorkloadKind::AdapterSft,
+                runtime_mode: RuntimeMode::FitFirst,
+                class: VerificationScenarioClass::HostBackedEndToEnd,
+                description: "Validate public-repo ingestion hardening, teacher-synthesized corpus generation, counterexample mining, and reproducible dataset-version publication for adapter SFT.".to_string(),
+                required_roles: vec![RoleKind::Learner, RoleKind::DatasetCache],
+                provider_shapes: vec![
+                    VerificationProviderShape::CpuOnly,
+                    VerificationProviderShape::MixedCapacity,
+                ],
+                deterministic: DeterministicPolicy {
+                    seed: 41,
+                    required_runs: 5,
+                    strict_mode: true,
+                },
+                trace: TraceReplayPolicy {
+                    record_path: "artifacts/fozzy/data-ingestion.trace.fozzy".to_string(),
+                    require_trace_verify: true,
+                    require_trace_replay: true,
+                    require_ci_bundle: true,
+                },
+                host_backends: shared_host_backends.clone(),
+                failure_injections: Vec::new(),
+                performance_budget: None,
+                soak_budget: None,
+                required_gates: shared_gates.clone(),
+            },
+            VerificationScenario {
                 scenario_id: "preference-window-determinism".to_string(),
                 workload_kind: WorkloadKind::Dpo,
                 runtime_mode: RuntimeMode::FitFirst,
@@ -939,6 +967,104 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                 required_gates: {
                     let mut gates = shared_gates.clone();
                     gates.push(ReadinessGateKind::FailureInjectionRecovery);
+                    gates
+                },
+            },
+            VerificationScenario {
+                scenario_id: "artifact-checkpoint-promotion".to_string(),
+                workload_kind: WorkloadKind::AdapterSft,
+                runtime_mode: RuntimeMode::SyncTrain,
+                class: VerificationScenarioClass::HostBackedEndToEnd,
+                description: "Verify checkpoint materialization, Hugging Face publication plans, layout-aware restore, custody failover, retention demotion, and cleanup for learner-produced artifacts.".to_string(),
+                required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+                provider_shapes: vec![
+                    VerificationProviderShape::CpuOnly,
+                    VerificationProviderShape::MixedCapacity,
+                ],
+                deterministic: DeterministicPolicy {
+                    seed: 23,
+                    required_runs: 5,
+                    strict_mode: true,
+                },
+                trace: TraceReplayPolicy {
+                    record_path: "artifacts/fozzy/artifact-runtime.trace.fozzy".to_string(),
+                    require_trace_verify: true,
+                    require_trace_replay: true,
+                    require_ci_bundle: true,
+                },
+                host_backends: shared_host_backends.clone(),
+                failure_injections: vec![FailureInjectionPlan {
+                    injection_kind: FailureInjectionKind::CheckpointWriterLoss,
+                    target_role: RoleKind::CheckpointStore,
+                    expected_recovery_state: "awaiting_checkpoint_restore".to_string(),
+                    expected_blocked_reason: "checkpoint_writer_lost".to_string(),
+                }],
+                performance_budget: Some(PerformanceBudget {
+                    min_rollout_items_per_second: None,
+                    min_learner_steps_per_hour: Some(512),
+                    max_recovery_time_ms: Some(60_000),
+                }),
+                soak_budget: Some(SoakBudget {
+                    minimum_duration_minutes: 15,
+                    max_restart_events: 1,
+                    max_failed_runs: 0,
+                }),
+                required_gates: {
+                    let mut gates = shared_gates.clone();
+                    gates.push(ReadinessGateKind::FailureInjectionRecovery);
+                    gates.push(ReadinessGateKind::PerformanceReadiness);
+                    gates.push(ReadinessGateKind::SoakReadiness);
+                    gates
+                },
+            },
+            VerificationScenario {
+                scenario_id: "worker-supervisor-runtime".to_string(),
+                workload_kind: WorkloadKind::AdapterSft,
+                runtime_mode: RuntimeMode::SyncTrain,
+                class: VerificationScenarioClass::HostBackedEndToEnd,
+                description: "Exercise the Rust worker supervisor, trainer-worker bootstrap, heartbeat recovery, bounded queueing, and persisted runtime-home state under host-backed execution.".to_string(),
+                required_roles: vec![
+                    RoleKind::Learner,
+                    RoleKind::CheckpointStore,
+                    RoleKind::DatasetCache,
+                ],
+                provider_shapes: vec![
+                    VerificationProviderShape::CpuOnly,
+                    VerificationProviderShape::MixedCapacity,
+                ],
+                deterministic: DeterministicPolicy {
+                    seed: 51,
+                    required_runs: 5,
+                    strict_mode: true,
+                },
+                trace: TraceReplayPolicy {
+                    record_path: "artifacts/fozzy/worker-runtime.trace.fozzy".to_string(),
+                    require_trace_verify: true,
+                    require_trace_replay: true,
+                    require_ci_bundle: true,
+                },
+                host_backends: shared_host_backends.clone(),
+                failure_injections: vec![FailureInjectionPlan {
+                    injection_kind: FailureInjectionKind::LearnerRestart,
+                    target_role: RoleKind::Learner,
+                    expected_recovery_state: "supervisor_restart_worker".to_string(),
+                    expected_blocked_reason: "heartbeat_timeout".to_string(),
+                }],
+                performance_budget: Some(PerformanceBudget {
+                    min_rollout_items_per_second: None,
+                    min_learner_steps_per_hour: Some(1_024),
+                    max_recovery_time_ms: Some(30_000),
+                }),
+                soak_budget: Some(SoakBudget {
+                    minimum_duration_minutes: 20,
+                    max_restart_events: 2,
+                    max_failed_runs: 0,
+                }),
+                required_gates: {
+                    let mut gates = shared_gates.clone();
+                    gates.push(ReadinessGateKind::FailureInjectionRecovery);
+                    gates.push(ReadinessGateKind::PerformanceReadiness);
+                    gates.push(ReadinessGateKind::SoakReadiness);
                     gates
                 },
             },
@@ -1053,8 +1179,12 @@ pub fn canonical_release_readiness_policy() -> ReleaseReadinessPolicy {
             },
             ReleaseGateRequirement {
                 gate: ReadinessGateKind::SoakReadiness,
-                enforcement: GateEnforcement::Advisory,
-                applies_to: vec![WorkloadKind::RlRollout, WorkloadKind::RlLearn],
+                enforcement: GateEnforcement::Required,
+                applies_to: vec![
+                    WorkloadKind::RlRollout,
+                    WorkloadKind::AdapterSft,
+                    WorkloadKind::RlLearn,
+                ],
             },
         ],
     }

@@ -21,6 +21,9 @@ It currently defines production scenarios for:
 - transport class governance, congestion handling, and payload rejection
 - rollout throughput, paused-generation recovery, refit rollback, and partial-rollout recycling
 - adapter SFT resume, checkpoint recovery, and fixed-layout checkpoint contracts
+- data ingestion, corpus versioning, and dataset publication reproducibility
+- artifact checkpoint promotion, custody failover, and restore validation
+- worker supervisor bootstrap, heartbeat recovery, and persisted runtime-home state
 - DPO determinism and stale reference rejection
 - RL learner restart, stale-replay correction, changed-layout rejection, and actor-loss recovery
 
@@ -71,6 +74,10 @@ fozzy doctor --deep --scenario tests/sft_runtime.pass.fozzy.json --runs 5 --seed
 fozzy test tests/sft_runtime.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
 fozzy doctor --deep --scenario tests/artifact_runtime.det.fozzy.json --runs 5 --seed 23 --strict --json
 fozzy test tests/artifact_runtime.det.fozzy.json --det --strict-verify --seed 23 --json
+fozzy doctor --deep --scenario tests/data_ingestion.det.fozzy.json --runs 5 --seed 41 --strict --json
+fozzy test tests/data_ingestion.det.fozzy.json --det --strict-verify --seed 41 --json
+fozzy doctor --deep --scenario tests/worker_runtime.det.fozzy.json --runs 5 --seed 51 --strict --json
+fozzy test tests/worker_runtime.det.fozzy.json --det --strict-verify --seed 51 --json
 fozzy doctor --deep --scenario tests/rl_contracts.det.fozzy.json --runs 5 --seed 9 --strict --json
 fozzy test tests/rl_contracts.det.fozzy.json --det --strict-verify --seed 9 --json
 ```
@@ -110,9 +117,17 @@ fozzy run tests/artifact_runtime.det.fozzy.json --det --record artifacts/fozzy/a
 fozzy trace verify artifacts/fozzy/artifact-runtime.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/artifact-runtime.trace.fozzy --json
 fozzy ci artifacts/fozzy/artifact-runtime.trace.fozzy --json
+fozzy run tests/data_ingestion.det.fozzy.json --det --record artifacts/fozzy/data-ingestion.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/data-ingestion.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/data-ingestion.trace.fozzy --json
+fozzy ci artifacts/fozzy/data-ingestion.trace.fozzy --json
 fozzy run tests/sft_runtime.pass.fozzy.json --det --record artifacts/fozzy/sft-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json
+fozzy run tests/worker_runtime.det.fozzy.json --det --record artifacts/fozzy/worker-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/worker-runtime.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/worker-runtime.trace.fozzy --json
+fozzy ci artifacts/fozzy/worker-runtime.trace.fozzy --json
 fozzy run tests/rl_contracts.host.fozzy.json --det --record artifacts/fozzy/rl-learner-restart.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/rl-learner-restart.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/rl-learner-restart.trace.fozzy --json

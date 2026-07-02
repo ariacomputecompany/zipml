@@ -860,96 +860,10 @@ fn fixture_submit() -> serde_json::Value {
 }
 
 fn fixture_verification_runs() -> serde_json::Value {
-    json!({
-      "items": [
-        {
-          "run_id": "adapter-doctor",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_doctor",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": false,
-          "started_at": "2026-07-01T01:00:00Z",
-          "completed_at": "2026-07-01T01:01:00Z"
-        },
-        {
-          "run_id": "adapter-test",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_test",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": false,
-          "metrics": {
-            "recovery_success_count": 1,
-            "recovery_attempt_count": 1
-          },
-          "started_at": "2026-07-01T01:02:00Z",
-          "completed_at": "2026-07-01T01:03:00Z"
-        },
-        {
-          "run_id": "adapter-run",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_run",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": true,
-          "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
-          "metrics": {
-            "learner_steps_per_hour": 4096,
-            "recovery_time_ms": 30000,
-            "recovery_success_count": 1,
-            "recovery_attempt_count": 1
-          },
-          "started_at": "2026-07-01T01:04:00Z",
-          "completed_at": "2026-07-01T01:05:00Z"
-        },
-        {
-          "run_id": "adapter-verify",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_trace_verify",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": true,
-          "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
-          "started_at": "2026-07-01T01:06:00Z",
-          "completed_at": "2026-07-01T01:07:00Z"
-        },
-        {
-          "run_id": "adapter-replay",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_replay",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": true,
-          "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
-          "started_at": "2026-07-01T01:08:00Z",
-          "completed_at": "2026-07-01T01:09:00Z"
-        },
-        {
-          "run_id": "adapter-ci",
-          "scenario_id": "adapter-sft-resume",
-          "workload_kind": "adapter_sft",
-          "runner_kind": "fozzy_ci",
-          "status": "passing",
-          "deterministic_seed": 18,
-          "provider_shape": "mixed_capacity",
-          "host_backed": true,
-          "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
-          "started_at": "2026-07-01T01:10:00Z",
-          "completed_at": "2026-07-01T01:11:00Z"
-        }
-      ]
-    })
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/release_gate_runs.json"
+    ))
+    .expect("deserialize verification runs fixture")
 }
 
 #[test]
@@ -1222,8 +1136,11 @@ fn verify_runs_renders_metrics_in_text() {
         .arg(path)
         .assert()
         .success()
-        .stdout(predicate::str::contains("verification_runs: 6"))
+        .stdout(predicate::str::contains("verification_runs: 24"))
         .stdout(predicate::str::contains("scenario=adapter-sft-resume"))
+        .stdout(predicate::str::contains(
+            "scenario=worker-supervisor-runtime",
+        ))
         .stdout(predicate::str::contains("runner=FozzyRun"));
 }
 
@@ -1250,7 +1167,32 @@ fn release_gate_report_renders_passing_json() {
         ))
         .stdout(predicate::str::contains(
             "\"gate\": \"performance_readiness\"",
-        ));
+        ))
+        .stdout(predicate::str::contains("\"gate\": \"soak_readiness\""));
+}
+
+#[test]
+fn release_gate_blocks_when_worker_supervisor_runs_are_missing() {
+    let temp = TempDir::new().unwrap();
+    let mut fixture = fixture_verification_runs();
+    let items = fixture["items"].as_array_mut().expect("verification items");
+    items.retain(|item| item["scenario_id"] != "worker-supervisor-runtime");
+    let path = write_json(&temp, "verification-runs-missing-worker.json", fixture);
+
+    bin()
+        .args([
+            "--format",
+            "json",
+            "verify",
+            "release-gate",
+            "--workload",
+            "adapter-sft",
+        ])
+        .arg(path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"status\": \"blocked\""))
+        .stdout(predicate::str::contains("worker-supervisor-runtime"));
 }
 
 #[test]

@@ -2967,6 +2967,18 @@ fn verification_contracts_cover_workload_families() {
     assert!(workloads.contains(&WorkloadKind::AdapterSft));
     assert!(workloads.contains(&WorkloadKind::Dpo));
     assert!(workloads.contains(&WorkloadKind::RlLearn));
+    assert!(matrix
+        .scenarios
+        .iter()
+        .any(|scenario| scenario.scenario_id == "data-corpus-versioning"));
+    assert!(matrix
+        .scenarios
+        .iter()
+        .any(|scenario| scenario.scenario_id == "artifact-checkpoint-promotion"));
+    assert!(matrix
+        .scenarios
+        .iter()
+        .any(|scenario| scenario.scenario_id == "worker-supervisor-runtime"));
     assert!(matrix.scenarios.iter().all(|scenario| {
         scenario.deterministic.seed > 0
             && scenario.deterministic.required_runs == 5
@@ -2994,6 +3006,21 @@ fn scenario_matrix_marks_failure_and_performance_paths() {
         .iter()
         .find(|scenario| scenario.scenario_id == "rl-learner-restart")
         .expect("rl scenario");
+    let artifact = matrix
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.scenario_id == "artifact-checkpoint-promotion")
+        .expect("artifact scenario");
+    let worker = matrix
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.scenario_id == "worker-supervisor-runtime")
+        .expect("worker scenario");
+    let data = matrix
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.scenario_id == "data-corpus-versioning")
+        .expect("data scenario");
 
     assert_eq!(environment.failure_injections.len(), 1);
     assert!(environment.required_roles.contains(&RoleKind::Environment));
@@ -3002,10 +3029,26 @@ fn scenario_matrix_marks_failure_and_performance_paths() {
     assert!(rollout.soak_budget.is_some());
     assert_eq!(rollout.failure_injections.len(), 1);
     assert_eq!(rl.failure_injections.len(), 2);
+    assert_eq!(artifact.failure_injections.len(), 1);
+    assert!(artifact.performance_budget.is_some());
+    assert!(artifact.soak_budget.is_some());
+    assert_eq!(worker.failure_injections.len(), 1);
+    assert!(worker.performance_budget.is_some());
+    assert!(worker.soak_budget.is_some());
+    assert!(data.failure_injections.is_empty());
+    assert!(data.performance_budget.is_none());
     assert!(rl
         .required_gates
         .iter()
         .any(|gate| { matches!(gate, shared::ReadinessGateKind::FailureInjectionRecovery) }));
+    assert!(artifact
+        .required_gates
+        .iter()
+        .any(|gate| matches!(gate, shared::ReadinessGateKind::SoakReadiness)));
+    assert!(worker
+        .required_gates
+        .iter()
+        .any(|gate| matches!(gate, shared::ReadinessGateKind::PerformanceReadiness)));
 }
 
 #[test]
@@ -3025,6 +3068,11 @@ fn release_policy_requires_trace_and_host_backed_gates() {
             requirement.gate,
             shared::ReadinessGateKind::HostBackedEndToEnd
         )
+    }));
+    assert!(policy.requirements.iter().any(|requirement| {
+        requirement.gate == shared::ReadinessGateKind::SoakReadiness
+            && requirement.applies_to.contains(&WorkloadKind::AdapterSft)
+            && requirement.enforcement == shared::GateEnforcement::Required
     }));
 }
 
@@ -3073,102 +3121,12 @@ fn verification_records_round_trip_without_field_drift() {
 
 #[test]
 fn release_readiness_evaluation_requires_real_gate_evidence() {
-    let runs = vec![
-        VerificationRunRecord {
-            run_id: "adapter-doctor".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyDoctor,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: false,
-            trace_record_path: None,
-            metrics: VerificationMetricSnapshot::default(),
-            started_at: "2026-07-01T01:00:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:01:00Z".to_string()),
-        },
-        VerificationRunRecord {
-            run_id: "adapter-test".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyTest,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: false,
-            trace_record_path: None,
-            metrics: VerificationMetricSnapshot {
-                recovery_success_count: Some(1),
-                recovery_attempt_count: Some(1),
-                ..VerificationMetricSnapshot::default()
-            },
-            started_at: "2026-07-01T01:02:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:03:00Z".to_string()),
-        },
-        VerificationRunRecord {
-            run_id: "adapter-run".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyRun,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: true,
-            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
-            metrics: VerificationMetricSnapshot {
-                learner_steps_per_hour: Some(4_096),
-                recovery_time_ms: Some(30_000),
-                recovery_success_count: Some(1),
-                recovery_attempt_count: Some(1),
-                ..VerificationMetricSnapshot::default()
-            },
-            started_at: "2026-07-01T01:04:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:05:00Z".to_string()),
-        },
-        VerificationRunRecord {
-            run_id: "adapter-verify".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyTraceVerify,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: true,
-            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
-            metrics: VerificationMetricSnapshot::default(),
-            started_at: "2026-07-01T01:06:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:07:00Z".to_string()),
-        },
-        VerificationRunRecord {
-            run_id: "adapter-replay".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyReplay,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: true,
-            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
-            metrics: VerificationMetricSnapshot::default(),
-            started_at: "2026-07-01T01:08:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:09:00Z".to_string()),
-        },
-        VerificationRunRecord {
-            run_id: "adapter-ci".to_string(),
-            scenario_id: "adapter-sft-resume".to_string(),
-            workload_kind: WorkloadKind::AdapterSft,
-            runner_kind: VerificationRunnerKind::FozzyCi,
-            status: GateStatus::Passing,
-            deterministic_seed: 18,
-            provider_shape: VerificationProviderShape::MixedCapacity,
-            host_backed: true,
-            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
-            metrics: VerificationMetricSnapshot::default(),
-            started_at: "2026-07-01T01:10:00Z".to_string(),
-            completed_at: Some("2026-07-01T01:11:00Z".to_string()),
-        },
-    ];
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/release_gate_runs.json"
+    ))
+    .expect("deserialize verification runs fixture");
+    let runs: Vec<VerificationRunRecord> =
+        serde_json::from_value(fixture["items"].clone()).expect("verification run records");
 
     let report = evaluate_release_readiness(
         &canonical_release_readiness_policy(),
@@ -3187,6 +3145,39 @@ fn release_readiness_evaluation_requires_real_gate_evidence() {
     assert!(report.gate_results.iter().any(|gate| {
         gate.gate == shared::ReadinessGateKind::PerformanceReadiness
             && gate.status == GateStatus::Passing
+    }));
+    assert!(report.gate_results.iter().any(|gate| {
+        gate.gate == shared::ReadinessGateKind::SoakReadiness && gate.status == GateStatus::Passing
+    }));
+}
+
+#[test]
+fn release_readiness_blocks_when_worker_supervisor_evidence_is_missing() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/release_gate_runs.json"
+    ))
+    .expect("deserialize verification runs fixture");
+    let runs: Vec<VerificationRunRecord> =
+        serde_json::from_value(fixture["items"].clone()).expect("verification run records");
+    let filtered_runs: Vec<_> = runs
+        .into_iter()
+        .filter(|run| run.scenario_id != "worker-supervisor-runtime")
+        .collect();
+
+    let report = evaluate_release_readiness(
+        &canonical_release_readiness_policy(),
+        &canonical_scenario_matrix(),
+        &filtered_runs,
+        Some(WorkloadKind::AdapterSft),
+        "report-missing-worker",
+        "2026-07-01T01:12:00Z",
+    );
+
+    assert_eq!(report.status, GateStatus::Blocked);
+    assert!(report.gate_results.iter().any(|gate| {
+        gate.gate == shared::ReadinessGateKind::TraceCaptureAndReplay
+            && gate.status == GateStatus::Blocked
+            && gate.detail.contains("worker-supervisor-runtime")
     }));
 }
 
