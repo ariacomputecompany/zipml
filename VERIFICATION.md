@@ -70,12 +70,23 @@ Host-backed trace recording and replay:
 
 ```bash
 mkdir -p artifacts/fozzy
+cargo test -p zipml-environment remote_vectorized_runtime_scales_large_fanout_throughput -- --exact
+cargo test -p zipml-environment repeated_environment_crashes_recover_without_losing_fanout_capacity -- --exact
+cargo test -p zipml-rollout rollout_coordinator_scales_large_fanout_throughput -- --exact
 fozzy run tests/control_plane.det.fozzy.json --det --record artifacts/fozzy/control-plane.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/control-plane.fozzy --strict --json
 fozzy replay artifacts/fozzy/control-plane.fozzy --json
 fozzy run tests/transport_contracts.det.fozzy.json --det --record .fozzy/transport-e12.fozzy --json
 fozzy trace verify .fozzy/transport-e12.fozzy --strict --json
 fozzy replay .fozzy/transport-e12.fozzy --json
+fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/environment-vector-fanout.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/environment-vector-fanout.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/environment-vector-fanout.trace.fozzy --json
+fozzy ci artifacts/fozzy/environment-vector-fanout.trace.fozzy --json
+fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/rollout-throughput.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/rollout-throughput.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/rollout-throughput.trace.fozzy --json
+fozzy ci artifacts/fozzy/rollout-throughput.trace.fozzy --json
 fozzy run tests/cli_operator.det.fozzy.json --det --record artifacts/fozzy/cli-operator.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/cli-operator.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/cli-operator.trace.fozzy --json

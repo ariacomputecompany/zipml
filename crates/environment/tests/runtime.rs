@@ -59,10 +59,10 @@ impl EnvironmentBackend for RecordingBackend {
             completed_episode_count: 2,
             resets_started: 1,
             resets_completed: 1,
-            transitions_emitted: 8,
-            observations_emitted: 8,
-            actions_applied: 8,
-            binding_count: 4,
+            transitions_emitted: u64::from(worker.vector_slot_count) * 2,
+            observations_emitted: u64::from(worker.vector_slot_count) * 2,
+            actions_applied: u64::from(worker.vector_slot_count) * 2,
+            binding_count: worker.vector_slot_count,
             p95_step_latency_ms: 12,
             p95_reset_latency_ms: 18,
         })
@@ -170,6 +170,98 @@ fn shrink_failover_keeps_remaining_environment_capacity_running() {
         .iter()
         .any(|worker| worker.status == EnvironmentWorkerState::Draining));
     assert!(report.telemetry.transitions_emitted >= 8);
+}
+
+#[test]
+fn remote_vectorized_runtime_scales_large_fanout_throughput() {
+    let workers = (0..8)
+        .map(|idx| {
+            environment_worker(
+                &format!("worker-{idx}"),
+                &format!("device-{idx}"),
+                EnvironmentWorkerState::Ready,
+                16,
+            )
+        })
+        .collect::<Vec<_>>();
+    let runtime = build_runtime(EnvironmentWorkerMode::RemoteVectorized, workers)
+        .expect("runtime should build");
+    let mut runtime = runtime;
+
+    let report = runtime.run_tick().expect("fanout tick succeeds");
+
+    assert_eq!(report.telemetry.online_worker_count, 8);
+    assert_eq!(report.telemetry.vector_slot_count, 128);
+    assert_eq!(report.telemetry.transitions_emitted, 256);
+    assert_eq!(report.telemetry.observations_emitted, 256);
+    assert_eq!(report.telemetry.actions_applied, 256);
+    assert_eq!(report.bindings.len(), 32);
+    assert_eq!(runtime.backend_mut().started_devices.len(), 8);
+    assert!(report.telemetry.transitions_per_second >= 256.0);
+}
+
+#[test]
+fn repeated_environment_crashes_recover_without_losing_fanout_capacity() {
+    let runtime = build_runtime_with_security(
+        EnvironmentWorkerMode::RemoteVectorized,
+        vec![
+            environment_worker("worker-a", "device-a", EnvironmentWorkerState::Ready, 8),
+            environment_worker("worker-b", "device-b", EnvironmentWorkerState::Ready, 8),
+            environment_worker("worker-c", "device-c", EnvironmentWorkerState::Ready, 8),
+        ],
+        environment_security_map(&["device-a", "device-b", "device-c", "device-d", "device-e"]),
+    )
+    .expect("runtime should build");
+    let mut runtime = runtime;
+
+    runtime
+        .mark_worker_failed(
+            "worker-a",
+            EnvironmentFailureKind::WorkerCrash,
+            "worker exited",
+        )
+        .expect("first worker should fail");
+    runtime
+        .apply_failover_decision(&replacement_failover("device-a", "device-d"))
+        .expect("first replacement should apply");
+    runtime
+        .mark_worker_failed(
+            "worker-b",
+            EnvironmentFailureKind::WorkerCrash,
+            "worker exited",
+        )
+        .expect("second worker should fail");
+    runtime
+        .apply_failover_decision(&replacement_failover("device-b", "device-e"))
+        .expect("second replacement should apply");
+
+    let report = runtime.run_tick().expect("recovered tick succeeds");
+
+    assert_eq!(report.telemetry.crash_count, 2);
+    assert_eq!(report.telemetry.online_worker_count, 3);
+    assert_eq!(report.telemetry.vector_slot_count, 24);
+    assert_eq!(
+        runtime.backend_mut().started_devices,
+        vec![
+            "device-d".to_string(),
+            "device-e".to_string(),
+            "device-c".to_string()
+        ]
+    );
+    assert_eq!(
+        runtime.backend_mut().restored_devices,
+        vec!["device-d".to_string(), "device-e".to_string()]
+    );
+    assert!(
+        report
+            .workers
+            .iter()
+            .filter(|worker| {
+                worker.last_reset_reason == Some(EnvironmentResetReason::FailureRecovery)
+            })
+            .count()
+            >= 2
+    );
 }
 
 #[test]
@@ -525,7 +617,24 @@ fn worker_security(device_id: &str) -> RuntimeSecuritySnapshot {
 fn environment_security_map(device_ids: &[&str]) -> BTreeMap<String, RuntimeSecuritySnapshot> {
     device_ids
         .iter()
-        .map(|device_id| (device_id.to_string(), worker_security(device_id)))
+        .map(|device_id| {
+            let mut security = worker_security(device_id);
+            security.peer_policies = device_ids
+                .iter()
+                .filter(|target_device_id| *target_device_id != device_id)
+                .map(|target_device_id| PeerConnectivityPolicyRecord {
+                    policy_id: format!("{device_id}-to-{target_device_id}"),
+                    network_id: "net-1".to_string(),
+                    source_device_id: device_id.to_string(),
+                    target_device_id: target_device_id.to_string(),
+                    direction: "one_way".to_string(),
+                    disposition: "allow".to_string(),
+                    reason: "environment failover".to_string(),
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                })
+                .collect();
+            (device_id.to_string(), security)
+        })
         .collect()
 }
 

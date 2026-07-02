@@ -161,6 +161,72 @@ fn rollout_throughput_batches_across_actors() {
 }
 
 #[test]
+fn rollout_coordinator_scales_large_fanout_throughput() {
+    let actor_ids = (0..6)
+        .map(|idx| format!("actor-fanout-{idx}"))
+        .collect::<Vec<_>>();
+    let sequence = 31;
+    let mut actors = actor_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, actor_id)| {
+            let mut actor = ActorRuntime::new(
+                ActorRuntimeConfig {
+                    actor_device_id: actor_id.clone(),
+                    actor_mode: ActorMode::Training,
+                    tokens_per_second: 1_200 + (idx as u32 * 100),
+                    fixed_overhead_ms_per_batch: 15,
+                },
+                actor_identity(actor_id),
+                fanout_runtime_security(actor_id, &[rollout_trace_id(actor_id, sequence)]),
+            );
+            actor.activate_policy(publication(sequence));
+            actor
+        })
+        .collect::<Vec<_>>();
+    let mut coordinator = DistributedRolloutCoordinator::new(std::mem::take(&mut actors));
+    let shards = actor_ids
+        .iter()
+        .map(|actor_id| rollout_shard(actor_id, 12, sequence))
+        .collect::<Vec<_>>();
+    let assignments = actor_ids
+        .iter()
+        .zip(shards.iter())
+        .map(|(actor_id, shard)| ActorAssignment {
+            actor_device_id: actor_id.as_str(),
+            shard,
+            recovery_point: None,
+        })
+        .collect::<Vec<_>>();
+    let reward = FixedRewardModel {
+        latency_ms: 10,
+        score_micros: 400_000,
+    };
+
+    let telemetry = coordinator
+        .execute_assignments(
+            &assignments,
+            Some(&reward),
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 4,
+                slow_verifier_threshold_ms: 100,
+            },
+        )
+        .expect("fanout rollout should succeed");
+
+    assert_eq!(telemetry.actor_count, 6);
+    assert_eq!(telemetry.shard_count, 6);
+    assert_eq!(telemetry.total_samples, 72);
+    assert_eq!(telemetry.total_batches, 18);
+    assert_eq!(telemetry.stale_policy_events, 0);
+    assert_eq!(telemetry.version_skew_events, 0);
+    assert_eq!(telemetry.per_actor.len(), 6);
+    assert!(telemetry.aggregate_samples_per_second_micros > 0);
+    assert!(telemetry.aggregate_tokens_per_second_micros > 0);
+}
+
+#[test]
 fn actor_loss_recovery_continues_unfinished_rollout() {
     let mut actor_a = ActorRuntime::new(
         ActorRuntimeConfig {
@@ -986,6 +1052,67 @@ fn blocked_runtime_security(actor_device_id: &str) -> RolloutRuntimeSecurity {
         !(policy.source_device_id == actor_device_id && policy.target_device_id == "actor-a")
     });
     security
+}
+
+fn fanout_runtime_security(
+    actor_device_id: &str,
+    replay_trace_ids: &[String],
+) -> RolloutRuntimeSecurity {
+    RolloutRuntimeSecurity {
+        snapshot: RuntimeSecuritySnapshot {
+            worker_trust: Some(WorkerTrustRecord {
+                device_id: actor_device_id.to_string(),
+                network_id: "net-1".to_string(),
+                pool_id: Some("pool-rollout".to_string()),
+                trust_tier: "privileged".to_string(),
+                attestation_mode: "signed_heartbeat".to_string(),
+                allow_public_peering: false,
+                allow_untrusted_artifact_write: false,
+                allowed_roles: vec!["actor".to_string()],
+                allowed_workloads: vec!["rl_rollout".to_string()],
+                verified_at: "2026-07-01T00:00:00Z".to_string(),
+                expires_at: None,
+            }),
+            role_policies: vec![RolePermissionPolicyRecord {
+                rule_id: format!("{actor_device_id}-role"),
+                network_id: "net-1".to_string(),
+                role: "actor".to_string(),
+                allowed_capabilities: vec![
+                    "claim_role".to_string(),
+                    "write_artifact".to_string(),
+                    "manage_peers".to_string(),
+                ],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: vec!["rl_rollout".to_string()],
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            }],
+            artifact_policies: replay_trace_ids
+                .iter()
+                .map(|replay_trace_id| ArtifactAccessPolicyRecord {
+                    policy_id: format!("{actor_device_id}-{replay_trace_id}-write"),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "replay_trace".to_string(),
+                    resource_id: replay_trace_id.clone(),
+                    access_mode: "write".to_string(),
+                    allowed_roles: vec!["actor".to_string()],
+                    allowed_device_ids: vec![actor_device_id.to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                })
+                .collect(),
+            peer_policies: Vec::new(),
+        },
+    }
+}
+
+fn rollout_trace_id(actor_device_id: &str, sequence: u64) -> String {
+    format!(
+        "trace-session-1-shard-{}-{}-{}",
+        actor_device_id, sequence, sequence
+    )
 }
 
 fn rollout_replay_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRecord> {
