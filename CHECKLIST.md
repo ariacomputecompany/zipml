@@ -1,5 +1,7 @@
 ## Native Training Backends
 
+- Standardize all real learner execution on Rust-supervised PyTorch worker processes with an explicit backend protocol over IPC or RPC; do not embed Python in the Rust process and do not rely on ad hoc script invocation.
+- Standardize all Python environment creation, dependency locking, dependency installation, and trainer worker launch on `uv` only; do not support `pip`, `poetry`, `conda`, or mixed environment managers.
 - Implement a native PyTorch SFT backend behind `LocalTrainerBackend` with tokenizer loading, prompt/response masking, packed sequence construction, gradient accumulation, mixed precision, optimizer stepping, gradient clipping, scheduler support, checkpoint save/restore, merged export publication, and deterministic resume.
 - Implement native parameter-efficient training support for LoRA, QLoRA, and adapter merge/unmerge inside the SFT backend rather than delegating the hot path to an external trainer stack.
 - Implement native full-weight fine-tuning support with BF16 first, then FP8 and quantization-aware follow-ons once the BF16 path is stable and verified.
@@ -49,6 +51,7 @@
 ## Distributed Runtime And Transport
 
 - Turn the current runtime contracts into real worker processes with launch, heartbeats, shutdown, restart, log streaming, and backend admission across learner, actor, reward, verifier, environment, dataset, and checkpoint roles.
+- Implement supervision, versioning, health checks, and restart policy for external PyTorch trainer worker processes so learner roles are first-class managed workers inside the same runtime model as the Rust services.
 - Implement native high-throughput sample transport for prompts, completions, rewards, verifier outputs, and replay traces with bounded queues, admission control, and backpressure tied to learner drain rate.
 - Implement native dedicated weight-sync paths for rollout refresh and learner failover, starting with production-correct host/device transfer and leaving CUDA-specific zero-copy fast paths as a later provider-gated optimization.
 - Implement native placement logic for colocated and disaggregated layouts across heterogeneous devices, including role-pairing constraints for learner, actor, reward, verifier, and environment groups.
