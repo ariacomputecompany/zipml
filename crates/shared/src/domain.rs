@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{RoleKind, WorkloadKind};
+use crate::RoleAssignment;
 use crate::rollout::{RolloutDeterminismMode, RolloutParityMitigation, RolloutRoutingProvenance};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +108,18 @@ pub struct ParallelismLayout {
     pub expert_parallel_degree: u32,
 }
 
+impl ParallelismLayout {
+    pub const fn single_process() -> Self {
+        Self {
+            data_parallel_degree: 1,
+            tensor_parallel_degree: 1,
+            pipeline_parallel_degree: 1,
+            context_parallel_degree: 1,
+            expert_parallel_degree: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointRestoreCompatibility {
     pub reshape_allowed: bool,
@@ -114,6 +127,33 @@ pub struct CheckpointRestoreCompatibility {
     pub supports_pipeline_parallel_resize: bool,
     pub supports_context_parallel_resize: bool,
     pub supports_expert_parallel_resize: bool,
+}
+
+impl CheckpointRestoreCompatibility {
+    pub const fn fixed_layout_only() -> Self {
+        Self {
+            reshape_allowed: false,
+            supports_tensor_parallel_resize: false,
+            supports_pipeline_parallel_resize: false,
+            supports_context_parallel_resize: false,
+            supports_expert_parallel_resize: false,
+        }
+    }
+}
+
+pub fn learner_parallelism_layout(assignment: &RoleAssignment) -> Option<ParallelismLayout> {
+    let learner_group = assignment
+        .execution_plan
+        .role_groups
+        .iter()
+        .find(|group| {
+            group.group_id == assignment.active_segment.role_group_id && group.role == RoleKind::Learner
+        })?;
+    let data_parallel_degree = learner_group.members.len().max(1) as u32;
+    Some(ParallelismLayout {
+        data_parallel_degree,
+        ..ParallelismLayout::single_process()
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -5,12 +5,14 @@ use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, evaluate_rl_replay_candidate, recover_rl_learner_update,
     summarize_rl_actor_version_skew, AuthorizationDeniedReason, AuthorizationRequest,
-    AuthorizationStatus, CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord,
-    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
-    ReplayTraceState, ResumeMode, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
-    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
+    AuthorizationStatus, CheckpointPublicationRecord, CheckpointRestoreCompatibility,
+    FailoverDecision, PersistedCheckpointRecord, ReplayIntegrityStatus, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode,
+    RlActorStatus, RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
+    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
     RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind,
     SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, WorkloadKind,
+    learner_parallelism_layout,
 };
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
@@ -489,6 +491,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             .expect("commit pending state should include a committed step");
         let created_at = now_rfc3339()?;
         let checkpoint_id = format!("{}-rl-ckpt-{:06}", self.identity.job.job_id, committed_step);
+        let parallelism_layout = learner_parallelism_layout(&self.identity.assignment)
+            .unwrap_or_else(shared::ParallelismLayout::single_process);
         let record = PersistedCheckpointRecord {
             checkpoint_id: checkpoint_id.clone(),
             job_id: self.identity.job.job_id.clone(),
@@ -515,8 +519,8 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             artifact_manifest_id: None,
             storage_tier: Some("hot".to_string()),
             checksum_algorithm: Some("sha256".to_string()),
-            parallelism_layout: None,
-            restore_compatibility: None,
+            parallelism_layout: Some(parallelism_layout),
+            restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
             created_at: created_at.clone(),
         };
         let publication = CheckpointPublicationRecord {

@@ -151,6 +151,24 @@ fn rl_runtime_commits_checkpoint_and_publishes_policy() {
             .len(),
         2
     );
+    assert_eq!(
+        report
+            .checkpoint
+            .as_ref()
+            .expect("checkpoint")
+            .record
+            .parallelism_layout,
+        Some(shared::ParallelismLayout::single_process())
+    );
+    assert_eq!(
+        report
+            .checkpoint
+            .as_ref()
+            .expect("checkpoint")
+            .record
+            .restore_compatibility,
+        Some(shared::CheckpointRestoreCompatibility::fixed_layout_only())
+    );
 }
 
 #[test]

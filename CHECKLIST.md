@@ -2,7 +2,6 @@
 
 - Implement rollout-engine execution for `pause_generation`, `continue_generation`, `release_memory`, `resume_memory`, and idle-handoff semantics so the new contracts are enforced by the real runtime rather than only carried in shared state.
 - Implement distributed weight refit orchestration across rollout workers, including real `from_disk`, `from_tensor`, and `from_distributed` update paths, cache invalidation, abort handling, and refit step publication.
-- Populate checkpoint parallelism layout and restore-compatibility metadata from real SFT, RL, and preference training topologies instead of the current `None` placeholders.
 - Wire rollout-engine memory-region state, active weight version, refit progress, and paused or resumed request counts through live coordinator and operator status responses everywhere they are surfaced.
 - Implement deterministic rollout-versus-learner parity enforcement and mitigation in the actual rollout pipeline, including measured drift checks and reject-or-recycle behavior on divergence.
 - Implement routing-provenance persistence beyond default placeholders so MoE or routed rollout paths store durable router decision artifacts and can be replayed or audited end to end.

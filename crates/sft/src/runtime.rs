@@ -2,10 +2,11 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, ArtifactLineageRecord, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord, CheckpointRecord,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
-    RoleAssignment, RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
-    TrainingJob, WorkloadKind,
+    AuthorizationRequest, AuthorizationStatus, CheckpointPublicationRecord,
+    CheckpointRestoreCompatibility, CheckpointRecord, DatasetProgressCursorRecord, DatasetShard,
+    DatasetShardLeaseRecord, ExecutionProviderKind, RoleAssignment, RoleKind,
+    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob,
+    WorkloadKind, learner_parallelism_layout,
 };
 
 use crate::backend::{
@@ -284,6 +285,8 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             self.identity.job.network_id
         );
         let publication_uri = format!("{storage_uri}/publish");
+        let parallelism_layout = learner_parallelism_layout(&self.identity.assignment)
+            .unwrap_or_else(shared::ParallelismLayout::single_process);
         let record = CheckpointRecord {
             checkpoint_id: checkpoint_id.clone(),
             job_id: self.identity.job.job_id.clone(),
@@ -297,8 +300,8 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             content_hash: format!("sha256:{checkpoint_id}:{}", self.metrics.samples_consumed),
             artifact_manifest_id: None,
             storage_tier: None,
-            parallelism_layout: None,
-            restore_compatibility: None,
+            parallelism_layout: Some(parallelism_layout),
+            restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
             created_at: now.clone(),
         };
         let publication = CheckpointPublicationRecord {

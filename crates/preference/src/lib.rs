@@ -5,14 +5,14 @@ use time::OffsetDateTime;
 
 use shared::{
     authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactTier, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, CheckpointRecord, DataLeaseState,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, EvaluationResult,
-    PreferenceOptimizationMethod, PreferenceShard, PreferenceShardSourceKind,
-    PreferenceVersionBinding, PreferenceWindowContract, PreferenceWorkloadContract,
-    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
-    ReplayTraceState, RoleKind, RolePermissionPolicyRecord, RuntimeSecuritySnapshot,
-    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainingJob,
-    WorkerTrustRecord, WorkloadKind,
+    AuthorizationRequest, AuthorizationStatus, CheckpointRecord,
+    CheckpointRestoreCompatibility, DataLeaseState, DatasetProgressCursorRecord, DatasetShard,
+    DatasetShardLeaseRecord, EvaluationResult, PreferenceOptimizationMethod, PreferenceShard,
+    PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
+    PreferenceWorkloadContract, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, RoleKind, RolePermissionPolicyRecord,
+    RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent,
+    SensitiveActionKind, TrainingJob, WorkerTrustRecord, WorkloadKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,8 +543,8 @@ impl PreferenceSession {
                 ),
                 artifact_manifest_id: None,
                 storage_tier: Some(ArtifactTier::Hot),
-                parallelism_layout: None,
-                restore_compatibility: None,
+                parallelism_layout: Some(shared::ParallelismLayout::single_process()),
+                restore_compatibility: Some(CheckpointRestoreCompatibility::fixed_layout_only()),
                 created_at: created_at.to_string(),
             },
             runtime_state: self.state.clone(),
@@ -1339,6 +1339,20 @@ mod tests {
             next_restored.window.window_id
         );
         assert_eq!(restored.state().windows_committed, 1);
+        assert_eq!(
+            restored
+                .checkpoint("ckpt-restore-3", "2026-07-01T01:10:00Z")
+                .checkpoint_record
+                .parallelism_layout,
+            Some(shared::ParallelismLayout::single_process())
+        );
+        assert_eq!(
+            restored
+                .checkpoint("ckpt-restore-3", "2026-07-01T01:10:00Z")
+                .checkpoint_record
+                .restore_compatibility,
+            Some(shared::CheckpointRestoreCompatibility::fixed_layout_only())
+        );
     }
 
     #[test]

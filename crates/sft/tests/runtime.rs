@@ -116,6 +116,14 @@ fn adapter_runtime_emits_checkpoints_and_merged_export() {
     assert_eq!(report.metrics.checkpoints_emitted, 3);
     assert_eq!(report.metrics.exports_published, 1);
     assert_eq!(report.exports[0].artifact_kind, "merged_model");
+    assert_eq!(
+        report.checkpoints[0].record.parallelism_layout,
+        Some(shared::ParallelismLayout::single_process())
+    );
+    assert_eq!(
+        report.checkpoints[0].record.restore_compatibility,
+        Some(shared::CheckpointRestoreCompatibility::fixed_layout_only())
+    );
 }
 
 #[test]

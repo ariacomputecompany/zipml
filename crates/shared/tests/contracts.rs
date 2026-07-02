@@ -6,9 +6,9 @@ use shared::{
     canonical_interface_review_policy, canonical_observability_manifest,
     canonical_release_readiness_policy, canonical_scenario_matrix, canonical_schema_manifest,
     canonical_state_machines, canonical_trainer_interop_policies,
-    canonical_workload_support_matrix, evaluate_rl_replay_candidate, recover_rl_learner_update,
-    summarize_rl_actor_version_skew, validate_single_production_path, ActorLifecycleState,
-    ActorMode, AdapterVersion, ArtifactAccessMode, ArtifactAccessPolicy,
+    canonical_workload_support_matrix, evaluate_rl_replay_candidate, learner_parallelism_layout,
+    recover_rl_learner_update, summarize_rl_actor_version_skew, validate_single_production_path,
+    ActorLifecycleState, ActorMode, AdapterVersion, ArtifactAccessMode, ArtifactAccessPolicy,
     ArtifactAccessPolicyRecord, ArtifactFormat, ArtifactKind, ArtifactShard, ArtifactTier,
     AuthorizationDecision, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
     BackendContractDescriptor, CheckpointFallbackPlan, CheckpointFallbackReason,
@@ -25,6 +25,7 @@ use shared::{
     PersistenceEntityKind, PlannerIntent, PlannerWorkloadRequest, PolicyPublication,
     PolicyPublicationAuthorization, PolicyPublicationAuthorizationRecord, PolicyScope,
     PrecisionMode, ProviderCompatibilityClass, ProviderMemoryBudget, ProviderRejectionCode,
+    ParallelismLayout,
     PunchPathReason, PunchPathStrategy, RecoveryEventRecord, RecoveryFailureKind,
     RecoveryRetryStatus, RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus,
     RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy, ReleaseGateReportRecord,
@@ -35,6 +36,7 @@ use shared::{
     RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy, RlReplayCandidate,
     RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy, RoleGroup,
     RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord, RolePermissionRule,
+    RoleAssignment,
     RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
     RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
     RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
@@ -50,6 +52,7 @@ use shared::{
     TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy, TransportQueueDirection,
     TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationRunRecord,
     VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord, WorkClaimMode,
+    WorkSegment,
     WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkerAttestationMode,
     WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
 };
@@ -382,6 +385,99 @@ fn role_group_preserves_mesh_topology_shape() {
     assert_eq!(json["protocol_class"], "provider_homogeneous_fast_ring");
     assert_eq!(json["members"][0]["left_neighbor"], "device-2");
     assert_eq!(json["peer_punch_plans"][0]["strategy"], "simultaneous_dial");
+}
+
+#[test]
+fn learner_parallelism_layout_tracks_active_learner_group_width() {
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Cuda);
+    let learner_group = RoleGroup {
+        group_id: "group-learn".to_string(),
+        execution_island_id: "island-a".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        model_family: "llama".to_string(),
+        compatibility_class: ProviderCompatibilityClass::CudaFastPath,
+        backend_contract_hash: Some(contract.contract_hash.clone()),
+        fast_path_eligible: true,
+        protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,
+        island_class: ExecutionIslandClass::ProviderHomogeneousFastPod,
+        transport_tier: TransportCapabilityTier::DirectPreferred,
+        total_capacity_units: 12,
+        members: (0..3)
+            .map(|index| ExecutionGroupMember {
+                device_id: format!("device-{}", index + 1),
+                peer_id: format!("peer-{}", index + 1),
+                ring_position: index,
+                status: "ready".to_string(),
+                contributed_memory: 24_u64 * 1024 * 1024 * 1024,
+                artifact_shard: ArtifactShard {
+                    artifact_family: "model".to_string(),
+                    shard_key: format!("replica-{index}"),
+                    estimated_memory: 12_u64 * 1024 * 1024 * 1024,
+                },
+                shard_worker_position: index,
+                shard_total_workers: 3,
+                left_neighbor: format!("device-{}", ((index + 2) % 3) + 1),
+                right_neighbor: format!("device-{}", (index % 3) + 1),
+                connectivity_state: None,
+                listen_addrs: Vec::new(),
+                direct_candidates: Vec::new(),
+                assigned_capacity_units: 4,
+                backend_contract: contract.clone(),
+                supported_roles: vec![RoleKind::Learner],
+                throughput_multiplier: None,
+                observed_tokens_per_second: None,
+                observed_deferred_ratio: None,
+                observed_fill_ratio: None,
+                instability_score: None,
+            })
+            .collect(),
+        peer_punch_plans: Vec::new(),
+    };
+    let segment = WorkSegment {
+        segment_id: "segment-1".to_string(),
+        session_id: "session-1".to_string(),
+        role_group_id: learner_group.group_id.clone(),
+        execution_island_id: learner_group.execution_island_id.clone(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        model_version_id: "model-v1".to_string(),
+        dataset_shard_ids: Vec::new(),
+        replay_trace_ids: vec!["replay-1".to_string()],
+        participant_device_ids: vec![
+            "device-1".to_string(),
+            "device-2".to_string(),
+            "device-3".to_string(),
+        ],
+    };
+    let assignment = RoleAssignment {
+        assignment_id: "assign-1".to_string(),
+        job_id: "job-1".to_string(),
+        network_id: "net-1".to_string(),
+        device_id: "device-1".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        execution_plan: ExecutionPlan {
+            plan_id: "plan-1".to_string(),
+            runtime_mode: RuntimeMode::AsyncTrain,
+            role_groups: vec![learner_group],
+            auxiliary_groups: Vec::new(),
+            segments: vec![segment.clone()],
+            initial_segment_id: segment.segment_id.clone(),
+        },
+        active_segment: segment,
+    };
+
+    assert_eq!(
+        learner_parallelism_layout(&assignment),
+        Some(ParallelismLayout {
+            data_parallel_degree: 3,
+            tensor_parallel_degree: 1,
+            pipeline_parallel_degree: 1,
+            context_parallel_degree: 1,
+            expert_parallel_degree: 1,
+        })
+    );
 }
 
 #[test]
