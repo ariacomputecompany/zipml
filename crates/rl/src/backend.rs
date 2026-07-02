@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use shared::{
     ExternalTrainerBackend, ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace,
     RolloutTraceEnvelope, TrainerWorkerCheckpointPayload, TrainerWorkerKind, TrainerWorkerPayload,
-    TrainerWorkerPublicationPayload, TrainerWorkerRequestPayload, TrainerWorkerRpcMethod,
-    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainerWorkerStartPayload, TrainingJob,
+    TrainerWorkerProtocol, TrainerWorkerPublicationPayload, TrainerWorkerRequestPayload,
+    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    TrainerWorkerStartPayload, TrainingJob,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -75,14 +76,24 @@ pub struct TrainerWorkerControlPlane {
     pub requests_dir: PathBuf,
     pub responses_dir: PathBuf,
     pub timeout: Duration,
+    pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
 }
 
 impl TrainerWorkerControlPlane {
-    pub fn new(requests_dir: PathBuf, responses_dir: PathBuf, timeout: Duration) -> Self {
+    pub fn new(
+        requests_dir: PathBuf,
+        responses_dir: PathBuf,
+        timeout: Duration,
+        protocol: TrainerWorkerProtocol,
+        runtime_generation: impl Into<String>,
+    ) -> Self {
         Self {
             requests_dir,
             responses_dir,
             timeout,
+            protocol,
+            runtime_generation: runtime_generation.into(),
         }
     }
 
@@ -91,6 +102,8 @@ impl TrainerWorkerControlPlane {
             requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
             responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
             timeout: Duration::from_secs(5),
+            protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation: env_required("ZIPML_RUNTIME_GENERATION")?,
         })
     }
 }
@@ -645,6 +658,8 @@ impl PytorchRlTrainerBackend {
         }
         let request = TrainerWorkerRpcRequest {
             request_id: request_id.clone(),
+            protocol: self.control_plane.protocol,
+            runtime_generation: self.control_plane.runtime_generation.clone(),
             session_id: session_id.map(ToOwned::to_owned),
             method,
             payload: serde_json::to_value(payload).map_err(json_error)?,
@@ -662,6 +677,23 @@ impl PytorchRlTrainerBackend {
                 cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
                 let response: TrainerWorkerRpcResponse =
                     serde_json::from_str(&response_body).map_err(json_error)?;
+                if response.protocol != self.control_plane.protocol {
+                    return Err(RlRuntimeError::Backend(format!(
+                        "trainer worker protocol mismatch: expected {:?}, got {:?}",
+                        self.control_plane.protocol, response.protocol
+                    )));
+                }
+                if response.runtime_generation != self.control_plane.runtime_generation {
+                    return Err(RlRuntimeError::Backend(format!(
+                        "trainer worker runtime generation mismatch: expected {}, got {}",
+                        self.control_plane.runtime_generation, response.runtime_generation
+                    )));
+                }
+                if response.worker_version.trim().is_empty() {
+                    return Err(RlRuntimeError::Backend(
+                        "trainer worker response missing worker_version".to_string(),
+                    ));
+                }
                 if !response.success {
                     let message = response
                         .error
@@ -1293,6 +1325,7 @@ mod tests {
     };
     use std::env;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Duration;
     use time::OffsetDateTime;
@@ -1577,6 +1610,8 @@ mod tests {
                 requests_dir.clone(),
                 responses_dir.clone(),
                 Duration::from_secs(2),
+                TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+                "runtime-gen-test",
             ),
         )
         .expect("backend");
@@ -1599,6 +1634,11 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
                     .expect("request json");
             assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+            assert_eq!(
+                request.protocol,
+                TrainerWorkerProtocol::ZipmlTrainerWorkerV1
+            );
+            assert_eq!(request.runtime_generation, "runtime-gen-test");
             assert_eq!(request.payload["trainer_kind"], "rl");
             assert_eq!(
                 request.payload["request"]["identity"]["job"]["job_id"],
@@ -1607,6 +1647,9 @@ mod tests {
 
             let response = TrainerWorkerRpcResponse {
                 request_id: request.request_id.clone(),
+                protocol: request.protocol,
+                runtime_generation: request.runtime_generation.clone(),
+                worker_version: "0.1.0".to_string(),
                 success: true,
                 payload: Some(
                     serde_json::to_value(BackendSession {
@@ -1671,10 +1714,142 @@ mod tests {
                 root.join("requests"),
                 root.join("responses"),
                 Duration::from_secs(2),
+                TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+                "runtime-gen-test",
             )),
         )
         .expect("pytorch backend");
         assert_eq!(pytorch_backend.backend_name(), "pytorch_rl");
+    }
+
+    #[test]
+    fn pytorch_backend_runs_against_live_torch_worker() {
+        let root = artifact_root("pytorch-live");
+        let requests_dir = root.join("requests");
+        let responses_dir = root.join("responses");
+        let control_dir = root.join("control");
+        let checkpoints_dir = control_dir.join("checkpoints");
+        fs::create_dir_all(&requests_dir).expect("requests dir");
+        fs::create_dir_all(&responses_dir).expect("responses dir");
+        fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+
+        let worker_log = fs::File::create(root.join("torch-worker.log")).expect("log");
+        let worker_err = worker_log.try_clone().expect("log clone");
+        let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../python")
+            .canonicalize()
+            .expect("python root");
+        let runtime_generation = "runtime-gen-live-test";
+        let mut child = Command::new("python3")
+            .arg("-m")
+            .arg("torch_worker")
+            .arg("--poll-interval-ms")
+            .arg("20")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("PYTHONPATH", &python_root)
+            .env("ZIPML_HOME", &root)
+            .env("ZIPML_NODE_ID", "node-test")
+            .env("ZIPML_INSTALL_ID", "install-test")
+            .env("ZIPML_WORKER_ID", "worker-rl-live")
+            .env("ZIPML_RUNTIME_FAMILY", "rl")
+            .env("ZIPML_TRAINER_PROTOCOL", "zipml_trainer_worker_v1")
+            .env("ZIPML_RUNTIME_GENERATION", runtime_generation)
+            .env("ZIPML_RUNTIME_VERSION", "0.1.0")
+            .env("ZIPML_WORKER_CONTROL_DIR", &control_dir)
+            .env("ZIPML_WORKER_REQUESTS_DIR", &requests_dir)
+            .env("ZIPML_WORKER_RESPONSES_DIR", &responses_dir)
+            .env(
+                "ZIPML_WORKER_HEARTBEAT_PATH",
+                control_dir.join("heartbeat.json"),
+            )
+            .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
+            .env(
+                "ZIPML_WORKER_METRICS_PATH",
+                control_dir.join("metrics.json"),
+            )
+            .env(
+                "ZIPML_WORKER_TERMINAL_STATE_PATH",
+                control_dir.join("terminal-state.json"),
+            )
+            .env("ZIPML_WORKER_CHECKPOINTS_DIR", &checkpoints_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(worker_log))
+            .stderr(Stdio::from(worker_err))
+            .spawn()
+            .expect("spawn torch worker");
+
+        let mut backend = PytorchRlTrainerBackend::new(
+            trainer_assets(),
+            NativeRlConfig {
+                artifact_root: root.clone(),
+                ..NativeRlConfig::default()
+            },
+            TrainerWorkerControlPlane::new(
+                requests_dir,
+                responses_dir,
+                Duration::from_secs(5),
+                TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+                runtime_generation,
+            ),
+        )
+        .expect("backend");
+        let session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("start session");
+        let replay = replay_with_trace_file("replay-live", 7, 220_000, "pass");
+        let result = backend
+            .run_update(
+                &session,
+                &BackendUpdateRequest {
+                    update_id: "update-live".to_string(),
+                    target_policy_sequence: 7,
+                    admitted_replays: vec![replay.clone()],
+                },
+            )
+            .expect("run update");
+        assert_eq!(result.committed_step, 1);
+
+        let checkpoint = checkpoint(
+            "ckpt-live",
+            &result.backend_state_reference,
+            result.committed_step,
+        );
+        backend
+            .write_checkpoint(&session, &checkpoint)
+            .expect("write checkpoint");
+        backend
+            .publish_policy(
+                &session,
+                &RlPolicyPublicationRecord {
+                    publication_id: "pub-live".to_string(),
+                    commit_id: "commit-live".to_string(),
+                    job_id: "job-rl-1".to_string(),
+                    checkpoint_id: "ckpt-live".to_string(),
+                    policy: RlPolicyVersion {
+                        publication_id: "pub-live".to_string(),
+                        model_version_id: "model-v1".to_string(),
+                        adapter_version_id: Some("adapter-v1".to_string()),
+                        sequence: 7,
+                        published_at: "2026-07-02T00:00:00Z".to_string(),
+                    },
+                    replay_trace_ids: vec!["replay-live".to_string()],
+                    published_at: "2026-07-02T00:00:00Z".to_string(),
+                },
+            )
+            .expect("publish policy");
+
+        assert!(root
+            .join("checkpoints")
+            .join("ckpt-live")
+            .join("state.json")
+            .exists());
+        assert!(root.join("publications").join("pub-live.json").exists());
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn build_backend(root: &Path) -> Result<NativeRlTrainerBackend, RlRuntimeError> {

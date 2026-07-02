@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .common import torch_is_available
 from .models import JsonDict, RlSessionState, RlUpdateSummary
+from .torch_ops import torch_module
 
 
 class RlKernel:
@@ -58,6 +60,146 @@ class RlKernel:
         return result
 
     def summarize_batch(
+        self,
+        state: RlSessionState,
+        update_id: str,
+        samples: list[JsonDict],
+        admitted_replay_count: int,
+        optimizer_step: int,
+        optimizer_steps_applied: int,
+        value_bias: float,
+    ) -> RlUpdateSummary:
+        if torch_is_available():
+            return self._summarize_batch_tensorized(
+                state,
+                update_id,
+                samples,
+                admitted_replay_count,
+                optimizer_step,
+                optimizer_steps_applied,
+                value_bias,
+            )
+        return self._summarize_batch_scalar(
+            state,
+            update_id,
+            samples,
+            admitted_replay_count,
+            optimizer_step,
+            optimizer_steps_applied,
+            value_bias,
+        )
+
+    def _summarize_batch_tensorized(
+        self,
+        state: RlSessionState,
+        update_id: str,
+        samples: list[JsonDict],
+        admitted_replay_count: int,
+        optimizer_step: int,
+        optimizer_steps_applied: int,
+        value_bias: float,
+    ) -> RlUpdateSummary:
+        torch = torch_module()
+        rewards = torch.tensor([float(sample["reward"]) for sample in samples], dtype=torch.float32)
+        value_targets = torch.tensor(
+            [float(sample["value_target"]) for sample in samples],
+            dtype=torch.float32,
+        )
+        kl_proxy = torch.tensor(
+            [float(sample["kl_proxy"]) for sample in samples],
+            dtype=torch.float32,
+        )
+        entropy_proxy = torch.tensor(
+            [float(sample["entropy_proxy"]) for sample in samples],
+            dtype=torch.float32,
+        )
+        importance_weights = torch.tensor(
+            [float(sample["importance_weight"]) for sample in samples],
+            dtype=torch.float32,
+        )
+
+        reward_mean = float(rewards.mean().item()) if len(samples) > 0 else 0.0
+        reward_stddev = (
+            float(rewards.std(unbiased=False).item()) if len(samples) > 1 else 0.0
+        )
+        advantage_denominator = max(
+            reward_stddev,
+            self.micros_to_unit_positive(
+                int(state.config["reward_normalization_epsilon_micros"])
+            ),
+        )
+        minibatch_count = max(
+            1,
+            math.ceil(len(samples) / max(1, int(state.config["minibatch_target_samples"]))),
+        )
+        clip = self.micros_to_unit_positive(int(state.config["clip_range_micros"]))
+        value_coef = self.micros_to_unit_positive(
+            int(state.config["value_loss_coef_micros"])
+        )
+        kl_coef = self.micros_to_unit_positive(int(state.config["kl_coef_micros"]))
+        entropy_coef = self.micros_to_unit_positive(
+            int(state.config["entropy_coef_micros"])
+        )
+        effective_learning_rate = self.micros_to_unit_positive(
+            int(state.config["learning_rate_micros"])
+        ) / max(1, int(state.config["gradient_accumulation_steps"]))
+
+        clipped_weights = torch.clamp(importance_weights, 1.0 - clip, 1.0 + clip)
+        if state.config["algorithm"] == "ppo":
+            advantages = (rewards - reward_mean) / advantage_denominator
+            policy_loss = -advantages * clipped_weights
+            value_loss = value_coef * torch.square(value_targets - float(value_bias))
+        else:
+            group_means = self.group_mean_rewards(samples)
+            grouped_rewards = torch.tensor(
+                [group_means.get(str(sample["replay_trace_id"]), reward_mean) for sample in samples],
+                dtype=torch.float32,
+            )
+            advantages = (rewards - grouped_rewards) / advantage_denominator
+            policy_loss = -advantages * clipped_weights
+            value_loss = value_coef * 0.5 * torch.abs(value_targets - float(value_bias))
+
+        kl_penalty = kl_coef * kl_proxy
+        entropy_bonus = entropy_coef * entropy_proxy
+        count = max(len(samples), 1)
+        policy_loss_mean = float(policy_loss.mean().item())
+        value_loss_mean = float(value_loss.mean().item())
+        kl_penalty_mean = float(kl_penalty.mean().item())
+        entropy_bonus_mean = float(entropy_bonus.mean().item())
+        normalized_advantage_mean = float(advantages.mean().item())
+        importance_weight_mean = float(importance_weights.mean().item())
+        off_policy_corrections = int(
+            torch.count_nonzero(torch.abs(importance_weights - clipped_weights) > 1e-12).item()
+        )
+        gradient_norm = math.sqrt(abs(policy_loss_mean) + value_loss_mean + kl_penalty_mean)
+        clipped_gradient_norm = min(
+            gradient_norm,
+            self.micros_to_unit_positive(int(state.config["max_grad_norm_micros"])),
+        )
+        return RlUpdateSummary(
+            update_id=update_id,
+            algorithm=str(state.config["algorithm"]),
+            optimizer_step=optimizer_step,
+            optimizer_steps_applied=optimizer_steps_applied,
+            admitted_replay_count=admitted_replay_count,
+            sample_count=count if samples else 0,
+            minibatch_count=minibatch_count,
+            effective_learning_rate=effective_learning_rate,
+            policy_loss=policy_loss_mean,
+            value_loss=value_loss_mean,
+            kl_penalty=kl_penalty_mean,
+            entropy_bonus=entropy_bonus_mean,
+            reward_mean=reward_mean,
+            reward_stddev=reward_stddev,
+            normalized_advantage_mean=normalized_advantage_mean,
+            importance_weight_mean=importance_weight_mean,
+            gradient_norm=gradient_norm,
+            clipped_gradient_norm=clipped_gradient_norm,
+            value_bias=value_bias,
+            off_policy_corrections=off_policy_corrections,
+        )
+
+    def _summarize_batch_scalar(
         self,
         state: RlSessionState,
         update_id: str,

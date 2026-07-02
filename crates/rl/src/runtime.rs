@@ -560,7 +560,7 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
                 state.applied_replay_trace_ids.join(",")
             ),
             storage_uri: format!(
-                "checkpoint://{}/{}",
+                "s3://{}/checkpoints/{}",
                 self.identity.job.network_id, checkpoint_id
             ),
             artifact_manifest_id: None,
@@ -1202,7 +1202,7 @@ fn rl_checkpoint_components(
     policy_sequence: u64,
     replay_count: u64,
 ) -> Vec<TrainerStateComponent> {
-    let checkpoint_root = format!("checkpoint://{network_id}/{checkpoint_id}");
+    let checkpoint_root = format!("s3://{network_id}/checkpoints/{checkpoint_id}");
     vec![
         TrainerStateComponent {
             component_id: "policy_state".to_string(),

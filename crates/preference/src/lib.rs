@@ -596,10 +596,7 @@ impl PreferenceSession {
             step: self.state.optimizer_steps,
             global_sample_count: self.state.pairs_consumed,
             size_bytes: self.state.pairs_consumed.saturating_mul(256).max(4_096),
-            storage_uri: format!(
-                "checkpoint://preference/{}/{}",
-                self.seed.job.job_id, checkpoint_id
-            ),
+            storage_uri: format!("s3://preference/{}/{}", self.seed.job.job_id, checkpoint_id),
             content_hash: format!(
                 "binding:{}:window:{}:step:{}",
                 self.state.binding_id, self.state.next_window_index, self.state.optimizer_steps
@@ -981,7 +978,7 @@ fn preference_checkpoint_components(
     checkpoint_id: &str,
 ) -> Vec<TrainerStateComponent> {
     let checkpoint_root = format!(
-        "checkpoint://preference/{}/{}",
+        "s3://preference/{}/{}",
         session.seed.job.job_id, checkpoint_id
     );
     let checkpoint_kind = if session

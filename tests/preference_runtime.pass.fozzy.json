@@ -11,8 +11,7 @@
         "cargo",
         "test",
         "-p",
-        "preference",
-        "--lib"
+        "preference"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -27,8 +26,7 @@
         "cargo",
         "test",
         "-p",
-        "preference",
-        "--lib"
+        "preference"
       ],
       "expect_exit": 0
     },
