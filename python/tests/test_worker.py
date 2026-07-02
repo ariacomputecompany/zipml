@@ -62,6 +62,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "actor_mode": "training",
                                 "tokens_per_second": 1500,
                                 "fixed_overhead_ms_per_batch": 15,
+                                "max_batch_size": 2,
+                                "max_concurrent_batches": 2,
+                                "decode_step_token_budget": 16,
+                                "overlap_factor_micros": 200000,
                             },
                             "started_at": "2026-07-02T00:00:00Z",
                         },
@@ -1217,6 +1221,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 "pytorch-rollout-test-fixture",
                 generate["payload"]["prompts"][0]["completion_text"],
             )
+            self.assertEqual(generate["payload"]["scheduler"]["batch_count"], 1)
+            self.assertEqual(
+                generate["payload"]["scheduler"]["scheduled_batch_sizes"], [2]
+            )
             release = runtime.handle_request(
                 {
                     "request_id": "req-release",
@@ -1254,6 +1262,19 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     for region in resume["payload"]["memory_regions"]
                     if region["region"] == "weights"
                 )
+            )
+            inspect_after_generate = runtime.handle_request(
+                {
+                    "request_id": "req-inspect-post-generate",
+                    "session_id": session_id,
+                    "method": "inspect_rollout_runtime",
+                    "payload": {"trainer_kind": "rollout"},
+                }
+            )
+            self.assertTrue(inspect_after_generate["success"])
+            self.assertEqual(
+                inspect_after_generate["payload"]["last_schedule"]["scheduled_batch_sizes"],
+                [2],
             )
 
             reward = runtime.handle_request(
@@ -1329,6 +1350,180 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertEqual(refit["payload"]["refreshed_weight_label"], "weights-8")
+
+    def test_rollout_worker_scheduler_tracks_internal_batching_and_queue_depth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="trainer-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "req-start-scheduler",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "identity": {
+                                "network_id": "net-1",
+                                "actor_device_id": "actor-1",
+                                "role": "actor",
+                                "workload_kind": "rl_rollout",
+                            },
+                            "config": {
+                                "actor_device_id": "actor-1",
+                                "actor_mode": "training",
+                                "tokens_per_second": 1500,
+                                "fixed_overhead_ms_per_batch": 15,
+                                "max_batch_size": 2,
+                                "max_concurrent_batches": 2,
+                                "decode_step_token_budget": 8,
+                                "overlap_factor_micros": 250000,
+                            },
+                            "started_at": "2026-07-02T00:00:00Z",
+                        },
+                        "assets": {"framework": "pytorch_test_fixture"},
+                        "config": {"artifact_root": str(root / "artifacts")},
+                    },
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+            runtime.handle_request(
+                {
+                    "request_id": "req-activate-scheduler",
+                    "session_id": session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "publication": {
+                            "publication_id": "pub-1",
+                            "job_id": "job-1",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": None,
+                            "policy_sequence": 7,
+                            "created_at": "2026-07-02T00:00:00Z",
+                            "activated_at": "2026-07-02T00:00:01Z",
+                            "evaluation_only": False,
+                            "weight_version_label": "weights-7",
+                            "parity_policy": {
+                                "determinism_mode": "deterministic",
+                                "precision_recipe": "bf16",
+                                "max_logprob_drift_micros": 0,
+                                "mitigation": "reject",
+                            },
+                        },
+                        "routing": {"expert_count": 2},
+                    },
+                }
+            )
+
+            generate = runtime.handle_request(
+                {
+                    "request_id": "req-generate-scheduler",
+                    "session_id": session_id,
+                    "method": "generate_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": {
+                            "rollout_shard_id": "shard-2",
+                            "job_id": "job-1",
+                            "rollout_session_id": "session-1",
+                            "segment_id": "segment-1",
+                            "actor_device_id": "actor-1",
+                            "policy": {
+                                "publication_id": "pub-1",
+                                "job_id": "job-1",
+                                "model_version_id": "model-v1",
+                                "adapter_version_id": None,
+                                "policy_sequence": 7,
+                                "created_at": "2026-07-02T00:00:00Z",
+                                "activated_at": "2026-07-02T00:00:01Z",
+                                "evaluation_only": False,
+                                "weight_version_label": "weights-7",
+                                "parity_policy": {
+                                    "determinism_mode": "deterministic",
+                                    "precision_recipe": "bf16",
+                                    "max_logprob_drift_micros": 0,
+                                    "mitigation": "reject",
+                                },
+                            },
+                            "reference_model_version_id": "ref-v1",
+                            "reward_model_version_id": None,
+                            "verifier_model_version_id": None,
+                            "actor_mode": "training",
+                            "engine_control": {
+                                "pause_generation_supported": True,
+                                "continue_generation_supported": True,
+                                "release_memory_supported": True,
+                                "resume_memory_supported": True,
+                                "requires_idle_for_release": True,
+                                "requires_idle_for_refit": True,
+                            },
+                            "weight_refit": {
+                                "method": "from_disk",
+                                "flush_cache": True,
+                                "abort_all_requests": False,
+                                "keep_paused": False,
+                                "recapture_execution_graph": False,
+                                "update_group_backend": None,
+                            },
+                            "parity_policy": {
+                                "determinism_mode": "deterministic",
+                                "precision_recipe": "bf16",
+                                "max_logprob_drift_micros": 0,
+                                "mitigation": "reject",
+                            },
+                            "routing_provenance": {"expert_count": 2},
+                            "long_tail": {
+                                "recycle_partial_rollouts": False,
+                                "max_recycle_count": 0,
+                            },
+                            "prompts": [],
+                        },
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello one",
+                                "input_token_count": 8,
+                                "max_output_tokens": 8,
+                            },
+                            {
+                                "prompt_id": "prompt-2",
+                                "prompt_text": "hello two",
+                                "input_token_count": 8,
+                                "max_output_tokens": 8,
+                            },
+                            {
+                                "prompt_id": "prompt-3",
+                                "prompt_text": "hello three",
+                                "input_token_count": 8,
+                                "max_output_tokens": 8,
+                            },
+                            {
+                                "prompt_id": "prompt-4",
+                                "prompt_text": "hello four",
+                                "input_token_count": 8,
+                                "max_output_tokens": 8,
+                            },
+                            {
+                                "prompt_id": "prompt-5",
+                                "prompt_text": "hello five",
+                                "input_token_count": 8,
+                                "max_output_tokens": 8,
+                            },
+                        ],
+                    },
+                }
+            )
+            self.assertTrue(generate["success"])
+            scheduler = generate["payload"]["scheduler"]
+            self.assertEqual(scheduler["queue_depth_before"], 5)
+            self.assertEqual(scheduler["queue_depth_after"], 0)
+            self.assertEqual(scheduler["batch_count"], 3)
+            self.assertEqual(scheduler["scheduled_batch_sizes"], [2, 2, 1])
+            self.assertEqual(scheduler["peak_active_batches"], 2)
+            self.assertGreaterEqual(scheduler["decode_steps"], 5)
 
 
 if __name__ == "__main__":

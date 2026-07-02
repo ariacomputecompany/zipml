@@ -61,6 +61,8 @@ class RolloutBackend:
             "active_batch_count": state.active_batch_count,
             "pending_prompt_count": state.pending_prompt_count,
             "draining": state.draining,
+            "scheduler": dict(state.scheduler),
+            "last_schedule": dict(state.last_schedule),
             "memory_regions": [
                 {
                     "region": region,
@@ -141,6 +143,18 @@ class RolloutBackend:
             config=config,
             binding=binding,
         )
+        state.scheduler = {
+            "max_batch_size": max(1, _coerce_int(config, "max_batch_size", 4)),
+            "max_concurrent_batches": max(
+                1, _coerce_int(config, "max_concurrent_batches", 1)
+            ),
+            "decode_step_token_budget": max(
+                1, _coerce_int(config, "decode_step_token_budget", 32)
+            ),
+            "overlap_factor_micros": max(
+                0, _coerce_int(config, "overlap_factor_micros", 0)
+            ),
+        }
         self._set_region_resident(state, "weights", False)
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
@@ -220,8 +234,18 @@ class RolloutBackend:
         token_count = 0
         routing = cast(JsonDict, shard.get("routing_provenance") or {})
         expert_count = _coerce_int(routing, "expert_count", 1)
+        scheduler = dict(state.scheduler)
+        max_batch_size = max(1, _coerce_int(scheduler, "max_batch_size", 4))
+        max_concurrent_batches = max(
+            1, _coerce_int(scheduler, "max_concurrent_batches", 1)
+        )
+        decode_step_token_budget = max(
+            1, _coerce_int(scheduler, "decode_step_token_budget", 32)
+        )
+        overlap_factor_micros = max(
+            0, _coerce_int(scheduler, "overlap_factor_micros", 0)
+        )
         state.lifecycle_state = "executing_rollout"
-        state.active_batch_count = 1
         state.pending_prompt_count = len(prompts)
         state.draining = False
         self._set_region_resident(state, "kv_cache", True)
@@ -232,37 +256,84 @@ class RolloutBackend:
             "routing_cache",
             bool(routing.get("routing_artifact_id")) or expert_count > 1,
         )
-        for index, prompt in enumerate(prompts):
-            input_token_count = int(prompt["input_token_count"])
-            output_token_count = int(prompt["max_output_tokens"])
-            token_count += input_token_count + output_token_count
-            # Preserve the completion/logprob payload contract for the future model-backed
-            # implementation. The Linux execution pass should replace these formulas with
-            # actual token generation and forward-pass logprob capture.
-            base_logprob = -((input_token_count * 137) + (output_token_count * 97))
-            route_bias = expert_count * 11
-            policy_logprob_micros = base_logprob - route_bias - index
-            reference_logprob_micros: int | None = None
-            if shard.get("reference_model_version_id") is not None:
-                reference_logprob_micros = policy_logprob_micros - 23
-            route_instability_event = (
-                expert_count > 1 and index + 1 == len(prompts) and len(prompts) % 2 == 1
+        pending_queue = [dict(prompt) for prompt in prompts]
+        scheduled_batch_sizes: list[int] = []
+        queue_depth_before = len(pending_queue)
+        peak_pending_prompt_count = queue_depth_before
+        peak_active_batches = 0
+        decode_steps = 0
+        actor_compute_ms = 0
+        prompt_index = 0
+        while pending_queue:
+            batch_target = min(max_batch_size, len(pending_queue))
+            current_batch = pending_queue[:batch_target]
+            del pending_queue[:batch_target]
+            scheduled_batch_sizes.append(len(current_batch))
+            # The fixture scheduler preserves the worker-owned queue/batch contract that the
+            # Linux PyTorch implementation should keep while replacing this synthetic compute
+            # model with real decode-step admission, overlap, and backpressure behavior.
+            state.active_batch_count = min(
+                max_concurrent_batches,
+                max(1, math.ceil(len(pending_queue) / max_batch_size) + 1),
             )
-            generated_prompts.append(
-                {
-                    "prompt_id": prompt["prompt_id"],
-                    "completion_text": (
-                        f"[{state.binding['runtime_family']}:{state.binding['tokenizer_id']}] "
-                        f"{prompt['prompt_text']} => {output_token_count} tokens "
-                        f"@policy {shard['policy']['policy_sequence']}"
-                    ),
-                    "output_token_count": output_token_count,
-                    "policy_logprob_micros": policy_logprob_micros,
-                    "reference_logprob_micros": reference_logprob_micros,
-                    "route_instability_event": route_instability_event,
-                }
+            peak_active_batches = max(peak_active_batches, state.active_batch_count)
+            peak_pending_prompt_count = max(peak_pending_prompt_count, len(pending_queue))
+            batch_token_count = 0
+            for prompt in current_batch:
+                input_token_count = int(prompt["input_token_count"])
+                output_token_count = int(prompt["max_output_tokens"])
+                token_count += input_token_count + output_token_count
+                batch_token_count += input_token_count + output_token_count
+                # Preserve the completion/logprob payload contract for the future model-backed
+                # implementation. The Linux execution pass should replace these formulas with
+                # actual token generation and forward-pass logprob capture.
+                base_logprob = -((input_token_count * 137) + (output_token_count * 97))
+                route_bias = expert_count * 11
+                policy_logprob_micros = base_logprob - route_bias - prompt_index
+                reference_logprob_micros: int | None = None
+                if shard.get("reference_model_version_id") is not None:
+                    reference_logprob_micros = policy_logprob_micros - 23
+                route_instability_event = (
+                    expert_count > 1
+                    and prompt_index + 1 == len(prompts)
+                    and len(prompts) % 2 == 1
+                )
+                generated_prompts.append(
+                    {
+                        "prompt_id": prompt["prompt_id"],
+                        "completion_text": (
+                            f"[{state.binding['runtime_family']}:{state.binding['tokenizer_id']}] "
+                            f"{prompt['prompt_text']} => {output_token_count} tokens "
+                            f"@policy {shard['policy']['policy_sequence']}"
+                        ),
+                        "output_token_count": output_token_count,
+                        "policy_logprob_micros": policy_logprob_micros,
+                        "reference_logprob_micros": reference_logprob_micros,
+                        "route_instability_event": route_instability_event,
+                    }
+                )
+                prompt_index += 1
+                decode_steps += max(1, math.ceil(output_token_count / decode_step_token_budget))
+            batch_compute_ms = math.ceil((batch_token_count * 1000) / 1500) + expert_count
+            overlap_discount_ms = (
+                (batch_compute_ms * overlap_factor_micros) // 1_000_000
+                if peak_active_batches > 1
+                else 0
             )
-        actor_compute_ms = math.ceil((token_count * 1000) / 1500) + expert_count
+            actor_compute_ms += max(1, batch_compute_ms - overlap_discount_ms)
+            state.pending_prompt_count = len(pending_queue)
+        state.last_schedule = {
+            "queue_depth_before": queue_depth_before,
+            "queue_depth_after": len(pending_queue),
+            "batch_count": len(scheduled_batch_sizes),
+            "scheduled_batch_sizes": scheduled_batch_sizes,
+            "peak_pending_prompt_count": peak_pending_prompt_count,
+            "peak_active_batches": peak_active_batches,
+            "decode_steps": decode_steps,
+            "overlap_factor_micros": overlap_factor_micros,
+            "max_batch_size": max_batch_size,
+            "max_concurrent_batches": max_concurrent_batches,
+        }
         state.session.processed_items += len(prompts)
         state.lifecycle_state = "ready"
         state.active_batch_count = 0
@@ -279,6 +350,7 @@ class RolloutBackend:
         return {
             "prompts": generated_prompts,
             "actor_compute_ms": actor_compute_ms,
+            "scheduler": dict(state.last_schedule),
             "execution": {
                 "torch_version": resolved_torch_version,
                 "cuda_available": resolved_cuda_available,

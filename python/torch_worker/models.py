@@ -42,6 +42,15 @@ def _default_rollout_memory_regions() -> JsonDict:
     }
 
 
+def _default_rollout_scheduler() -> JsonDict:
+    return {
+        "max_batch_size": 4,
+        "max_concurrent_batches": 1,
+        "decode_step_token_budget": 32,
+        "overlap_factor_micros": 0,
+    }
+
+
 def _default_preference_params() -> list[float]:
     return [1.0, 0.0, 0.0]
 
@@ -516,6 +525,8 @@ class RolloutSessionState:
     active_batch_count: int = 0
     pending_prompt_count: int = 0
     draining: bool = False
+    scheduler: JsonDict = field(default_factory=_default_rollout_scheduler)
+    last_schedule: JsonDict = field(default_factory=_empty_json_dict)
 
     def to_json(self) -> JsonDict:
         return {
@@ -537,6 +548,8 @@ class RolloutSessionState:
             "active_batch_count": self.active_batch_count,
             "pending_prompt_count": self.pending_prompt_count,
             "draining": self.draining,
+            "scheduler": dict(self.scheduler),
+            "last_schedule": dict(self.last_schedule),
             "recovery_contract": {
                 "inflight_generation_resumable": False,
                 "preserved_state": [
@@ -587,6 +600,8 @@ class RolloutSessionState:
             active_batch_count=int(payload.get("active_batch_count", 0)),
             pending_prompt_count=int(payload.get("pending_prompt_count", 0)),
             draining=bool(payload.get("draining", False)),
+            scheduler=dict(payload.get("scheduler") or _default_rollout_scheduler()),
+            last_schedule=dict(payload.get("last_schedule") or {}),
         )
 
 
