@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "name": "data-ingestion-deterministic",
+  "steps": [
+    { "type": "trace_event", "name": "data-ingestion-runtime" },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "data",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/zipml-data-runtime-target",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "data",
+        "--test",
+        "runtime",
+        "--target-dir",
+        "/tmp/zipml-data-runtime-target",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "data_contracts",
+        "--target-dir",
+        "/tmp/zipml-data-contracts-target",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "data_contracts",
+        "--target-dir",
+        "/tmp/zipml-data-contracts-target",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

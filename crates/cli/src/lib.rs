@@ -7,8 +7,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::{
     EvaluationResult, FailoverDecision, ListNetworksResponse, NetworkSchedulerStatusResponse,
-    PendingStateTransferStatus, PlannerWorkloadResponse, ReplayTrace, RoleAssignment,
-    RoleGroupStatus, SubmitWorkRequest, TopologyResponse, TrainingJob, WorkJobStatusResponse,
+    ObservabilityCoverageManifest, PendingStateTransferStatus, PlannerWorkloadResponse,
+    ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus, SubmitWorkRequest,
+    TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
     WorkSessionMetadata,
 };
 
@@ -53,6 +54,23 @@ pub struct DoctorSnapshot {
     pub role_health: Option<RoleHealthSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoverySnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventHistoryItemSnapshot {
+    pub event_id: i64,
+    pub network_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<shared::RoleKind>,
+    pub event_kind: String,
+    pub detail: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -435,6 +453,53 @@ pub fn render_job_status(response: &WorkJobStatusResponse, format: OutputFormat)
             )?;
         }
     }
+    if let Some(telemetry) = &response.job_telemetry {
+        writeln!(
+            &mut out,
+            "job_telemetry: version_skew={} replay_lag={} checkpoint_backlog={} recovery_inflight={} scheduler_blocked={} replans={} tokens_per_second={}",
+            telemetry.version_skew_count,
+            telemetry.replay_lag_items,
+            telemetry.checkpoint_backlog_count,
+            telemetry.recovery_inflight_count,
+            telemetry.scheduler_blocked_count,
+            telemetry.planner_replan_count,
+            telemetry
+                .tokens_per_second
+                .map(|value| format!("{value:.2}"))
+                .unwrap_or_else(|| "none".to_string())
+        )?;
+    }
+    if let Some(transport) = &response.transport_telemetry {
+        writeln!(
+            &mut out,
+            "transport: queue_depth={} dropped={} throttled={} bytes_in_flight={}",
+            transport.queue_depth,
+            transport.dropped_payload_count,
+            transport.throttled_payload_count,
+            transport.bytes_in_flight
+        )?;
+    }
+    if let Some(checkpoint) = &response.checkpoint_telemetry {
+        writeln!(
+            &mut out,
+            "checkpoint: published={} failed={} fallback_transfers={} restore_failures={}",
+            checkpoint.published_checkpoint_count,
+            checkpoint.failed_checkpoint_count,
+            checkpoint.fallback_transfer_count,
+            checkpoint.restore_failure_count
+        )?;
+    }
+    if let Some(recovery) = &response.recovery_telemetry {
+        writeln!(
+            &mut out,
+            "recovery: inflight={} failed={} cooldowns={} recent_role_loss={}",
+            recovery.inflight_recoveries,
+            recovery.failed_recoveries,
+            recovery.cooldown_count,
+            recovery.recent_role_loss_count
+        )?;
+    }
+    render_structured_events(&mut out, &response.observability_events)?;
     Ok(out)
 }
 
@@ -538,6 +603,69 @@ pub fn render_evals(results: &[EvaluationResult], format: OutputFormat) -> Resul
     Ok(out)
 }
 
+pub fn render_verification_runs(
+    runs: &[VerificationRunRecord],
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(runs);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "verification_runs: {}", runs.len())?;
+    for run in runs {
+        writeln!(
+            &mut out,
+            "- {} scenario={} workload={:?} runner={:?} status={:?} provider={:?} host_backed={} trace={} schema_breaks={} wrong_tool={} false_finish={}",
+            run.run_id,
+            run.scenario_id,
+            run.workload_kind,
+            run.runner_kind,
+            run.status,
+            run.provider_shape,
+            run.host_backed,
+            run.trace_record_path.as_deref().unwrap_or("none"),
+            run.metrics.schema_break_count.unwrap_or_default(),
+            run.metrics.wrong_tool_count.unwrap_or_default(),
+            run.metrics.false_finish_count.unwrap_or_default()
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_release_readiness(
+    report: &ReleaseReadinessReport,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(report);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "release_gate: status={:?} stage={:?} workload={}",
+        report.status,
+        report.release_stage,
+        report
+            .workload_kind
+            .map(|kind| format!("{kind:?}"))
+            .unwrap_or_else(|| "all".to_string())
+    )?;
+    for gate in &report.gate_results {
+        writeln!(
+            &mut out,
+            "- gate={:?} enforcement={:?} status={:?} runs={} detail={}",
+            gate.gate,
+            gate.enforcement,
+            gate.status,
+            gate.verification_run_ids.len(),
+            gate.detail
+        )?;
+    }
+    Ok(out)
+}
+
 pub fn render_doctor(snapshot: &DoctorSnapshot, format: OutputFormat) -> Result<(String, bool)> {
     let findings = doctor_findings(snapshot);
     if format.is_json() {
@@ -550,6 +678,182 @@ pub fn render_doctor(snapshot: &DoctorSnapshot, format: OutputFormat) -> Result<
         writeln!(&mut out, "- {}", finding)?;
     }
     Ok((out, findings.ready))
+}
+
+pub fn render_job_scheduler_status(
+    response: &shared::JobSchedulerStatusResponse,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(response);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "job_debug: {} network={} workload={:?} status={} processed={} updated_at={}",
+        response.job_id,
+        response.network_id,
+        response.workload_kind,
+        response.status,
+        response.processed_items,
+        response.updated_at
+    )?;
+    writeln!(
+        &mut out,
+        "readiness: ready={} blockers={}",
+        response.readiness.ready,
+        if response.readiness.blockers.is_empty() {
+            "none".to_string()
+        } else {
+            response.readiness.blockers.join("; ")
+        }
+    )?;
+    writeln!(
+        &mut out,
+        "scheduler_metrics: queue_depth={} runnable={} blocked={} leased={} active={} transfer_blocked={} recovery_failures={}",
+        response.metrics.work_queue_depth,
+        response.metrics.runnable_work_items,
+        response.metrics.blocked_work_items,
+        response.metrics.leased_work_items,
+        response.metrics.active_work_items,
+        response.metrics.blocked_on_transfer_items,
+        response.metrics.recent_recovery_failure_count
+    )?;
+    if let Some(job) = &response.job_telemetry {
+        writeln!(
+            &mut out,
+            "job_telemetry: version_skew={} replay_lag={} checkpoint_backlog={} scheduler_blocked={} replans={}",
+            job.version_skew_count,
+            job.replay_lag_items,
+            job.checkpoint_backlog_count,
+            job.scheduler_blocked_count,
+            job.planner_replan_count
+        )?;
+    }
+    for item in response.work_queue.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- work_queue session={} segment={} group={} status={} blocked_reason={} lease_owner={}",
+            item.session_id,
+            item.segment_id,
+            item.role_group_id,
+            item.status,
+            item.blocked_reason.as_deref().unwrap_or("none"),
+            item.lease_owner_device_id.as_deref().unwrap_or("unleased")
+        )?;
+    }
+    for group in response.role_groups.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- role_group={} role={:?} members={} active={} blocked={} provider_rejections={} rollout_engine={}",
+            group.group_id,
+            group.role,
+            group.member_count,
+            group.workload.as_ref().map(|v| v.active_work_items).unwrap_or(0),
+            group.workload.as_ref().map(|v| v.blocked_work_items).unwrap_or(0),
+            group.provider_telemetry.as_ref().map(|v| v.rejection_count).unwrap_or(0),
+            group
+                .rollout_engine
+                .as_ref()
+                .map(|engine| engine.engine_id.as_str())
+                .unwrap_or("none")
+        )?;
+    }
+    for event in response.recovery_events.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- recovery_event id={} role={:?} kind={} reason={} observed_at={}",
+            event.event_id,
+            event.role,
+            event.event_kind,
+            event.reason.as_deref().unwrap_or("none"),
+            event.observed_at
+        )?;
+    }
+    for event in response.scheduler_events.iter().take(10) {
+        writeln!(
+            &mut out,
+            "- scheduler_event id={} kind={} detail={} created_at={}",
+            event.event_id,
+            event.event_kind,
+            event.detail.as_deref().unwrap_or("none"),
+            event.created_at
+        )?;
+    }
+    render_structured_events(&mut out, &response.observability_events)?;
+    Ok(out)
+}
+
+pub fn render_event_history(
+    events: &[EventHistoryItemSnapshot],
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(events);
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "events: {}", events.len())?;
+    for event in events {
+        writeln!(
+            &mut out,
+            "- #{} {} kind={} job={} session={} device={} role={} detail={}",
+            event.event_id,
+            event.created_at,
+            event.event_kind,
+            event.job_id.as_deref().unwrap_or("none"),
+            event.session_id.as_deref().unwrap_or("none"),
+            event.device_id.as_deref().unwrap_or("none"),
+            event
+                .role
+                .map(|role| format!("{role:?}"))
+                .unwrap_or_else(|| "none".to_string()),
+            event.detail
+        )?;
+    }
+    Ok(out)
+}
+
+pub fn render_observability_manifest(
+    manifest: &ObservabilityCoverageManifest,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(manifest);
+    }
+
+    let mut out = String::new();
+    writeln!(
+        &mut out,
+        "observability_manifest: schema_version={} metrics={} required_events={} runbooks={}",
+        manifest.schema_version,
+        manifest.metrics.len(),
+        manifest.required_event_names.len(),
+        manifest.runbooks.len()
+    )?;
+    writeln!(
+        &mut out,
+        "blocked_reasons={}",
+        manifest.blocked_reason_labels.join(",")
+    )?;
+    for requirement in &manifest.coverage_requirements {
+        writeln!(
+            &mut out,
+            "- surface={} metrics={} events={}",
+            requirement.surface,
+            requirement.required_metrics.join(","),
+            requirement.required_event_names.join(",")
+        )?;
+    }
+    for runbook in &manifest.runbooks {
+        writeln!(
+            &mut out,
+            "- runbook={} slug={} failure_classes={:?} path={}",
+            runbook.title, runbook.slug, runbook.failure_classes, runbook.path
+        )?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,4 +1028,23 @@ fn join_display<T: std::fmt::Debug>(items: &[T]) -> String {
         .map(|item| format!("{item:?}"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+fn render_structured_events(out: &mut String, events: &[shared::StructuredEvent]) -> Result<()> {
+    for event in events.iter().take(10) {
+        writeln!(
+            out,
+            "- event={} severity={:?} category={:?} observed_at={} job={} session={} device={} checkpoint={} replay={}",
+            event.event_name,
+            event.severity,
+            event.category,
+            event.observed_at,
+            event.job_id.as_deref().unwrap_or("none"),
+            event.session_id.as_deref().unwrap_or("none"),
+            event.device_id.as_deref().unwrap_or("none"),
+            event.checkpoint_id.as_deref().unwrap_or("none"),
+            event.replay_trace_id.as_deref().unwrap_or("none")
+        )?;
+    }
+    Ok(())
 }

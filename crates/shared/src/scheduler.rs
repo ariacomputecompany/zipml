@@ -11,19 +11,14 @@ use crate::persistence::{
 };
 use crate::runtime::{RoleKind, RuntimeMode, WorkClaimMode, WorkloadKind};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SchedulerPolicyMode {
+    #[default]
     FitFirst,
     ThroughputFirst,
     LatencyFirst,
     ResilientEdge,
-}
-
-impl Default for SchedulerPolicyMode {
-    fn default() -> Self {
-        Self::FitFirst
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -694,9 +689,11 @@ pub fn reconcile_assignments(
                 &mut next,
                 &mut telemetry,
                 &mut events,
-                "assignment_requeued_after_lease_expiry",
-                Some(StaleWorkAction::ReleaseLease),
-                "lease expired before assignment was acknowledged".to_string(),
+                ReclaimReason {
+                    event_kind: "assignment_requeued_after_lease_expiry",
+                    stale_work_action: Some(StaleWorkAction::ReleaseLease),
+                    detail: "lease expired before assignment was acknowledged".to_string(),
+                },
             );
         }
 
@@ -710,9 +707,14 @@ pub fn reconcile_assignments(
                             &mut next,
                             &mut telemetry,
                             &mut events,
-                            "assignment_requeued_after_restart",
-                            Some(StaleWorkAction::ReleaseLease),
-                            format!("{} restarted before claim completion", worker.device_id),
+                            ReclaimReason {
+                                event_kind: "assignment_requeued_after_restart",
+                                stale_work_action: Some(StaleWorkAction::ReleaseLease),
+                                detail: format!(
+                                    "{} restarted before claim completion",
+                                    worker.device_id
+                                ),
+                            },
                         );
                     }
                 }
@@ -723,9 +725,11 @@ pub fn reconcile_assignments(
                         &mut next,
                         &mut telemetry,
                         &mut events,
-                        "assignment_requeued_after_loss",
-                        Some(StaleWorkAction::ReleaseLease),
-                        format!("{} lost during lease", device_id),
+                        ReclaimReason {
+                            event_kind: "assignment_requeued_after_loss",
+                            stale_work_action: Some(StaleWorkAction::ReleaseLease),
+                            detail: format!("{} lost during lease", device_id),
+                        },
                     );
                 }
             }
@@ -742,9 +746,14 @@ pub fn reconcile_assignments(
                         &mut next,
                         &mut telemetry,
                         &mut events,
-                        "assignment_requeued_after_active_restart",
-                        Some(StaleWorkAction::RequeueSegment),
-                        format!("{} restarted while assignment was active", worker.device_id),
+                        ReclaimReason {
+                            event_kind: "assignment_requeued_after_active_restart",
+                            stale_work_action: Some(StaleWorkAction::RequeueSegment),
+                            detail: format!(
+                                "{} restarted while assignment was active",
+                                worker.device_id
+                            ),
+                        },
                     );
                 }
                 _ => {
@@ -754,9 +763,11 @@ pub fn reconcile_assignments(
                         &mut next,
                         &mut telemetry,
                         &mut events,
-                        "assignment_requeued_after_active_loss",
-                        Some(StaleWorkAction::RequeueSegment),
-                        format!("{} lost while assignment was active", device_id),
+                        ReclaimReason {
+                            event_kind: "assignment_requeued_after_active_loss",
+                            stale_work_action: Some(StaleWorkAction::RequeueSegment),
+                            detail: format!("{} lost while assignment was active", device_id),
+                        },
                     );
                 }
             }
@@ -807,15 +818,19 @@ fn assignment_lease_expired(assignment: &SchedulerAssignmentState, observed_at: 
         && assignment.active_on_device_id.is_none()
 }
 
+struct ReclaimReason {
+    event_kind: &'static str,
+    stale_work_action: Option<StaleWorkAction>,
+    detail: String,
+}
+
 fn reclaim_assignment(
     network_id: &str,
     observed_at: &str,
     assignment: &mut SchedulerAssignmentState,
     telemetry: &mut SchedulerTelemetry,
     events: &mut Vec<SchedulerEventEmission>,
-    event_kind: &str,
-    stale_work_action: Option<StaleWorkAction>,
-    detail: String,
+    reason: ReclaimReason,
 ) {
     assignment.active_on_device_id = None;
     assignment.leased_to_device_id = None;
@@ -823,7 +838,7 @@ fn reclaim_assignment(
     assignment.lease_expires_at = None;
     assignment.candidate.status = "queued".to_string();
 
-    if event_kind.contains("restart") {
+    if reason.event_kind.contains("restart") {
         telemetry.requeued_after_restart += 1;
     } else {
         telemetry.requeued_after_loss += 1;
@@ -833,9 +848,9 @@ fn reclaim_assignment(
         network_id: network_id.to_string(),
         job_id: Some(assignment.candidate.job_id.clone()),
         session_id: Some(assignment.candidate.session_id.clone()),
-        event_kind: event_kind.to_string(),
-        stale_work_action,
-        detail: Some(detail),
+        event_kind: reason.event_kind.to_string(),
+        stale_work_action: reason.stale_work_action,
+        detail: Some(reason.detail),
         created_at: observed_at.to_string(),
     });
 }
@@ -1245,19 +1260,14 @@ mod tests {
     }
 
     fn assignment(
-        assignment_id: &str,
-        job_id: &str,
-        session_id: &str,
+        candidate: SchedulerWorkCandidate,
         submitter_id: &str,
         pool_id: &str,
         role: RoleKind,
-        workload_kind: WorkloadKind,
         model_key: &str,
-        created_at: &str,
     ) -> SchedulerAssignmentState {
         SchedulerAssignmentState {
-            candidate: candidate(assignment_id, job_id, session_id, workload_kind, created_at),
-            queue: SchedulerQueueKind::for_role_and_workload(role, workload_kind),
+            queue: SchedulerQueueKind::for_role_and_workload(role, candidate.workload_kind),
             required_role: role,
             required_model_version_id: model_key.to_string(),
             required_policy_version: Some("policy-v2".to_string()),
@@ -1273,6 +1283,7 @@ mod tests {
             checkpoint_ready: true,
             policy_ready: true,
             transfer_ready: true,
+            candidate,
             cohort_ready: true,
             recovery_ready: true,
             topology_ready: true,
@@ -1312,39 +1323,45 @@ mod tests {
             vec!["model-a"],
         );
         let mut active = assignment(
-            "assign-active",
-            "job-active",
-            "session-active",
+            candidate(
+                "assign-active",
+                "job-active",
+                "session-active",
+                WorkloadKind::Sft,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-b",
-            "2026-07-01T10:00:00Z",
         );
         active.leased_to_device_id = Some("worker-9".to_string());
 
         let blocked = assignment(
-            "assign-blocked",
-            "job-blocked",
-            "session-blocked",
+            candidate(
+                "assign-blocked",
+                "job-blocked",
+                "session-blocked",
+                WorkloadKind::Sft,
+                "2026-07-01T10:01:00Z",
+            ),
             "submitter-a",
             "pool-b",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:01:00Z",
         );
         let selected = assignment(
-            "assign-selected",
-            "job-selected",
-            "session-selected",
+            candidate(
+                "assign-selected",
+                "job-selected",
+                "session-selected",
+                WorkloadKind::Sft,
+                "2026-07-01T10:02:00Z",
+            ),
             "submitter-b",
             "pool-b",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:02:00Z",
         );
 
         let result = schedule_claim(
@@ -1372,26 +1389,30 @@ mod tests {
             vec!["model-a"],
         );
         let role_mismatch = assignment(
-            "assign-actor",
-            "job-actor",
-            "session-actor",
+            candidate(
+                "assign-actor",
+                "job-actor",
+                "session-actor",
+                WorkloadKind::RlRollout,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Actor,
-            WorkloadKind::RlRollout,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         let stale_version = assignment(
-            "assign-stale",
-            "job-stale",
-            "session-stale",
+            candidate(
+                "assign-stale",
+                "job-stale",
+                "session-stale",
+                WorkloadKind::Sft,
+                "2026-07-01T10:01:00Z",
+            ),
             "submitter-b",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-b",
-            "2026-07-01T10:01:00Z",
         );
 
         let result = schedule_claim(
@@ -1422,30 +1443,34 @@ mod tests {
         let mut lost_worker = lost_worker;
         lost_worker.online = false;
         let mut lost_assignment = assignment(
-            "assign-lost",
-            "job-lost",
-            "session-lost",
+            candidate(
+                "assign-lost",
+                "job-lost",
+                "session-lost",
+                WorkloadKind::Sft,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         lost_assignment.leased_to_device_id = Some("worker-lost".to_string());
         lost_assignment.lease_epoch = Some(7);
         lost_assignment.candidate.status = "leased".to_string();
 
         let mut restarted_assignment = assignment(
-            "assign-restart",
-            "job-restart",
-            "session-restart",
+            candidate(
+                "assign-restart",
+                "job-restart",
+                "session-restart",
+                WorkloadKind::Sft,
+                "2026-07-01T10:01:00Z",
+            ),
             "submitter-b",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:01:00Z",
         );
         restarted_assignment.active_on_device_id = Some("worker-live".to_string());
         restarted_assignment.lease_epoch = Some(2);
@@ -1494,15 +1519,17 @@ mod tests {
             vec!["model-a"],
         );
         let mut expired_assignment = assignment(
-            "assign-expired",
-            "job-expired",
-            "session-expired",
+            candidate(
+                "assign-expired",
+                "job-expired",
+                "session-expired",
+                WorkloadKind::Sft,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         expired_assignment.leased_to_device_id = Some("worker-1".to_string());
         expired_assignment.lease_epoch = Some(7);
@@ -1540,26 +1567,30 @@ mod tests {
             worker("worker-2", "pool-a", vec![RoleKind::Actor], vec!["model-b"]),
         ];
         let ready = assignment(
-            "assign-ready",
-            "job-ready",
-            "session-ready",
+            candidate(
+                "assign-ready",
+                "job-ready",
+                "session-ready",
+                WorkloadKind::Sft,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         let mut blocked = assignment(
-            "assign-blocked",
-            "job-blocked",
-            "session-blocked",
+            candidate(
+                "assign-blocked",
+                "job-blocked",
+                "session-blocked",
+                WorkloadKind::RlRollout,
+                "2026-07-01T10:01:00Z",
+            ),
             "submitter-b",
             "pool-a",
             RoleKind::Actor,
-            WorkloadKind::RlRollout,
             "model-b",
-            "2026-07-01T10:01:00Z",
         );
         blocked.dataset_ready = false;
 
@@ -1593,15 +1624,17 @@ mod tests {
             vec!["model-a"],
         );
         let mut assignment = assignment(
-            "assign-dataset",
-            "job-dataset",
-            "session-dataset",
+            candidate(
+                "assign-dataset",
+                "job-dataset",
+                "session-dataset",
+                WorkloadKind::Sft,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::Sft,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         assignment.required_dataset_shard_ids = vec!["dataset-1".to_string()];
         assignment.dataset_ready = false;
@@ -1661,15 +1694,17 @@ mod tests {
             vec!["model-a"],
         );
         let mut assignment = assignment(
-            "assign-replay",
-            "job-replay",
-            "session-replay",
+            candidate(
+                "assign-replay",
+                "job-replay",
+                "session-replay",
+                WorkloadKind::RlLearn,
+                "2026-07-01T10:00:00Z",
+            ),
             "submitter-a",
             "pool-a",
             RoleKind::Learner,
-            WorkloadKind::RlLearn,
             "model-a",
-            "2026-07-01T10:00:00Z",
         );
         assignment.required_replay_trace_ids = vec!["replay-1".to_string()];
         assignment.replay_ready = false;

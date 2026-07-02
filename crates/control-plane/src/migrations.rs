@@ -646,4 +646,220 @@ CREATE TABLE IF NOT EXISTS sensitive_action_audit_events (
     FOREIGN KEY(target_device_id) REFERENCES devices(device_id)
 );
 "#,
+    r#"
+CREATE TABLE IF NOT EXISTS teacher_model_run_provenance (
+    teacher_run_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_reference TEXT NOT NULL,
+    prompt_contract_hash TEXT NOT NULL,
+    sampling_config_hash TEXT NOT NULL,
+    output_schema_hash TEXT NOT NULL,
+    approved_output_license TEXT NOT NULL,
+    retained_for_training INTEGER NOT NULL,
+    generated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id),
+    FOREIGN KEY(job_id) REFERENCES training_jobs(job_id)
+);
+
+CREATE TABLE IF NOT EXISTS dataset_provenance_records (
+    provenance_id TEXT PRIMARY KEY,
+    dataset_shard_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    license_label TEXT NOT NULL,
+    license_spdx_id TEXT,
+    attribution_required INTEGER NOT NULL,
+    contains_pii INTEGER NOT NULL,
+    contains_synthetic_data INTEGER NOT NULL,
+    teacher_run_id TEXT,
+    imported_at TEXT NOT NULL,
+    FOREIGN KEY(dataset_shard_id) REFERENCES dataset_shards(dataset_shard_id),
+    FOREIGN KEY(teacher_run_id) REFERENCES teacher_model_run_provenance(teacher_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifact_publication_provenance (
+    provenance_id TEXT PRIMARY KEY,
+    resource_kind TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    publication_channel TEXT NOT NULL,
+    source_checkpoint_id TEXT,
+    source_dataset_shard_ids_json TEXT NOT NULL,
+    source_replay_trace_ids_json TEXT NOT NULL,
+    lineage_hash TEXT NOT NULL,
+    license_review_status TEXT NOT NULL,
+    published_by_device_id TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    FOREIGN KEY(source_checkpoint_id) REFERENCES checkpoints(checkpoint_id),
+    FOREIGN KEY(published_by_device_id) REFERENCES devices(device_id)
+);
+
+CREATE TABLE IF NOT EXISTS secret_handling_policies (
+    policy_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    allow_env_injection INTEGER NOT NULL,
+    allow_plaintext_persistence INTEGER NOT NULL,
+    require_redaction_in_logs INTEGER NOT NULL,
+    max_ttl_seconds INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS sandbox_policies (
+    policy_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    workload_kind TEXT NOT NULL,
+    filesystem_mode TEXT NOT NULL,
+    network_mode TEXT NOT NULL,
+    allow_shell_commands INTEGER NOT NULL,
+    allow_git_writes INTEGER NOT NULL,
+    allow_binary_execution INTEGER NOT NULL,
+    allow_model_publication INTEGER NOT NULL,
+    require_audit_trail INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+
+CREATE TABLE IF NOT EXISTS destructive_action_policies (
+    policy_id TEXT PRIMARY KEY,
+    network_id TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    approval_mode TEXT NOT NULL,
+    allow_when_worktree_dirty INTEGER NOT NULL,
+    allow_force INTEGER NOT NULL,
+    require_provenance_reference INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(network_id) REFERENCES networks(network_id)
+);
+"#,
+    r#"
+CREATE TEMP TABLE training_jobs_runtime_architecture_guard (
+    require_empty INTEGER NOT NULL CHECK (require_empty = 0)
+);
+
+INSERT INTO training_jobs_runtime_architecture_guard (require_empty)
+SELECT COUNT(*) FROM training_jobs;
+
+DROP TABLE training_jobs_runtime_architecture_guard;
+
+ALTER TABLE training_jobs
+    ADD COLUMN runtime_family TEXT NOT NULL DEFAULT '\"rollout\"';
+
+ALTER TABLE training_jobs
+    ADD COLUMN runtime_mode TEXT NOT NULL DEFAULT '\"throughput_first\"';
+
+ALTER TABLE training_jobs
+    ADD COLUMN ownership_mode TEXT NOT NULL DEFAULT '\"zipml_owns_loop\"';
+
+ALTER TABLE training_jobs
+    ADD COLUMN trainer_backend TEXT NOT NULL DEFAULT '\"zipml_native\"';
+"#,
+    r#"
+CREATE TABLE IF NOT EXISTS corpus_sources (
+    source_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    license_label TEXT NOT NULL,
+    attribution TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS teacher_orchestration_runs (
+    teacher_run_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    teacher_model_version_id TEXT NOT NULL,
+    inference_mode TEXT NOT NULL,
+    prompt_contract_id TEXT NOT NULL,
+    decoding_profile TEXT NOT NULL,
+    sample_count INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    trace_uri TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+
+CREATE TABLE IF NOT EXISTS normalized_trajectories (
+    trajectory_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    quality_label TEXT NOT NULL,
+    task_category TEXT NOT NULL,
+    language TEXT NOT NULL,
+    turn_count INTEGER NOT NULL,
+    tool_call_count INTEGER NOT NULL,
+    token_count INTEGER NOT NULL,
+    difficulty_score INTEGER NOT NULL,
+    failure_tags_json TEXT NOT NULL,
+    lineage_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    storage_uri TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+
+CREATE TABLE IF NOT EXISTS dataset_lineage_records (
+    lineage_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    dataset_shard_id TEXT,
+    source_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    trajectory_id TEXT,
+    teacher_run_id TEXT,
+    transform_kind TEXT NOT NULL,
+    transform_fingerprint TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id),
+    FOREIGN KEY(trajectory_id) REFERENCES normalized_trajectories(trajectory_id),
+    FOREIGN KEY(teacher_run_id) REFERENCES teacher_orchestration_runs(teacher_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS hard_negative_records (
+    hard_negative_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    anchor_trajectory_id TEXT NOT NULL,
+    negative_trajectory_id TEXT NOT NULL,
+    violation_kind TEXT NOT NULL,
+    mining_strategy TEXT NOT NULL,
+    score_margin INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(anchor_trajectory_id) REFERENCES normalized_trajectories(trajectory_id),
+    FOREIGN KEY(negative_trajectory_id) REFERENCES normalized_trajectories(trajectory_id)
+);
+
+CREATE TABLE IF NOT EXISTS curriculum_snapshots (
+    curriculum_id TEXT PRIMARY KEY,
+    workload_kind TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    source_dataset_ids_json TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    stage_count INTEGER NOT NULL,
+    materialized_sample_count INTEGER NOT NULL,
+    hard_negative_count INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS curriculum_stages (
+    stage_id TEXT PRIMARY KEY,
+    curriculum_id TEXT NOT NULL,
+    stage_index INTEGER NOT NULL,
+    dataset_id TEXT NOT NULL,
+    minimum_difficulty INTEGER NOT NULL,
+    maximum_difficulty INTEGER NOT NULL,
+    sample_budget INTEGER NOT NULL,
+    hard_negative_ratio_bps INTEGER NOT NULL,
+    trajectory_ids_json TEXT NOT NULL,
+    FOREIGN KEY(curriculum_id) REFERENCES curriculum_snapshots(curriculum_id)
+);
+"#,
 ];

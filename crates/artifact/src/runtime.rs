@@ -1,10 +1,10 @@
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 use shared::{
     authorize_runtime_request, ArtifactCleanupRecord, ArtifactTier, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, FailoverDecision, RegroupStrategy, ResumeMode,
     RoleKind, SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind,
 };
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::backend::ArtifactBackend;
 use crate::types::{
@@ -515,6 +515,7 @@ fn validate_runtime_security(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authorize_seed_request(
     seed: &ArtifactRuntimeSeed,
     security_audits: &mut Vec<SensitiveActionAuditEvent>,
@@ -608,16 +609,13 @@ fn promote_tier_location(
             tier.size_bytes = location.size_bytes;
         }
         None => {
-            inventory
-                .manifest
-                .tiers
-                .push(shared::ArtifactTierLocation {
-                    tier: target_tier,
-                    storage_uri: location.storage_uri.clone(),
-                    content_hash: location.content_hash.clone(),
-                    size_bytes: location.size_bytes,
-                    available: true,
-                });
+            inventory.manifest.tiers.push(shared::ArtifactTierLocation {
+                tier: target_tier,
+                storage_uri: location.storage_uri.clone(),
+                content_hash: location.content_hash.clone(),
+                size_bytes: location.size_bytes,
+                available: true,
+            });
         }
     }
 

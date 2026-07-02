@@ -3,12 +3,14 @@ members = [
     "crates/artifact",
     "crates/cli",
     "crates/control-plane",
+    "crates/data",
     "crates/environment",
     "crates/preference",
     "crates/rl",
     "crates/rollout",
     "crates/shared",
     "crates/sft",
+    "crates/worker",
 ]
 resolver = "2"
 

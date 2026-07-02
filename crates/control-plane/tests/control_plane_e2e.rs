@@ -11,8 +11,8 @@ use shared::{
     CreateNetworkRequest, DataCursorKind, DataLeaseState, DataRequeueReason,
     DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DeviceCapabilities,
     DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
-    DirectPeerCandidate, ExecutionProviderInfo, ExecutionProviderKind, HeartbeatRequest,
-    IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
+    DirectPeerCandidate, ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend,
+    HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
     PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
     PersistedWorkSessionRecord, ProviderCompatibilityClass, RecoveryEventRecord,
     RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
@@ -20,9 +20,9 @@ use shared::{
     ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
     RetentionClass, RetentionPolicyRecord, RoleKind, RolePermissionPolicyRecord,
     RolloutDeterminismMode, RolloutEngineMemoryRegionStatus, RolloutMemoryRegion,
-    RolloutWeightRefitMethod, SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
-    TransportCapabilityTier, TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord,
-    WorkloadKind,
+    RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
+    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportCapabilityTier,
+    TransportPolicy, WorkSchedulingPolicy, WorkerTrustRecord, WorkloadKind,
 };
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -256,6 +256,10 @@ fn engineer_two_flow_is_durable_and_queryable() {
             device_id: "device-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: Some("adapter-v1".to_string()),
             dataset_shard_ids: vec!["dataset-1".to_string()],
@@ -474,7 +478,10 @@ fn engineer_two_flow_is_durable_and_queryable() {
     let session = job_status.session.expect("session status");
     assert_eq!(session.state_owner_device_id, "device-1");
     assert_eq!(
-        session.rollout_engine.expect("rollout engine").active_weight_version_label,
+        session
+            .rollout_engine
+            .expect("rollout engine")
+            .active_weight_version_label,
         Some("policy-v3".to_string())
     );
 
@@ -600,7 +607,7 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
         &control_plane,
         "net-data",
         "device-1",
-        &[RoleKind::Learner],
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
         &[WorkloadKind::AdapterSft],
     );
 
@@ -610,11 +617,15 @@ fn dataset_and_replay_lifecycle_records_round_trip() {
             device_id: "device-1".to_string(),
             network_id: "net-data".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: Some("adapter-v1".to_string()),
             dataset_shard_ids: vec!["dataset-1".to_string()],
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect("submit job");
 
@@ -847,7 +858,7 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
         &control_plane,
         "net-corrupt",
         "device-1",
-        &[RoleKind::Learner],
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
         &[WorkloadKind::Sft],
     );
 
@@ -857,11 +868,15 @@ fn duplicate_delivery_and_replay_corruption_records_round_trip() {
             device_id: "device-1".to_string(),
             network_id: "net-corrupt".to_string(),
             workload_kind: WorkloadKind::Sft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: None,
             dataset_shard_ids: vec!["dataset-dup".to_string()],
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect("submit job");
 
@@ -1054,7 +1069,7 @@ fn false_or_incomplete_submissions_are_rejected() {
             public_key: vec![1],
             peer_id: "peer-1".to_string(),
             capabilities: sample_capabilities(),
-            supported_roles: vec![RoleKind::Learner],
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             contributed_memory: None,
         })
         .expect("register device");
@@ -1063,7 +1078,7 @@ fn false_or_incomplete_submissions_are_rejected() {
         &control_plane,
         "net-1",
         "device-1",
-        &[RoleKind::Learner],
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
         &[WorkloadKind::AdapterSft],
     );
 
@@ -1073,11 +1088,15 @@ fn false_or_incomplete_submissions_are_rejected() {
             device_id: "device-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: None,
             dataset_shard_ids: Vec::new(),
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect_err("submission must reject");
 
@@ -1122,7 +1141,7 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             public_key: vec![1, 2, 3, 4],
             peer_id: "peer-1".to_string(),
             capabilities: sample_capabilities(),
-            supported_roles: vec![RoleKind::Learner],
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             contributed_memory: Some(16 * 1024 * 1024 * 1024),
         })
         .expect("register device");
@@ -1146,11 +1165,15 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             device_id: "device-1".to_string(),
             network_id: "net-sec".to_string(),
             workload_kind: WorkloadKind::Sft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: None,
             dataset_shard_ids: vec!["dataset-1".to_string()],
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect_err("missing trust profile should deny submit")
         .as_detail();
@@ -1166,7 +1189,7 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             attestation_mode: "signed_heartbeat".to_string(),
             allow_public_peering: false,
             allow_untrusted_artifact_write: false,
-            allowed_roles: vec!["learner".to_string()],
+            allowed_roles: vec!["learner".to_string(), "checkpoint_store".to_string()],
             allowed_workloads: vec!["sft".to_string()],
             verified_at: "2026-07-01T00:08:00Z".to_string(),
             expires_at: None,
@@ -1184,6 +1207,18 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             updated_at: "2026-07-01T00:08:05Z".to_string(),
         })
         .expect("upsert role policy");
+    control_plane
+        .upsert_role_permission_policy(RolePermissionPolicyRecord {
+            rule_id: "rule-2".to_string(),
+            network_id: "net-sec".to_string(),
+            role: "checkpoint_store".to_string(),
+            allowed_capabilities: vec!["claim_role".to_string()],
+            required_trust_tier: "standard".to_string(),
+            allowed_workloads: vec!["sft".to_string()],
+            allow_cross_pool_claims: false,
+            updated_at: "2026-07-01T00:08:06Z".to_string(),
+        })
+        .expect("upsert checkpoint role policy");
 
     let allowed = control_plane
         .submit_job(SubmitWorkRequest {
@@ -1191,11 +1226,15 @@ fn unauthorized_role_claim_is_denied_then_authorized_with_audit_trail() {
             device_id: "device-1".to_string(),
             network_id: "net-sec".to_string(),
             workload_kind: WorkloadKind::Sft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: None,
             dataset_shard_ids: vec!["dataset-1".to_string()],
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect("authorized submit");
     assert_eq!(allowed.status, "queued");
@@ -1287,7 +1326,7 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
         &control_plane,
         "net-auth",
         "device-1",
-        &[RoleKind::Learner],
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
         &[WorkloadKind::Sft],
     );
     authorize_device(
@@ -1310,11 +1349,15 @@ fn secured_data_paths_deny_then_allow_with_audit_trail() {
             device_id: "device-1".to_string(),
             network_id: "net-auth".to_string(),
             workload_kind: WorkloadKind::Sft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: None,
             dataset_shard_ids: vec!["dataset-1".to_string()],
             replay_trace_ids: Vec::new(),
-            required_roles: vec![RoleKind::Learner],
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
         })
         .expect("submit job");
     control_plane
@@ -1786,6 +1829,10 @@ fn artifact_registry_tracks_manifest_transfer_restore_and_retention() {
             device_id: "device-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: Some("adapter-v1".to_string()),
             dataset_shard_ids: vec!["dataset-1".to_string()],
@@ -2142,6 +2189,10 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
             device_id: "device-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             model_version_id: "model-v1".to_string(),
             adapter_version_id: Some("adapter-v1".to_string()),
             dataset_shard_ids: vec!["dataset-1".to_string()],
@@ -2317,4 +2368,198 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
     assert_eq!(cursors.len(), 1);
     assert_eq!(cursors[0].state, shared::DatasetShardState::Requeued);
     assert_eq!(cursors[0].updated_at, "2026-07-01T00:12:00Z");
+}
+
+#[test]
+fn agent_training_status_assembles_agentic_stack_gates_from_live_state() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "agent-stack-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![
+                RoleKind::Actor,
+                RoleKind::Environment,
+                RoleKind::Verifier,
+                RoleKind::Aggregator,
+            ],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+
+    control_plane
+        .heartbeat(
+            "net-1",
+            "device-1",
+            HeartbeatRequest {
+                connectivity_state: DeviceConnectivityState {
+                    active_path: ConnectivityPath::Direct,
+                    active_endpoint: Some("/ip4/127.0.0.1/tcp/4100".to_string()),
+                    status: ConnectivityStatus::Connected,
+                },
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/4100".to_string()],
+                direct_candidates: vec![sample_direct_candidate()],
+            },
+        )
+        .expect("heartbeat");
+
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[
+            RoleKind::Actor,
+            RoleKind::Environment,
+            RoleKind::Verifier,
+            RoleKind::Aggregator,
+        ],
+        &[WorkloadKind::RlRollout],
+    );
+
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::RlRollout,
+            runtime_family: RuntimeFamily::Rollout,
+            runtime_mode: RuntimeMode::ThroughputFirst,
+            ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: None,
+            dataset_shard_ids: Vec::new(),
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![
+                RoleKind::Actor,
+                RoleKind::Environment,
+                RoleKind::Verifier,
+                RoleKind::Aggregator,
+            ],
+        })
+        .expect("submit rl rollout job");
+
+    control_plane
+        .register_replay_trace(ReplayTrace {
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            verifier_model_version_id: Some("verifier-v1".to_string()),
+            rollout_engine_id: "engine-1".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 0,
+            parity_mitigation: shared::RolloutParityMitigation::Reject,
+            routing_provenance: shared::RolloutRoutingProvenance::default(),
+            sample_count: 128,
+            token_count: 16_384,
+            storage_uri: "s3://zipml/replay/trace-1".to_string(),
+            content_hash: "trace-hash-1".to_string(),
+            created_at: "2026-07-01T00:10:00Z".to_string(),
+        })
+        .expect("register replay trace");
+
+    control_plane
+        .upsert_replay_trace_ingestion(ReplayTraceIngestionRecord {
+            ingestion_id: "ingest-1".to_string(),
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            sample_count: 128,
+            token_count: 16_384,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            content_hash: "trace-hash-1".to_string(),
+            storage_uri: "s3://zipml/replay/trace-1".to_string(),
+            indexed_at: Some("2026-07-01T00:10:30Z".to_string()),
+            created_at: "2026-07-01T00:10:15Z".to_string(),
+            updated_at: "2026-07-01T00:10:30Z".to_string(),
+        })
+        .expect("upsert replay trace ingestion");
+
+    control_plane
+        .upsert_replay_trace_index(ReplayTraceIndexRecord {
+            index_id: "index-1".to_string(),
+            replay_trace_id: "trace-1".to_string(),
+            job_id: "job-1".to_string(),
+            state: ReplayTraceState::Ready,
+            integrity_status: ReplayIntegrityStatus::Verified,
+            actor_model_version_id: "model-v1".to_string(),
+            reference_model_version_id: None,
+            reward_model_version_id: None,
+            sample_count: 128,
+            token_count: 16_384,
+            content_hash: "trace-hash-1".to_string(),
+            dedup_key: "policy:model-v1".to_string(),
+            created_at: "2026-07-01T00:10:45Z".to_string(),
+        })
+        .expect("upsert replay trace index");
+
+    let status = control_plane
+        .agent_training_status("job-1")
+        .expect("agent training status");
+
+    assert!(status.success);
+    assert_eq!(status.workload_kind, WorkloadKind::RlRollout);
+    assert_eq!(status.contract_version, 1);
+    assert_eq!(status.replay_status.replay_trace_count, 1);
+    assert_eq!(status.replay_status.indexed_replay_trace_count, 1);
+    assert_eq!(status.replay_status.integrity_verified_replay_count, 1);
+    assert_eq!(
+        status.replay_status.verifier_model_version_ids,
+        vec!["verifier-v1".to_string()]
+    );
+    assert_eq!(status.role_coverage.len(), 4);
+    assert!(status
+        .role_coverage
+        .iter()
+        .all(|coverage| coverage.online_workers == 1
+            && coverage.trusted_workers == 1
+            && coverage.attested_workers == 1
+            && coverage.authorized_workers == 1));
+    assert!(status
+        .gate_results
+        .iter()
+        .all(|gate| gate.status == shared::GateStatus::Passing));
 }

@@ -75,8 +75,35 @@ pub enum VerificationRunnerKind {
     FozzyDoctor,
     FozzyTest,
     FozzyRun,
+    FozzyTraceVerify,
     FozzyReplay,
     FozzyCi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct VerificationMetricSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_items_per_second: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learner_steps_per_hour: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soak_duration_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_events: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_runs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_break_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrong_tool_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub false_finish_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_success_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_attempt_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,8 +209,12 @@ pub struct VerificationRunSummary {
     pub runner: VerificationRunnerKind,
     pub status: GateStatus,
     pub deterministic_seed: u64,
+    pub provider_shape: VerificationProviderShape,
+    pub host_backed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_record_path: Option<String>,
+    #[serde(default, skip_serializing_if = "verification_metrics_are_empty")]
+    pub metrics: VerificationMetricSnapshot,
     pub observed_at: String,
 }
 
@@ -207,6 +238,412 @@ pub struct ReleaseReadinessReport {
     #[serde(default)]
     pub gate_results: Vec<ReadinessGateResult>,
     pub generated_at: String,
+}
+
+pub(crate) fn verification_metrics_are_empty(metrics: &VerificationMetricSnapshot) -> bool {
+    metrics == &VerificationMetricSnapshot::default()
+}
+
+fn run_is_passing_for_scenario<'a>(
+    runs: &'a [crate::VerificationRunRecord],
+    scenario: &'a VerificationScenario,
+) -> Vec<&'a crate::VerificationRunRecord> {
+    runs.iter()
+        .filter(move |run| {
+            run.scenario_id == scenario.scenario_id
+                && run.workload_kind == scenario.workload_kind
+                && run.status == GateStatus::Passing
+        })
+        .collect()
+}
+
+fn supports_mixed_provider_validation(
+    run: &crate::VerificationRunRecord,
+    scenario: &VerificationScenario,
+) -> bool {
+    scenario.provider_shapes.contains(&run.provider_shape)
+        && matches!(
+            run.provider_shape,
+            VerificationProviderShape::MixedProvider | VerificationProviderShape::MixedCapacity
+        )
+}
+
+fn performance_budget_satisfied(
+    run: &crate::VerificationRunRecord,
+    budget: &PerformanceBudget,
+) -> bool {
+    let metrics = &run.metrics;
+    let rollout_ok = budget.min_rollout_items_per_second.is_none_or(|minimum| {
+        metrics
+            .rollout_items_per_second
+            .is_some_and(|value| value >= minimum)
+    });
+    let learner_ok = budget.min_learner_steps_per_hour.is_none_or(|minimum| {
+        metrics
+            .learner_steps_per_hour
+            .is_some_and(|value| value >= minimum)
+    });
+    let recovery_ok = budget.max_recovery_time_ms.is_none_or(|maximum| {
+        metrics
+            .recovery_time_ms
+            .is_some_and(|value| value <= maximum)
+    });
+    let schema_ok = metrics.schema_break_count.unwrap_or_default() == 0;
+    let wrong_tool_ok = metrics.wrong_tool_count.unwrap_or_default() == 0;
+    let false_finish_ok = metrics.false_finish_count.unwrap_or_default() == 0;
+    let recovery_ok_rate = metrics.recovery_attempt_count.unwrap_or_default() == 0
+        || metrics.recovery_success_count.unwrap_or_default()
+            >= metrics.recovery_attempt_count.unwrap_or_default();
+
+    rollout_ok
+        && learner_ok
+        && recovery_ok
+        && schema_ok
+        && wrong_tool_ok
+        && false_finish_ok
+        && recovery_ok_rate
+}
+
+fn soak_budget_satisfied(run: &crate::VerificationRunRecord, budget: &SoakBudget) -> bool {
+    let metrics = &run.metrics;
+    metrics
+        .soak_duration_minutes
+        .is_some_and(|value| value >= budget.minimum_duration_minutes)
+        && metrics
+            .restart_events
+            .is_some_and(|value| value <= budget.max_restart_events)
+        && metrics
+            .failed_runs
+            .is_some_and(|value| value <= budget.max_failed_runs)
+        && metrics.schema_break_count.unwrap_or_default() == 0
+        && metrics.wrong_tool_count.unwrap_or_default() == 0
+        && metrics.false_finish_count.unwrap_or_default() == 0
+}
+
+fn scenario_satisfies_gate(
+    scenario: &VerificationScenario,
+    gate: ReadinessGateKind,
+    runs: &[crate::VerificationRunRecord],
+) -> (GateStatus, Vec<String>, String) {
+    let passing_runs = run_is_passing_for_scenario(runs, scenario);
+
+    if passing_runs.is_empty() {
+        return (
+            GateStatus::Blocked,
+            Vec::new(),
+            format!(
+                "{} is missing passing verification runs",
+                scenario.scenario_id
+            ),
+        );
+    }
+
+    match gate {
+        ReadinessGateKind::DeterministicScenarioSuite => {
+            let has_doctor = passing_runs.iter().any(|run| {
+                run.runner_kind == VerificationRunnerKind::FozzyDoctor
+                    && run.deterministic_seed == scenario.deterministic.seed
+            });
+            let has_test = passing_runs.iter().any(|run| {
+                run.runner_kind == VerificationRunnerKind::FozzyTest
+                    && run.deterministic_seed == scenario.deterministic.seed
+            });
+
+            if has_doctor && has_test {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} satisfied deterministic doctor+test coverage",
+                        scenario.scenario_id
+                    ),
+                )
+            } else {
+                let mut missing = Vec::new();
+                if !has_doctor {
+                    missing.push("doctor");
+                }
+                if !has_test {
+                    missing.push("test");
+                }
+                (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} is missing deterministic {} coverage",
+                        scenario.scenario_id,
+                        missing.join("+")
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::TraceCaptureAndReplay => {
+            let has_run = passing_runs.iter().any(|run| {
+                run.runner_kind == VerificationRunnerKind::FozzyRun
+                    && run.trace_record_path.is_some()
+            });
+            let has_verify = passing_runs
+                .iter()
+                .any(|run| run.runner_kind == VerificationRunnerKind::FozzyTraceVerify);
+            let has_replay = passing_runs
+                .iter()
+                .any(|run| run.runner_kind == VerificationRunnerKind::FozzyReplay);
+            let has_ci = !scenario.trace.require_ci_bundle
+                || passing_runs
+                    .iter()
+                    .any(|run| run.runner_kind == VerificationRunnerKind::FozzyCi);
+
+            if has_run && has_verify && has_replay && has_ci {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} recorded, verified, replayed, and CI-checked a trace",
+                        scenario.scenario_id
+                    ),
+                )
+            } else {
+                let mut missing = Vec::new();
+                if !has_run {
+                    missing.push("run");
+                }
+                if !has_verify {
+                    missing.push("trace_verify");
+                }
+                if !has_replay {
+                    missing.push("replay");
+                }
+                if !has_ci {
+                    missing.push("ci");
+                }
+                (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} is missing trace {} coverage",
+                        scenario.scenario_id,
+                        missing.join("+")
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::HostBackedEndToEnd => {
+            if passing_runs.iter().any(|run| run.host_backed) {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} satisfied host-backed execution coverage",
+                        scenario.scenario_id
+                    ),
+                )
+            } else {
+                (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} is missing host-backed execution coverage",
+                        scenario.scenario_id
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::FailureInjectionRecovery => {
+            let eligible = passing_runs.iter().any(|run| {
+                matches!(
+                    run.runner_kind,
+                    VerificationRunnerKind::FozzyTest | VerificationRunnerKind::FozzyRun
+                ) && run.metrics.recovery_attempt_count.unwrap_or_default() > 0
+                    && run.metrics.recovery_success_count.unwrap_or_default()
+                        >= run.metrics.recovery_attempt_count.unwrap_or_default()
+                    && run.metrics.false_finish_count.unwrap_or_default() == 0
+            });
+
+            if eligible {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} recovered all injected failures without false finishes",
+                        scenario.scenario_id
+                    ),
+                )
+            } else {
+                (
+                    GateStatus::Failing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} is missing recovery-success evidence for injected failures",
+                        scenario.scenario_id
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::MixedProviderValidation => {
+            if passing_runs
+                .iter()
+                .any(|run| supports_mixed_provider_validation(run, scenario))
+            {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} validated mixed-provider or mixed-capacity execution",
+                        scenario.scenario_id
+                    ),
+                )
+            } else {
+                (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} is missing mixed-provider or mixed-capacity coverage",
+                        scenario.scenario_id
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::PerformanceReadiness => {
+            let Some(budget) = scenario.performance_budget.as_ref() else {
+                return (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} has no configured performance budget",
+                        scenario.scenario_id
+                    ),
+                );
+            };
+
+            if passing_runs
+                .iter()
+                .any(|run| performance_budget_satisfied(run, budget))
+            {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!("{} met release performance budgets", scenario.scenario_id),
+                )
+            } else {
+                (
+                    GateStatus::Failing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!(
+                        "{} missed release performance budgets",
+                        scenario.scenario_id
+                    ),
+                )
+            }
+        }
+        ReadinessGateKind::SoakReadiness => {
+            let Some(budget) = scenario.soak_budget.as_ref() else {
+                return (
+                    GateStatus::Blocked,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!("{} has no configured soak budget", scenario.scenario_id),
+                );
+            };
+
+            if passing_runs
+                .iter()
+                .any(|run| soak_budget_satisfied(run, budget))
+            {
+                (
+                    GateStatus::Passing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!("{} met soak and restart budgets", scenario.scenario_id),
+                )
+            } else {
+                (
+                    GateStatus::Failing,
+                    passing_runs.iter().map(|run| run.run_id.clone()).collect(),
+                    format!("{} missed soak or restart budgets", scenario.scenario_id),
+                )
+            }
+        }
+    }
+}
+
+pub fn evaluate_release_readiness(
+    policy: &ReleaseReadinessPolicy,
+    matrix: &ScenarioMatrix,
+    runs: &[crate::VerificationRunRecord],
+    workload_kind: Option<WorkloadKind>,
+    report_id: impl Into<String>,
+    generated_at: impl Into<String>,
+) -> ReleaseReadinessReport {
+    let applicable_requirements = policy.requirements.iter().filter(|requirement| {
+        workload_kind.is_none_or(|workload| requirement.applies_to.contains(&workload))
+    });
+
+    let mut gate_results = Vec::new();
+    for requirement in applicable_requirements {
+        let relevant_scenarios: Vec<_> = matrix
+            .scenarios
+            .iter()
+            .filter(|scenario| scenario.required_gates.contains(&requirement.gate))
+            .filter(|scenario| {
+                workload_kind.is_none_or(|workload| scenario.workload_kind == workload)
+            })
+            .collect();
+
+        if relevant_scenarios.is_empty() {
+            gate_results.push(ReadinessGateResult {
+                gate: requirement.gate,
+                enforcement: requirement.enforcement,
+                status: GateStatus::Blocked,
+                detail: "no matching scenarios found".to_string(),
+                verification_run_ids: Vec::new(),
+            });
+            continue;
+        }
+
+        let mut scenario_ids = Vec::new();
+        let mut details = Vec::new();
+        let mut gate_status = GateStatus::Passing;
+
+        for scenario in relevant_scenarios {
+            let (scenario_status, run_ids, detail) =
+                scenario_satisfies_gate(scenario, requirement.gate, runs);
+            scenario_ids.extend(run_ids);
+            details.push(detail);
+
+            gate_status = match (gate_status, scenario_status) {
+                (GateStatus::Failing, _) | (_, GateStatus::Failing) => GateStatus::Failing,
+                (GateStatus::Blocked, _) | (_, GateStatus::Blocked) => GateStatus::Blocked,
+                _ => GateStatus::Passing,
+            };
+        }
+
+        gate_results.push(ReadinessGateResult {
+            gate: requirement.gate,
+            enforcement: requirement.enforcement,
+            status: gate_status,
+            detail: details.join("; "),
+            verification_run_ids: scenario_ids,
+        });
+    }
+
+    let status = if gate_results.iter().any(|gate| {
+        gate.enforcement == GateEnforcement::Required && gate.status == GateStatus::Failing
+    }) {
+        GateStatus::Failing
+    } else if gate_results.iter().any(|gate| {
+        gate.enforcement == GateEnforcement::Required && gate.status == GateStatus::Blocked
+    }) {
+        GateStatus::Blocked
+    } else {
+        GateStatus::Passing
+    };
+
+    ReleaseReadinessReport {
+        report_id: report_id.into(),
+        release_stage: policy.release_stage,
+        workload_kind,
+        status,
+        gate_results,
+        generated_at: generated_at.into(),
+    }
 }
 
 pub fn canonical_scenario_matrix() -> ScenarioMatrix {
@@ -322,6 +759,60 @@ pub fn canonical_scenario_matrix() -> ScenarioMatrix {
                     let mut gates = shared_gates.clone();
                     gates.push(ReadinessGateKind::PerformanceReadiness);
                     gates.push(ReadinessGateKind::SoakReadiness);
+                    gates
+                },
+            },
+            VerificationScenario {
+                scenario_id: "agent-tool-loop".to_string(),
+                workload_kind: WorkloadKind::RlRollout,
+                runtime_mode: RuntimeMode::ResilientEdge,
+                class: VerificationScenarioClass::FailureInjection,
+                description: "Validate coding-task environment tool execution, JSON-only response contracts, false-finish detection, and retry recovery scoring under injected faults.".to_string(),
+                required_roles: vec![
+                    RoleKind::Actor,
+                    RoleKind::Environment,
+                    RoleKind::Verifier,
+                    RoleKind::Aggregator,
+                ],
+                provider_shapes: vec![
+                    VerificationProviderShape::CpuOnly,
+                    VerificationProviderShape::MixedProvider,
+                ],
+                deterministic: DeterministicPolicy {
+                    seed: 41,
+                    required_runs: 5,
+                    strict_mode: true,
+                },
+                trace: TraceReplayPolicy {
+                    record_path: "artifacts/fozzy/agent-tool-loop.trace.fozzy".to_string(),
+                    require_trace_verify: true,
+                    require_trace_replay: true,
+                    require_ci_bundle: true,
+                },
+                host_backends: shared_host_backends.clone(),
+                failure_injections: vec![
+                    FailureInjectionPlan {
+                        injection_kind: FailureInjectionKind::EnvironmentWorkerCrash,
+                        target_role: RoleKind::Environment,
+                        expected_recovery_state: "retry_tool_and_persist_goal".to_string(),
+                        expected_blocked_reason: "tool_fault_injected".to_string(),
+                    },
+                    FailureInjectionPlan {
+                        injection_kind: FailureInjectionKind::VerifierSlowness,
+                        target_role: RoleKind::Verifier,
+                        expected_recovery_state: "schema_recheck".to_string(),
+                        expected_blocked_reason: "verifier_backpressure".to_string(),
+                    },
+                ],
+                performance_budget: Some(PerformanceBudget {
+                    min_rollout_items_per_second: Some(1),
+                    min_learner_steps_per_hour: None,
+                    max_recovery_time_ms: Some(30_000),
+                }),
+                soak_budget: None,
+                required_gates: {
+                    let mut gates = shared_gates.clone();
+                    gates.push(ReadinessGateKind::FailureInjectionRecovery);
                     gates
                 },
             },

@@ -205,6 +205,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "data"
+version = "0.1.0"
+dependencies = [
+ "shared",
+ "thiserror",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -220,6 +228,7 @@ checksum = "6184e33543162437515c2e2b48714794e37845ec9851711914eec9d308f6ebe8"
 name = "environment"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "shared",
  "time",
 ]
@@ -477,6 +486,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 name = "rl"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "shared",
  "time",
 ]
@@ -565,7 +576,10 @@ dependencies = [
 name = "sft"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "shared",
+ "tempfile",
  "time",
 ]
 
@@ -716,6 +730,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "worker"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+ "time",
 ]
 
 [[package]]

@@ -8,31 +8,35 @@ use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use shared::{
-    canonical_observability_manifest, canonical_schema_manifest, AdapterVersion,
-    ArtifactAccessMode, ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord,
-    ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
-    ArtifactTransferSessionRecord, AuthorizationDecision, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, CheckpointFallbackPlan, CheckpointFallbackReason,
-    CheckpointPublicationRecord, CreateNetworkRequest, CreateNetworkResponse, DataLeaseState,
-    DataRequeueReason, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
-    DatasetShardState, DeviceConnectivityState, DeviceStatusUpdate, FailoverConfig,
-    FailoverDecision, HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus,
-    JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse, ModelVersion,
-    NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PausePlan,
-    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
-    PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
-    RecoveryEventRecord, RecoveryEventStatus, RecoveryFailureKind, RecoveryRetryStatus,
-    RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry,
-    RecoveryTelemetrySnapshot, RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy,
-    ReplayDedupRecordRow, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    canonical_agentic_training_stack_contract, canonical_observability_manifest,
+    canonical_schema_manifest, canonical_workload_support_policy, validate_single_production_path,
+    AdapterVersion, AgenticGateKind, AgenticGateResult, AgenticReplayStatus,
+    AgenticRoleCoverageStatus, AgenticTrainingStatusResponse, ArtifactAccessMode,
+    ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord, ArtifactLineageRecord,
+    ArtifactManifestRecord, ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
+    AuthorizationDecision, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
+    CheckpointFallbackPlan, CheckpointFallbackReason, CheckpointPublicationRecord,
+    CreateNetworkRequest, CreateNetworkResponse, DataLeaseState, DataRequeueReason,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DatasetShardState,
+    DeviceConnectivityState, DeviceStatusUpdate, FailoverConfig, FailoverDecision,
+    HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus, JobSchedulerStatusResponse,
+    JobTelemetrySnapshot, ListNetworksResponse, ModelVersion, NetworkConnectivity, NetworkInfo,
+    NetworkSchedulerStatusResponse, PausePlan, PeerConnectivityPolicyRecord,
+    PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord, PersistedWorkSessionRecord,
+    PlannerTelemetrySnapshot, ProviderTelemetrySnapshot, RecoveryEventRecord, RecoveryEventStatus,
+    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot,
+    RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
     RestoreOperationRecord, ResumeMode, ResumePlan, RetentionPolicyRecord, RoleGroupStatus,
-    RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, SchedulerBatchMetrics,
-    SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary, SchedulerReadinessStatus,
-    SchedulerReadinessThresholds, SchedulerTelemetrySnapshot, SecuredResourceKind,
-    SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
-    StaleWorkReclamationPlan, StateTransferPolicy, StructuredEvent, SubmitWorkRequest,
-    SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot, WorkJobStatusResponse,
-    WorkQueueEntryStatus, WorkSchedulingPolicy, WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
+    RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, RuntimeFamily,
+    SchedulerBatchMetrics, SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary,
+    SchedulerReadinessStatus, SchedulerReadinessThresholds, SchedulerTelemetrySnapshot,
+    SecuredResourceKind, SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
+    StaleWorkAction, StaleWorkReclamationPlan, StateTransferPolicy, StructuredEvent,
+    SubmitWorkRequest, SubmitWorkResponse, TrainingJob, TransportTelemetrySnapshot,
+    TransportTrafficClass, WorkJobStatusResponse, WorkQueueEntryStatus, WorkSchedulingPolicy,
+    WorkSessionStatus, WorkerTrustRecord, WorkloadKind,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -810,6 +814,10 @@ impl ControlPlane {
             job_id: request.request_id.clone(),
             network_id: request.network_id.clone(),
             workload_kind: request.workload_kind,
+            runtime_family: request.runtime_family,
+            runtime_mode: request.runtime_mode,
+            ownership_mode: request.ownership_mode,
+            trainer_backend: request.trainer_backend,
             status: "queued".to_string(),
             model_version_id: request.model_version_id.clone(),
             adapter_version_id: request.adapter_version_id.clone(),
@@ -827,16 +835,21 @@ impl ControlPlane {
         let conn = self.conn.lock().expect("control plane mutex poisoned");
         conn.execute(
             "INSERT INTO training_jobs (
-                job_id, network_id, submitter_device_id, workload_kind, status, model_version_id,
-                adapter_version_id, dataset_shard_ids_json, replay_trace_ids_json, required_roles_json,
-                target_global_batch_size, target_micro_batch_size, gradient_accumulation_steps,
-                max_steps, max_samples, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                job_id, network_id, submitter_device_id, workload_kind, runtime_family,
+                runtime_mode, ownership_mode, trainer_backend, status, model_version_id,
+                adapter_version_id, dataset_shard_ids_json, replay_trace_ids_json,
+                required_roles_json, target_global_batch_size, target_micro_batch_size,
+                gradient_accumulation_steps, max_steps, max_samples, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 job.job_id,
                 job.network_id,
                 request.device_id,
                 serde_json::to_string(&job.workload_kind)?,
+                serde_json::to_string(&job.runtime_family)?,
+                serde_json::to_string(&job.runtime_mode)?,
+                serde_json::to_string(&job.ownership_mode)?,
+                serde_json::to_string(&job.trainer_backend)?,
                 job.status,
                 job.model_version_id,
                 job.adapter_version_id,
@@ -2234,12 +2247,340 @@ impl ControlPlane {
         })
     }
 
+    pub fn agent_training_status(&self, job_id: &str) -> Result<AgenticTrainingStatusResponse> {
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let (network_id, workload_kind, dataset_shard_ids, required_roles) = conn
+            .query_row(
+                "SELECT network_id, workload_kind, dataset_shard_ids_json, required_roles_json
+                 FROM training_jobs WHERE job_id = ?1",
+                [job_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        parse_json_column::<WorkloadKind>(row.get(1)?)?,
+                        parse_json_column::<Vec<String>>(row.get(2)?)?,
+                        parse_json_column::<Vec<RoleKind>>(row.get(3)?)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ControlPlaneError::not_found("job_missing", format!("job {} not found", job_id))
+            })?;
+
+        let contract =
+            canonical_agentic_training_stack_contract(workload_kind).ok_or_else(|| {
+                ControlPlaneError::rejected(
+                    "agentic_contract_missing",
+                    format!(
+                        "workload {:?} does not have a canonical agentic training contract",
+                        workload_kind
+                    ),
+                )
+            })?;
+
+        let workload_label = enum_label(workload_kind)?;
+        let minimum_trust_tier = enum_label(contract.sandbox.minimum_trust_tier)?;
+        let required_attestation = enum_label(contract.sandbox.required_attestation)?;
+        let devices = self.device_role_inventory_locked(&conn, &network_id)?;
+        let role_coverage = contract
+            .required_roles
+            .iter()
+            .map(|role| {
+                let rules = self.role_permission_policies_locked(&conn, &network_id, role)?;
+                let mut registered_workers = 0_u32;
+                let mut online_workers = 0_u32;
+                let mut trusted_workers = 0_u32;
+                let mut attested_workers = 0_u32;
+                let mut authorized_workers = 0_u32;
+
+                for device in &devices {
+                    if !device.roles.contains(role) {
+                        continue;
+                    }
+                    registered_workers += 1;
+                    if matches!(device.status.as_str(), "ready" | "online") {
+                        online_workers += 1;
+                    }
+
+                    if let Some(trust) = device.trust.as_ref() {
+                        if trust_tier_allows(&trust.trust_tier, &minimum_trust_tier)
+                            && !trust.allow_untrusted_artifact_write
+                        {
+                            trusted_workers += 1;
+                        }
+                        if trust.attestation_mode == required_attestation {
+                            attested_workers += 1;
+                        }
+                    }
+
+                    if rules.iter().any(|rule| {
+                        trust_tier_allows(
+                            &device
+                                .trust
+                                .as_ref()
+                                .map(|trust| trust.trust_tier.clone())
+                                .unwrap_or_default(),
+                            &rule.required_trust_tier,
+                        ) && rule
+                            .allowed_workloads
+                            .iter()
+                            .any(|item| item == &workload_label)
+                    }) {
+                        authorized_workers += 1;
+                    }
+                }
+
+                Ok(AgenticRoleCoverageStatus {
+                    role: *role,
+                    registered_workers,
+                    online_workers,
+                    trusted_workers,
+                    attested_workers,
+                    authorized_workers,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let replay_traces = self.replay_traces_for_job_locked(&conn, job_id)?;
+        let replay_ingestions = self.replay_trace_ingestions_for_job_locked(&conn, job_id)?;
+        let replay_indexes = self.replay_trace_indexes_for_job_locked(&conn, job_id)?;
+        let replay_status = AgenticReplayStatus {
+            dataset_shard_count: dataset_shard_ids
+                .len()
+                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
+                as u32,
+            replay_trace_count: replay_traces
+                .len()
+                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
+                as u32,
+            indexed_replay_trace_count: replay_indexes
+                .iter()
+                .filter(|record| record.state == ReplayTraceState::Ready)
+                .count()
+                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
+                as u32,
+            integrity_verified_replay_count: replay_ingestions
+                .iter()
+                .filter(|record| {
+                    record.state == ReplayTraceState::Ready
+                        && record.integrity_status == shared::ReplayIntegrityStatus::Verified
+                })
+                .count()
+                .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
+                as u32,
+            reward_model_version_ids: unique_sorted_strings(
+                replay_traces
+                    .iter()
+                    .filter_map(|trace| trace.reward_model_version_id.clone())
+                    .collect(),
+            ),
+            verifier_model_version_ids: unique_sorted_strings(
+                replay_traces
+                    .iter()
+                    .filter_map(|trace| trace.verifier_model_version_id.clone())
+                    .collect(),
+            ),
+        };
+
+        let required_class_set = network_transport_classes_locked(&conn, &network_id)?;
+        let audits = self.security_audit_events_locked(&conn, &network_id)?;
+        let release_policy = shared::canonical_release_readiness_policy();
+        let scenario_matrix = shared::canonical_scenario_matrix();
+
+        let gate_results = vec![
+            AgenticGateResult {
+                gate: AgenticGateKind::RolloutEnvironmentCoupling,
+                status: if role_coverage.iter().all(|coverage| coverage.online_workers > 0) {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Blocked
+                },
+                detail: "required rollout-side roles must all have online workers".to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::SyntheticDataReadiness,
+                status: if replay_status.dataset_shard_count
+                    >= contract.synthetic_data.minimum_dataset_shards
+                    && replay_status.replay_trace_count
+                        >= contract.synthetic_data.minimum_replay_traces
+                    && (!contract.synthetic_data.require_indexed_replay
+                        || replay_status.indexed_replay_trace_count
+                            >= contract.synthetic_data.minimum_replay_traces)
+                    && (!contract.synthetic_data.require_integrity_verified_replay
+                        || replay_status.integrity_verified_replay_count
+                            >= contract.synthetic_data.minimum_replay_traces)
+                {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Blocked
+                },
+                detail:
+                    "dataset/replay lineage must exist with indexed, integrity-verified traces"
+                        .to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::RewardVerifierConsistency,
+                status: if (!contract.reward_verifier.require_reward_model
+                    || !replay_status.reward_model_version_ids.is_empty())
+                    && (!contract.reward_verifier.require_verifier_model
+                        || !replay_status.verifier_model_version_ids.is_empty())
+                    && (!contract
+                        .reward_verifier
+                        .require_uniform_reward_model_version
+                        || replay_status.reward_model_version_ids.len() <= 1)
+                    && (!contract
+                        .reward_verifier
+                        .require_uniform_verifier_model_version
+                        || replay_status.verifier_model_version_ids.len() <= 1)
+                {
+                    shared::GateStatus::Passing
+                } else if replay_status.replay_trace_count == 0 {
+                    shared::GateStatus::Blocked
+                } else {
+                    shared::GateStatus::Failing
+                },
+                detail:
+                    "reward and verifier model provenance must stay uniform across captured traces"
+                        .to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::TransportCapacity,
+                status: if contract
+                    .transport
+                    .required_traffic_classes
+                    .iter()
+                    .all(|class| required_class_set.contains(class))
+                {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Failing
+                },
+                detail:
+                    "network transport policy must explicitly provision all required traffic classes"
+                        .to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::SandboxPolicy,
+                status: if role_coverage.iter().all(|coverage| {
+                    coverage.online_workers > 0
+                        && coverage.trusted_workers >= coverage.online_workers
+                        && coverage.attested_workers >= coverage.online_workers
+                        && (!contract.sandbox.require_role_authorization
+                            || coverage.authorized_workers >= coverage.online_workers)
+                }) && (!contract.sandbox.require_audit_trail || !audits.is_empty())
+                {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Failing
+                },
+                detail:
+                    "online workers must satisfy attestation, trust-tier, authorization, and audit requirements"
+                        .to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::TrustCoverage,
+                status: if role_coverage
+                    .iter()
+                    .all(|coverage| coverage.trusted_workers > 0)
+                {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Blocked
+                },
+                detail: "every required role needs at least one trusted worker".to_string(),
+            },
+            AgenticGateResult {
+                gate: AgenticGateKind::VerificationCoverage,
+                status: if scenario_matrix.scenarios.iter().any(|scenario| {
+                    scenario.workload_kind == workload_kind
+                        && contract
+                            .verification
+                            .required_gates
+                            .iter()
+                            .all(|gate| scenario.required_gates.contains(gate))
+                }) && release_policy.requirements.iter().any(|requirement| {
+                    requirement.applies_to.contains(&workload_kind)
+                        && contract
+                            .verification
+                            .required_gates
+                            .contains(&requirement.gate)
+                }) {
+                    shared::GateStatus::Passing
+                } else {
+                    shared::GateStatus::Failing
+                },
+                detail:
+                    "canonical scenarios and release policy must cover the workload's required gates"
+                        .to_string(),
+            },
+        ];
+
+        Ok(AgenticTrainingStatusResponse {
+            success: true,
+            job_id: job_id.to_string(),
+            network_id,
+            workload_kind,
+            contract_version: contract.contract_version,
+            required_roles: if required_roles.is_empty() {
+                contract.required_roles
+            } else {
+                required_roles
+            },
+            role_coverage,
+            replay_status,
+            gate_results,
+            observed_at: now()?,
+        })
+    }
+
     fn validate_submit_request(&self, request: &SubmitWorkRequest) -> Result<()> {
         if request.required_roles.is_empty() {
             return Err(ControlPlaneError::rejected(
                 "missing_required_roles",
                 "job submission requires explicit required roles",
             ));
+        }
+        let canonical_family = RuntimeFamily::for_workload(request.workload_kind);
+        if request.runtime_family != canonical_family {
+            return Err(ControlPlaneError::rejected(
+                "runtime_family_mismatch",
+                format!(
+                    "{:?} must run on runtime family {:?}, got {:?}",
+                    request.workload_kind, canonical_family, request.runtime_family
+                ),
+            ));
+        }
+        validate_single_production_path(
+            request.workload_kind,
+            request.runtime_mode,
+            request.ownership_mode,
+            request.trainer_backend,
+        )
+        .map_err(|violation| ControlPlaneError::rejected(violation.code, violation.message))?;
+
+        let policy = canonical_workload_support_policy(request.workload_kind);
+        for role in &policy.required_roles {
+            if !request.required_roles.contains(role) {
+                return Err(ControlPlaneError::rejected(
+                    "missing_canonical_role",
+                    format!(
+                        "{:?} requires role {:?} to be declared at submission",
+                        request.workload_kind, role
+                    ),
+                ));
+            }
+        }
+        for role in &request.required_roles {
+            if !policy.required_roles.contains(role) && !policy.optional_roles.contains(role) {
+                return Err(ControlPlaneError::rejected(
+                    "unsupported_role_for_workload",
+                    format!(
+                        "role {:?} is not part of the {:?} workload contract",
+                        role, request.workload_kind
+                    ),
+                ));
+            }
         }
         match request.workload_kind {
             WorkloadKind::Sft
@@ -2253,11 +2594,15 @@ impl ControlPlane {
                     ));
                 }
             }
-            WorkloadKind::Dpo
-            | WorkloadKind::Orpo
-            | WorkloadKind::OnlineDpo
-            | WorkloadKind::RlLearn
-            | WorkloadKind::AsyncTrain => {
+            WorkloadKind::Dpo | WorkloadKind::Orpo | WorkloadKind::Kto => {
+                if request.dataset_shard_ids.is_empty() && request.replay_trace_ids.is_empty() {
+                    return Err(ControlPlaneError::rejected(
+                        "preference_input_required",
+                        "preference workloads require dataset shards or replay traces",
+                    ));
+                }
+            }
+            WorkloadKind::OnlineDpo | WorkloadKind::RlLearn | WorkloadKind::AsyncTrain => {
                 if request.replay_trace_ids.is_empty() {
                     return Err(ControlPlaneError::rejected(
                         "replay_required",
@@ -3354,9 +3699,11 @@ impl ControlPlane {
                 actions: stale_work_actions_for(event.role, event.failure_kind),
                 lease_ids_to_clear: vec![format!("lease:{}", event.session_id)],
                 segment_ids_to_requeue: event.segment_id.clone().into_iter().collect(),
-                transfer_ids_to_abort: checkpoint_required
-                    .then(|| vec![format!("transfer:{}", event.session_id)])
-                    .unwrap_or_default(),
+                transfer_ids_to_abort: if checkpoint_required {
+                    vec![format!("transfer:{}", event.session_id)]
+                } else {
+                    Vec::new()
+                },
             },
             checkpoint_fallback: CheckpointFallbackPlan {
                 required: checkpoint_required,
@@ -4294,6 +4641,7 @@ impl ControlPlane {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn audit_security_denial_locked(
         &self,
         conn: &Connection,
@@ -4438,6 +4786,148 @@ impl ControlPlane {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+
+    fn device_role_inventory_locked(
+        &self,
+        conn: &Connection,
+        network_id: &str,
+    ) -> Result<Vec<DeviceRoleInventory>> {
+        let mut stmt = conn.prepare(
+            "SELECT device_id, status, supported_roles_json
+             FROM devices WHERE network_id = ?1",
+        )?;
+        let rows = stmt.query_map([network_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                parse_json_column::<Vec<RoleKind>>(row.get(2)?)?,
+            ))
+        })?;
+
+        let mut inventory = Vec::new();
+        for row in rows {
+            let (device_id, status, roles) = row?;
+            inventory.push(DeviceRoleInventory {
+                status,
+                roles,
+                trust: self.worker_trust_profile_locked(conn, &device_id)?,
+            });
+        }
+        Ok(inventory)
+    }
+
+    fn replay_traces_for_job_locked(
+        &self,
+        conn: &Connection,
+        job_id: &str,
+    ) -> Result<Vec<ReplayTrace>> {
+        let mut stmt = conn.prepare(
+            "SELECT replay_trace_id, job_id, rollout_session_id, actor_model_version_id,
+                    reference_model_version_id, reward_model_version_id, verifier_model_version_id,
+                    rollout_engine_id, rollout_backend, rollout_backend_version, precision_recipe,
+                    determinism_mode, max_logprob_drift_micros, parity_mitigation,
+                    routing_provenance_json, routing_artifact_id, sample_count, token_count,
+                    storage_uri, content_hash, created_at
+             FROM replay_traces WHERE job_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([job_id], |row| {
+            Ok(ReplayTrace {
+                replay_trace_id: row.get(0)?,
+                job_id: row.get(1)?,
+                rollout_session_id: row.get(2)?,
+                actor_model_version_id: row.get(3)?,
+                reference_model_version_id: row.get(4)?,
+                reward_model_version_id: row.get(5)?,
+                verifier_model_version_id: row.get(6)?,
+                rollout_engine_id: row.get(7)?,
+                rollout_backend: row.get(8)?,
+                rollout_backend_version: row.get(9)?,
+                precision_recipe: row.get(10)?,
+                determinism_mode: parse_json_column(row.get(11)?)?,
+                max_logprob_drift_micros: row.get::<_, i64>(12)? as u64,
+                parity_mitigation: parse_json_column(row.get(13)?)?,
+                routing_provenance: parse_json_column(row.get(14)?)?,
+                sample_count: row.get::<_, i64>(16)? as u64,
+                token_count: row.get::<_, i64>(17)? as u64,
+                storage_uri: row.get(18)?,
+                content_hash: row.get(19)?,
+                created_at: row.get(20)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn replay_trace_ingestions_for_job_locked(
+        &self,
+        conn: &Connection,
+        job_id: &str,
+    ) -> Result<Vec<ReplayTraceIngestionRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT ingestion_id, replay_trace_id, job_id, state, integrity_status,
+                    sample_count, token_count, actor_model_version_id, reference_model_version_id,
+                    reward_model_version_id, content_hash, storage_uri, indexed_at, created_at,
+                    updated_at
+             FROM replay_trace_ingestions
+             WHERE job_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([job_id], |row| {
+            Ok(ReplayTraceIngestionRecord {
+                ingestion_id: row.get(0)?,
+                replay_trace_id: row.get(1)?,
+                job_id: row.get(2)?,
+                state: parse_json_column(row.get(3)?)?,
+                integrity_status: parse_json_column(row.get(4)?)?,
+                sample_count: row.get::<_, i64>(5)? as u64,
+                token_count: row.get::<_, i64>(6)? as u64,
+                actor_model_version_id: row.get(7)?,
+                reference_model_version_id: row.get(8)?,
+                reward_model_version_id: row.get(9)?,
+                content_hash: row.get(10)?,
+                storage_uri: row.get(11)?,
+                indexed_at: row.get(12)?,
+                created_at: row.get(13)?,
+                updated_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn replay_trace_indexes_for_job_locked(
+        &self,
+        conn: &Connection,
+        job_id: &str,
+    ) -> Result<Vec<ReplayTraceIndexRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT index_id, replay_trace_id, job_id, state, integrity_status,
+                    actor_model_version_id, reference_model_version_id, reward_model_version_id,
+                    sample_count, token_count, content_hash, dedup_key, created_at
+             FROM replay_trace_indexes
+             WHERE job_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([job_id], |row| {
+            Ok(ReplayTraceIndexRecord {
+                index_id: row.get(0)?,
+                replay_trace_id: row.get(1)?,
+                job_id: row.get(2)?,
+                state: parse_json_column(row.get(3)?)?,
+                integrity_status: parse_json_column(row.get(4)?)?,
+                actor_model_version_id: row.get(5)?,
+                reference_model_version_id: row.get(6)?,
+                reward_model_version_id: row.get(7)?,
+                sample_count: row.get::<_, i64>(8)? as u64,
+                token_count: row.get::<_, i64>(9)? as u64,
+                content_hash: row.get(10)?,
+                dedup_key: row.get(11)?,
+                created_at: row.get(12)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
 }
 
 struct EventSeed<'a> {
@@ -4448,6 +4938,12 @@ struct EventSeed<'a> {
     role: Option<RoleKind>,
     event_kind: &'a str,
     detail: &'a str,
+}
+
+struct DeviceRoleInventory {
+    status: String,
+    roles: Vec<RoleKind>,
+    trust: Option<WorkerTrustRecord>,
 }
 
 struct CheckpointContext {
@@ -4480,6 +4976,29 @@ fn parse_json_column_opt<T: serde::de::DeserializeOwned>(
     payload: Option<String>,
 ) -> rusqlite::Result<Option<T>> {
     payload.map(parse_json_column).transpose()
+}
+
+fn network_transport_classes_locked(
+    conn: &Connection,
+    network_id: &str,
+) -> Result<std::collections::BTreeSet<TransportTrafficClass>> {
+    let transport_policy = conn.query_row(
+        "SELECT transport_policy_json FROM networks WHERE network_id = ?1",
+        [network_id],
+        |row| parse_json_column::<shared::TransportPolicy>(row.get(0)?),
+    )?;
+    Ok(transport_policy
+        .classes
+        .into_iter()
+        .map(|class| class.traffic_class)
+        .collect())
+}
+
+fn unique_sorted_strings(values: Vec<String>) -> Vec<String> {
+    let mut values = values;
+    values.sort();
+    values.dedup();
+    values
 }
 
 fn enum_json<T: serde::Serialize>(value: T) -> serde_json::Result<String> {
@@ -4536,14 +5055,14 @@ fn capability_for_action(action: SensitiveActionKind) -> SecurityCapability {
 }
 
 fn access_mode_allows(policy_mode: &str, requested_mode: ArtifactAccessMode) -> bool {
-    match (policy_mode, requested_mode) {
-        ("read", ArtifactAccessMode::Read) => true,
-        ("write", ArtifactAccessMode::Write) => true,
-        ("read_write", ArtifactAccessMode::Read) => true,
-        ("read_write", ArtifactAccessMode::Write) => true,
-        ("admin", _) => true,
-        _ => false,
-    }
+    matches!(
+        (policy_mode, requested_mode),
+        ("read", ArtifactAccessMode::Read)
+            | ("write", ArtifactAccessMode::Write)
+            | ("read_write", ArtifactAccessMode::Read)
+            | ("read_write", ArtifactAccessMode::Write)
+            | ("admin", _)
+    )
 }
 
 fn parse_recovery_state(value: String) -> rusqlite::Result<RecoveryState> {

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::{ExecutionPlan, RoleKind, WorkSegment, WorkloadKind};
+use crate::architecture::{ExternalTrainerBackend, RuntimeFamily, RuntimeOwnershipMode};
+use crate::runtime::{ExecutionPlan, RoleKind, RuntimeMode, WorkSegment, WorkloadKind};
 use crate::status::{WorkLeaseStatus, WorkSchedulerQueueState, WorkSessionMetadata};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -9,6 +10,10 @@ pub struct SubmitWorkRequest {
     pub device_id: String,
     pub network_id: String,
     pub workload_kind: WorkloadKind,
+    pub runtime_family: RuntimeFamily,
+    pub runtime_mode: RuntimeMode,
+    pub ownership_mode: RuntimeOwnershipMode,
+    pub trainer_backend: ExternalTrainerBackend,
     pub model_version_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_version_id: Option<String>,

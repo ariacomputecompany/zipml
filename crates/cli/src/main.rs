@@ -4,16 +4,19 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use cli::{
     build_ack_request, build_release_request, build_submit_request, load_json, render_checkpoints,
-    render_doctor, render_evals, render_job_status, render_networks, render_planner_status,
-    render_recovery, render_replays, render_role_assignment, render_role_health,
-    render_scheduler_status, render_topology, render_training_job, AckAssignmentMutation,
-    DoctorSnapshot, ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation,
-    RoleHealthSnapshot,
+    render_doctor, render_evals, render_event_history, render_job_scheduler_status,
+    render_job_status, render_networks, render_observability_manifest, render_planner_status,
+    render_recovery, render_release_readiness, render_replays, render_role_assignment,
+    render_role_health, render_scheduler_status, render_topology, render_training_job,
+    render_verification_runs, AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot,
+    ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
 };
 use shared::{
-    CheckpointRecord, EvaluationResult, ListNetworksResponse, NetworkSchedulerStatusResponse,
+    canonical_observability_manifest, canonical_release_readiness_policy,
+    canonical_scenario_matrix, evaluate_release_readiness, CheckpointRecord, EvaluationResult,
+    JobSchedulerStatusResponse, ListNetworksResponse, NetworkSchedulerStatusResponse,
     PlannerWorkloadResponse, ReplayTrace, RoleAssignment, SubmitWorkRequest, TopologyResponse,
-    TrainingJob, WorkJobStatusResponse,
+    TrainingJob, VerificationRunRecord, WorkJobStatusResponse, WorkloadKind,
 };
 
 #[derive(Parser)]
@@ -53,9 +56,30 @@ enum Command {
     Checkpoint(CheckpointCommand),
     Replay(ReplayCommand),
     Eval(EvalCommand),
+    Verify(VerifyCommand),
     Status(StatusCommand),
+    Inspect(InspectCommand),
     Doctor(DoctorCommand),
     Mutate(MutateCommand),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliWorkloadKind {
+    AdapterSft,
+    Dpo,
+    RlRollout,
+    RlLearn,
+}
+
+impl From<CliWorkloadKind> for WorkloadKind {
+    fn from(value: CliWorkloadKind) -> Self {
+        match value {
+            CliWorkloadKind::AdapterSft => Self::AdapterSft,
+            CliWorkloadKind::Dpo => Self::Dpo,
+            CliWorkloadKind::RlRollout => Self::RlRollout,
+            CliWorkloadKind::RlLearn => Self::RlLearn,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -138,6 +162,30 @@ enum EvalSubcommand {
 }
 
 #[derive(Parser)]
+struct VerifyCommand {
+    #[command(subcommand)]
+    command: VerifySubcommand,
+}
+
+#[derive(Subcommand)]
+enum VerifySubcommand {
+    Matrix,
+    Policy,
+    Runs {
+        input: PathBuf,
+    },
+    ReleaseGate {
+        input: PathBuf,
+        #[arg(long)]
+        workload: Option<CliWorkloadKind>,
+        #[arg(long, default_value = "cli-release-gate")]
+        report_id: String,
+        #[arg(long, default_value = "2026-07-02T00:00:00Z")]
+        generated_at: String,
+    },
+}
+
+#[derive(Parser)]
 struct StatusCommand {
     #[command(subcommand)]
     command: StatusSubcommand,
@@ -149,6 +197,33 @@ enum StatusSubcommand {
     Scheduler { input: PathBuf },
     RoleHealth { input: PathBuf },
     Recovery { input: PathBuf },
+}
+
+#[derive(Parser)]
+struct InspectCommand {
+    #[command(subcommand)]
+    command: InspectSubcommand,
+}
+
+#[derive(Subcommand)]
+enum InspectSubcommand {
+    Manifest,
+    Events {
+        input: PathBuf,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        device_id: Option<String>,
+        #[arg(long)]
+        event_kind: Option<String>,
+    },
+    Job {
+        input: PathBuf,
+    },
 }
 
 #[derive(Parser)]
@@ -243,6 +318,39 @@ fn run() -> Result<()> {
                 render_evals(&payload.into_items(), format)?
             }
         },
+        Command::Verify(command) => match command.command {
+            VerifySubcommand::Matrix => {
+                let payload = canonical_scenario_matrix();
+                cli::emit_json(&payload)?
+            }
+            VerifySubcommand::Policy => {
+                let payload = canonical_release_readiness_policy();
+                cli::emit_json(&payload)?
+            }
+            VerifySubcommand::Runs { input } => {
+                let payload: ItemList<VerificationRunRecord> = load_json(&input)?;
+                render_verification_runs(&payload.into_items(), format)?
+            }
+            VerifySubcommand::ReleaseGate {
+                input,
+                workload,
+                report_id,
+                generated_at,
+            } => {
+                let payload: ItemList<VerificationRunRecord> = load_json(&input)?;
+                let matrix = canonical_scenario_matrix();
+                let policy = canonical_release_readiness_policy();
+                let report = evaluate_release_readiness(
+                    &policy,
+                    &matrix,
+                    &payload.into_items(),
+                    workload.map(Into::into),
+                    report_id,
+                    generated_at,
+                );
+                render_release_readiness(&report, format)?
+            }
+        },
         Command::Status(command) => match command.command {
             StatusSubcommand::Planner { input } => {
                 let payload: PlannerWorkloadResponse = load_json(&input)?;
@@ -259,6 +367,45 @@ fn run() -> Result<()> {
             StatusSubcommand::Recovery { input } => {
                 let payload: RecoverySnapshot = load_json(&input)?;
                 render_recovery(&payload, format)?
+            }
+        },
+        Command::Inspect(command) => match command.command {
+            InspectSubcommand::Manifest => {
+                let payload = canonical_observability_manifest();
+                render_observability_manifest(&payload, format)?
+            }
+            InspectSubcommand::Events {
+                input,
+                limit,
+                job_id,
+                session_id,
+                device_id,
+                event_kind,
+            } => {
+                let payload: ItemList<EventHistoryItemSnapshot> = load_json(&input)?;
+                let mut events = payload.into_items();
+                if let Some(job_id) = job_id.as_deref() {
+                    events.retain(|event| event.job_id.as_deref() == Some(job_id));
+                }
+                if let Some(session_id) = session_id.as_deref() {
+                    events.retain(|event| event.session_id.as_deref() == Some(session_id));
+                }
+                if let Some(device_id) = device_id.as_deref() {
+                    events.retain(|event| event.device_id.as_deref() == Some(device_id));
+                }
+                if let Some(event_kind) = event_kind.as_deref() {
+                    events.retain(|event| event.event_kind == event_kind);
+                }
+                if let Some(limit) = limit {
+                    if events.len() > limit {
+                        events = events[events.len() - limit..].to_vec();
+                    }
+                }
+                render_event_history(&events, format)?
+            }
+            InspectSubcommand::Job { input } => {
+                let payload: JobSchedulerStatusResponse = load_json(&input)?;
+                render_job_scheduler_status(&payload, format)?
             }
         },
         Command::Doctor(command) => {

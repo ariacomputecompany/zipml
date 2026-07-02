@@ -473,6 +473,16 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
             .sample_count,
         5
     );
+    let trace = resumed.trace_envelope.as_ref().expect("trace envelope");
+    assert_eq!(trace.rollout_backend, "zipml-native-rollout");
+    assert!(trace
+        .samples
+        .iter()
+        .all(|sample| sample.policy_logprob_micros.is_some()));
+    assert!(trace
+        .samples
+        .iter()
+        .all(|sample| sample.completion_text.contains("native-rollout")));
 
     let final_status = actor.rollout_engine_status();
     assert_eq!(final_status.paused_request_count, 1);
@@ -1895,6 +1905,32 @@ fn rollout_runtime_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRe
             network_id: "net-1".to_string(),
             resource_kind: "update_group".to_string(),
             resource_id: "group-weights-13b".to_string(),
+            access_mode: "admin".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-group-weights-37b-admin"),
+            network_id: "net-1".to_string(),
+            resource_kind: "update_group".to_string(),
+            resource_id: "group-weights-37b".to_string(),
+            access_mode: "admin".to_string(),
+            allowed_roles: vec!["actor".to_string()],
+            allowed_device_ids: vec![actor_device_id.to_string()],
+            allowed_job_ids: Vec::new(),
+            require_same_network: true,
+            require_trusted_worker: true,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        ArtifactAccessPolicyRecord {
+            policy_id: format!("{actor_device_id}-group-weights-51b-admin"),
+            network_id: "net-1".to_string(),
+            resource_kind: "update_group".to_string(),
+            resource_id: "group-weights-51b".to_string(),
             access_mode: "admin".to_string(),
             allowed_roles: vec!["actor".to_string()],
             allowed_device_ids: vec![actor_device_id.to_string()],

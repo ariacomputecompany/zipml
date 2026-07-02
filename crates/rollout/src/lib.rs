@@ -9,8 +9,8 @@ use shared::{
     FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode, RewardAttachment, RoleKind,
     RolloutEngineMemoryRegionStatus, RolloutEngineStatus, RolloutMemoryRegion,
     RolloutParityMeasurement, RolloutPrompt, RolloutRecoveryPoint, RolloutRefitStepKind,
-    RolloutRefitStepPublication, RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry,
-    RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
+    RolloutRefitStepPublication, RolloutRoutingProvenance, RolloutSampleTrace, RolloutShardSpec,
+    RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
     RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot,
     SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment,
     WorkloadKind,
@@ -370,6 +370,222 @@ pub trait ParityProbeClient {
     ) -> Result<(Vec<RolloutParityMeasurement>, u64), RolloutError>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationBackendBinding {
+    pub binding_id: String,
+    pub tokenizer_id: String,
+    pub runtime_family: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedPrompt {
+    pub prompt_id: String,
+    pub completion_text: String,
+    pub output_token_count: u32,
+    pub policy_logprob_micros: i64,
+    pub reference_logprob_micros: Option<i64>,
+    pub route_instability_event: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedBatch {
+    pub prompts: Vec<GeneratedPrompt>,
+    pub actor_compute_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightRefreshResult {
+    pub backend_version: String,
+    pub refreshed_weight_label: String,
+    pub routing_cache_resident: bool,
+}
+
+pub trait RolloutGenerationBackend {
+    fn backend_name(&self) -> &'static str;
+
+    fn backend_version(&self) -> &'static str;
+
+    fn bind_runtime(
+        &mut self,
+        identity: &RolloutRuntimeIdentity,
+        config: &ActorRuntimeConfig,
+    ) -> GenerationBackendBinding;
+
+    fn activate_policy(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        publication: &PolicyPublication,
+        routing: &RolloutRoutingProvenance,
+    );
+
+    fn refresh_weights(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        request: &RolloutWeightRefitRequest,
+    ) -> WeightRefreshResult;
+
+    fn plan_batch_size(
+        &self,
+        binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+        batch_policy: &BatchExecutionPolicy,
+    ) -> usize;
+
+    fn generate_batch(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<GeneratedBatch, RolloutError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeRolloutBackend {
+    tokenizer_namespace: String,
+    runtime_family: String,
+    active_weight_version_label: Option<String>,
+}
+
+impl Default for NativeRolloutBackend {
+    fn default() -> Self {
+        Self {
+            tokenizer_namespace: "zipml-native".to_string(),
+            runtime_family: "native-rollout".to_string(),
+            active_weight_version_label: None,
+        }
+    }
+}
+
+impl RolloutGenerationBackend for NativeRolloutBackend {
+    fn backend_name(&self) -> &'static str {
+        "zipml-native-rollout"
+    }
+
+    fn backend_version(&self) -> &'static str {
+        "0.2.0"
+    }
+
+    fn bind_runtime(
+        &mut self,
+        identity: &RolloutRuntimeIdentity,
+        config: &ActorRuntimeConfig,
+    ) -> GenerationBackendBinding {
+        GenerationBackendBinding {
+            binding_id: format!("binding-{}", identity.actor_device_id),
+            tokenizer_id: format!(
+                "{}:{}:{}",
+                self.tokenizer_namespace, identity.workload_kind as u8, config.actor_mode as u8
+            ),
+            runtime_family: self.runtime_family.clone(),
+        }
+    }
+
+    fn activate_policy(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        publication: &PolicyPublication,
+        _routing: &RolloutRoutingProvenance,
+    ) {
+        self.active_weight_version_label = publication.weight_version_label.clone();
+    }
+
+    fn refresh_weights(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        request: &RolloutWeightRefitRequest,
+    ) -> WeightRefreshResult {
+        self.active_weight_version_label = Some(request.target_weight_version_label.clone());
+        WeightRefreshResult {
+            backend_version: self.backend_version().to_string(),
+            refreshed_weight_label: request.target_weight_version_label.clone(),
+            routing_cache_resident: matches!(
+                request.source,
+                RolloutWeightRefitSource::FromDistributed { .. }
+            ),
+        }
+    }
+
+    fn plan_batch_size(
+        &self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+        batch_policy: &BatchExecutionPolicy,
+    ) -> usize {
+        match shard.routing_provenance.expert_count {
+            Some(expert_count) if expert_count > 1 => {
+                let routing_width = expert_count as usize;
+                let target = if prompts.len() >= routing_width * 2 {
+                    batch_policy.max_batch_size.min(routing_width * 2)
+                } else {
+                    prompts.len().min(batch_policy.max_batch_size)
+                };
+                target.max(1)
+            }
+            _ => prompts.len().min(batch_policy.max_batch_size).max(1),
+        }
+    }
+
+    fn generate_batch(
+        &mut self,
+        binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<GeneratedBatch, RolloutError> {
+        let generated_prompts = prompts
+            .iter()
+            .enumerate()
+            .map(|(index, prompt)| {
+                let output_token_count = prompt.max_output_tokens;
+                let base_logprob =
+                    -((prompt.input_token_count as i64 * 137) + (output_token_count as i64 * 97));
+                let route_bias = shard
+                    .routing_provenance
+                    .expert_count
+                    .map(|count| count as i64 * 11)
+                    .unwrap_or(0);
+                let policy_logprob_micros = base_logprob - route_bias - index as i64;
+                let reference_logprob_micros = shard
+                    .reference_model_version_id
+                    .as_ref()
+                    .map(|_| policy_logprob_micros - 23);
+                let route_instability_event = shard
+                    .routing_provenance
+                    .expert_count
+                    .map(|count| count > 1 && index + 1 == prompts.len() && prompts.len() % 2 == 1)
+                    .unwrap_or(false);
+                GeneratedPrompt {
+                    prompt_id: prompt.prompt_id.clone(),
+                    completion_text: format!(
+                        "[{}:{}] {} => {} tokens @policy {}",
+                        binding.runtime_family,
+                        binding.tokenizer_id,
+                        prompt.prompt_text,
+                        output_token_count,
+                        shard.policy.policy_sequence
+                    ),
+                    output_token_count,
+                    policy_logprob_micros,
+                    reference_logprob_micros,
+                    route_instability_event,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let token_count: u64 = prompts
+            .iter()
+            .map(|prompt| u64::from(prompt.input_token_count + prompt.max_output_tokens))
+            .sum();
+        let routing_penalty_ms = u64::from(shard.routing_provenance.expert_count.unwrap_or(1));
+
+        Ok(GeneratedBatch {
+            prompts: generated_prompts,
+            actor_compute_ms: ceil_div(token_count * 1_000, 1_500) + routing_penalty_ms,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionControl {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,6 +638,8 @@ pub struct ActorRuntime {
     config: ActorRuntimeConfig,
     identity: RolloutRuntimeIdentity,
     security: RolloutRuntimeSecurity,
+    backend: Box<dyn RolloutGenerationBackend>,
+    backend_binding: GenerationBackendBinding,
     lifecycle_state: ActorLifecycleState,
     active_policy: Option<PolicyPublication>,
     paused_recovery_points: BTreeMap<String, RolloutRecoveryPoint>,
@@ -455,10 +673,27 @@ impl ActorRuntime {
         identity: RolloutRuntimeIdentity,
         security: RolloutRuntimeSecurity,
     ) -> Self {
+        Self::with_backend(
+            config,
+            identity,
+            security,
+            Box::<NativeRolloutBackend>::default(),
+        )
+    }
+
+    pub fn with_backend(
+        config: ActorRuntimeConfig,
+        identity: RolloutRuntimeIdentity,
+        security: RolloutRuntimeSecurity,
+        mut backend: Box<dyn RolloutGenerationBackend>,
+    ) -> Self {
+        let backend_binding = backend.bind_runtime(&identity, &config);
         Self {
             config,
             identity,
             security,
+            backend,
+            backend_binding,
             lifecycle_state: ActorLifecycleState::Registering,
             active_policy: None,
             paused_recovery_points: BTreeMap::new(),
@@ -476,6 +711,11 @@ impl ActorRuntime {
 
     pub fn activate_policy(&mut self, publication: PolicyPublication) {
         self.lifecycle_state = ActorLifecycleState::ActivatingPolicy;
+        self.backend.activate_policy(
+            &self.backend_binding,
+            &publication,
+            &RolloutRoutingProvenance::default(),
+        );
         self.active_policy = Some(publication);
         self.memory_regions = default_memory_regions();
         self.set_memory_region_resident(RolloutMemoryRegion::Weights, true);
@@ -633,8 +873,8 @@ impl ActorRuntime {
             .unwrap_or((None, shared::RolloutDeterminismMode::Deterministic));
         RolloutEngineStatus {
             engine_id: self.identity.actor_device_id.clone(),
-            backend: "zipml-native-rollout".to_string(),
-            backend_version: "0.1.0".to_string(),
+            backend: self.backend.backend_name().to_string(),
+            backend_version: self.backend.backend_version().to_string(),
             active_weight_version_label,
             determinism_mode,
             paused_request_count: self.total_paused_requests,
@@ -800,9 +1040,14 @@ impl ActorRuntime {
             );
         }
 
+        let refresh = self.backend.refresh_weights(&self.backend_binding, request);
         self.set_memory_region_resident(RolloutMemoryRegion::Weights, true);
+        self.set_memory_region_resident(
+            RolloutMemoryRegion::RoutingCache,
+            refresh.routing_cache_resident,
+        );
         if let Some(active_policy) = self.active_policy.as_mut() {
-            active_policy.weight_version_label = Some(request.target_weight_version_label.clone());
+            active_policy.weight_version_label = Some(refresh.refreshed_weight_label.clone());
         }
         self.publish_refit_step(
             &mut publications,
@@ -978,6 +1223,7 @@ impl ActorRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_shard(
         &mut self,
         shard: &RolloutShardSpec,
@@ -1020,6 +1266,7 @@ impl ActorRuntime {
         let mut slow_verifier_batches = 0_u32;
         let mut parity_drift_rejections = 0_u32;
         let mut max_observed_logprob_drift_micros = 0_u64;
+        let mut route_instability_events = 0_u32;
         let mut samples = recovery_point
             .map(|point| point.completed_samples.clone())
             .unwrap_or_default();
@@ -1036,7 +1283,9 @@ impl ActorRuntime {
         let max_batches = execution_control.max_batches.unwrap_or(usize::MAX);
 
         while !prompts.is_empty() && (batch_count as usize) < max_batches {
-            let take = prompts.len().min(batch_policy.max_batch_size);
+            let take =
+                self.backend
+                    .plan_batch_size(&self.backend_binding, shard, &prompts, batch_policy);
             let batch: Vec<RolloutPrompt> = prompts.drain(..take).collect();
             batch_count += 1;
 
@@ -1045,11 +1294,19 @@ impl ActorRuntime {
                 .map(|prompt| u64::from(prompt.input_token_count + prompt.max_output_tokens))
                 .sum();
             token_count += batch_tokens;
+            let generated_batch =
+                self.backend
+                    .generate_batch(&self.backend_binding, shard, &batch)?;
             actor_compute_ms += self.config.fixed_overhead_ms_per_batch
-                + ceil_div(
+                + generated_batch.actor_compute_ms.max(ceil_div(
                     batch_tokens * 1_000,
                     u64::from(self.config.tokens_per_second),
-                );
+                ));
+            let generated_by_prompt: BTreeMap<_, _> = generated_batch
+                .prompts
+                .into_iter()
+                .map(|generated| (generated.prompt_id.clone(), generated))
+                .collect();
 
             let reward_results = if let Some(reward_model) = reward_model {
                 let (results, latency_ms) = reward_model.score_batch(shard, &batch)?;
@@ -1189,18 +1446,22 @@ impl ActorRuntime {
                     None
                 };
 
+                let generated = generated_by_prompt
+                    .get(&prompt.prompt_id)
+                    .expect("generated result should exist for every prompt");
+                route_instability_events += u32::from(generated.route_instability_event);
+
                 samples.push(RolloutSampleTrace {
                     prompt_id: prompt.prompt_id.clone(),
                     input_token_count: prompt.input_token_count,
-                    output_token_count: prompt.max_output_tokens,
-                    total_token_count: prompt.input_token_count + prompt.max_output_tokens,
-                    completion_text: format!(
-                        "policy:{} prompt:{} output:{}",
-                        shard.policy.policy_sequence, prompt.prompt_id, prompt.max_output_tokens
-                    ),
+                    output_token_count: generated.output_token_count,
+                    total_token_count: prompt.input_token_count + generated.output_token_count,
+                    completion_text: generated.completion_text.clone(),
                     actor_model_version_id: shard.policy.model_version_id.clone(),
                     policy_sequence: shard.policy.policy_sequence,
                     reference_model_version_id: shard.reference_model_version_id.clone(),
+                    policy_logprob_micros: Some(generated.policy_logprob_micros),
+                    reference_logprob_micros: generated.reference_logprob_micros,
                     reward,
                     verifier,
                     observed_logprob_drift_micros: Some(observed_logprob_drift_micros),
@@ -1233,7 +1494,7 @@ impl ActorRuntime {
             ),
             resumed_requests,
             recycled_trajectories,
-            route_instability_events: 0,
+            route_instability_events,
             refit_propagation_lag_ms: 0,
             max_observed_logprob_drift_micros,
         };
@@ -1287,6 +1548,8 @@ impl ActorRuntime {
         self.lifecycle_state = ActorLifecycleState::EmittingTrace;
         let trace_envelope = build_trace_envelope(
             &self.config.actor_device_id,
+            self.backend.backend_name(),
+            self.backend.backend_version(),
             shard,
             samples,
             token_count,
@@ -1339,6 +1602,7 @@ impl ActorRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_refit_step(
         &mut self,
         publications: &mut Vec<RolloutRefitStepPublication>,
@@ -1737,6 +2001,8 @@ pub struct FailoverAssignment<'a> {
 
 fn build_trace_envelope(
     actor_device_id: &str,
+    rollout_backend: &str,
+    rollout_backend_version: &str,
     shard: &RolloutShardSpec,
     samples: Vec<RolloutSampleTrace>,
     token_count: u64,
@@ -1759,8 +2025,8 @@ fn build_trace_envelope(
         reward_model_version_id: shard.reward_model_version_id.clone(),
         verifier_model_version_id: shard.verifier_model_version_id.clone(),
         rollout_engine_id: actor_device_id.to_string(),
-        rollout_backend: "zipml-native-rollout".to_string(),
-        rollout_backend_version: env!("CARGO_PKG_VERSION").to_string(),
+        rollout_backend: rollout_backend.to_string(),
+        rollout_backend_version: rollout_backend_version.to_string(),
         precision_recipe: shard.parity_policy.precision_recipe.clone(),
         determinism_mode: shard.parity_policy.determinism_mode,
         max_logprob_drift_micros: shard.parity_policy.max_logprob_drift_micros,

@@ -735,6 +735,44 @@ pub fn canonical_observability_manifest() -> ObservabilityCoverageManifest {
     }
 }
 
+fn metric(
+    name: &str,
+    summary: &str,
+    kind: MetricKind,
+    unit: MetricUnit,
+    scopes: &[TelemetryScope],
+    labels: &[&str],
+    alert_hint: Option<&str>,
+) -> MetricDefinition {
+    MetricDefinition {
+        name: name.to_string(),
+        summary: summary.to_string(),
+        kind,
+        unit,
+        scopes: scopes.to_vec(),
+        labels: labels.iter().map(|label| label.to_string()).collect(),
+        alert_hint: alert_hint.map(|hint| hint.to_string()),
+    }
+}
+
+fn coverage_requirement(
+    surface: &str,
+    required_metrics: &[&str],
+    required_event_names: &[&str],
+) -> TelemetryCoverageRequirement {
+    TelemetryCoverageRequirement {
+        surface: surface.to_string(),
+        required_metrics: required_metrics
+            .iter()
+            .map(|metric| metric.to_string())
+            .collect(),
+        required_event_names: required_event_names
+            .iter()
+            .map(|event| event.to_string())
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,43 +840,5 @@ mod tests {
         assert_eq!(snapshot.dropped_payload_count, 3);
         assert_eq!(snapshot.throttled_payload_count, 1);
         assert_eq!(snapshot.bytes_in_flight, 11_000);
-    }
-}
-
-fn metric(
-    name: &str,
-    summary: &str,
-    kind: MetricKind,
-    unit: MetricUnit,
-    scopes: &[TelemetryScope],
-    labels: &[&str],
-    alert_hint: Option<&str>,
-) -> MetricDefinition {
-    MetricDefinition {
-        name: name.to_string(),
-        summary: summary.to_string(),
-        kind,
-        unit,
-        scopes: scopes.to_vec(),
-        labels: labels.iter().map(|label| label.to_string()).collect(),
-        alert_hint: alert_hint.map(|hint| hint.to_string()),
-    }
-}
-
-fn coverage_requirement(
-    surface: &str,
-    required_metrics: &[&str],
-    required_event_names: &[&str],
-) -> TelemetryCoverageRequirement {
-    TelemetryCoverageRequirement {
-        surface: surface.to_string(),
-        required_metrics: required_metrics
-            .iter()
-            .map(|metric| metric.to_string())
-            .collect(),
-        required_event_names: required_event_names
-            .iter()
-            .map(|event| event.to_string())
-            .collect(),
     }
 }

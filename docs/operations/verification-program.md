@@ -40,6 +40,12 @@ Each scenario carries:
 - performance and soak budgets where applicable
 - required readiness gates
 
+Release-gate evaluation is computed from concrete verification run records via:
+
+```bash
+cargo run -p cli -- --format json verify release-gate --workload adapter-sft tests/fixtures/release_gate_runs.json
+```
+
 ## Fozzy Commands
 
 Project admission:
@@ -116,7 +122,7 @@ Release-gate validation:
 ```bash
 fozzy test tests/release-gates.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
 ```
-- release-gate scenario validation
+- release-gate scenario validation through the CLI evaluator
 
 If `fozzy` is missing from the runner, the workflow fails immediately. That is
  deliberate: production readiness cannot silently downgrade to a narrower test

@@ -481,6 +481,7 @@ fn validate_workload_inputs(request: &PlannerWorkloadRequest) -> Result<(), Plan
         | WorkloadKind::AdapterSft
         | WorkloadKind::Dpo
         | WorkloadKind::Orpo
+        | WorkloadKind::Kto
         | WorkloadKind::OnlineDpo
         | WorkloadKind::RewardModel
         | WorkloadKind::SyncTrain
@@ -608,7 +609,7 @@ fn canonical_roles(request: &PlannerWorkloadRequest) -> Vec<RoleKind> {
                 RoleKind::CheckpointStore,
             ]
         }
-        WorkloadKind::Dpo | WorkloadKind::Orpo => vec![
+        WorkloadKind::Dpo | WorkloadKind::Orpo | WorkloadKind::Kto => vec![
             RoleKind::Learner,
             RoleKind::ReferenceModel,
             RoleKind::DatasetCache,
@@ -686,7 +687,7 @@ impl DeviceInventory {
         }
 
         for devices in by_class.values_mut() {
-            devices.sort_by(|left, right| device_sort_key(right).cmp(&device_sort_key(left)));
+            devices.sort_by_key(|device| std::cmp::Reverse(device_sort_key(device)));
         }
 
         Ok(Self { by_class })
@@ -1492,9 +1493,10 @@ fn device_supports_role_for_workload(
             WorkloadKind::Sft | WorkloadKind::AdapterSft | WorkloadKind::RewardModel => {
                 contract.supports_adapter_sft
             }
-            WorkloadKind::Dpo | WorkloadKind::Orpo | WorkloadKind::OnlineDpo => {
-                contract.supports_preference_optimization
-            }
+            WorkloadKind::Dpo
+            | WorkloadKind::Orpo
+            | WorkloadKind::Kto
+            | WorkloadKind::OnlineDpo => contract.supports_preference_optimization,
             WorkloadKind::RlLearn | WorkloadKind::AsyncTrain => contract.supports_learner_roles(),
             WorkloadKind::SyncTrain => {
                 contract.supports_learner_roles()

@@ -244,6 +244,12 @@ impl BackendContractDescriptor {
                 supports_low_vram_mode: self.supports_low_vram_workload(WorkloadKind::Orpo),
             },
             ProviderWorkloadCapability {
+                workload_kind: WorkloadKind::Kto,
+                supported_roles: self.supported_roles_for_workload(WorkloadKind::Kto),
+                default_precision: self.default_precision_for_workload(WorkloadKind::Kto),
+                supports_low_vram_mode: self.supports_low_vram_workload(WorkloadKind::Kto),
+            },
+            ProviderWorkloadCapability {
                 workload_kind: WorkloadKind::OnlineDpo,
                 supported_roles: self.supported_roles_for_workload(WorkloadKind::OnlineDpo),
                 default_precision: self.default_precision_for_workload(WorkloadKind::OnlineDpo),
@@ -320,7 +326,7 @@ impl BackendContractDescriptor {
                     support_roles
                 }
             }
-            WorkloadKind::Dpo | WorkloadKind::Orpo => {
+            WorkloadKind::Dpo | WorkloadKind::Orpo | WorkloadKind::Kto => {
                 if self.supports_preference_optimization {
                     let mut roles = support_roles;
                     roles.extend([
@@ -453,7 +459,10 @@ impl BackendContractDescriptor {
                     !role_is_serving
                         || matches!(
                             workload_kind,
-                            WorkloadKind::AdapterSft | WorkloadKind::Dpo | WorkloadKind::Orpo
+                            WorkloadKind::AdapterSft
+                                | WorkloadKind::Dpo
+                                | WorkloadKind::Orpo
+                                | WorkloadKind::Kto
                         )
                 }
                 PrecisionMode::Tf32 => false,
@@ -520,6 +529,7 @@ fn is_support_role(role: RoleKind) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::provider::ExecutionProviderInfo;
@@ -705,7 +715,7 @@ mod tests {
             memory_budget: ProviderMemoryBudget {
                 weights_bytes: 18 * 1024 * 1024 * 1024,
                 activations_bytes: 2 * 1024 * 1024 * 1024,
-                optimizer_bytes: 1 * 1024 * 1024 * 1024,
+                optimizer_bytes: 1024 * 1024 * 1024,
                 rollout_buffer_bytes: 0,
                 kv_cache_bytes: 0,
                 checkpoint_staging_bytes: 256 * 1024 * 1024,
@@ -738,7 +748,7 @@ mod tests {
                 activations_bytes: 512 * 1024 * 1024,
                 optimizer_bytes: 0,
                 rollout_buffer_bytes: 512 * 1024 * 1024,
-                kv_cache_bytes: 1 * 1024 * 1024 * 1024,
+                kv_cache_bytes: 1024 * 1024 * 1024,
                 checkpoint_staging_bytes: 0,
                 runtime_reserve_bytes: 256 * 1024 * 1024,
             },
@@ -902,6 +912,7 @@ impl DeviceCapabilities {
                         WorkloadKind::AdapterSft
                             | WorkloadKind::Dpo
                             | WorkloadKind::Orpo
+                            | WorkloadKind::Kto
                             | WorkloadKind::OnlineDpo
                     ) {
                         rejection_reasons.push(ProviderRejectionReason {
@@ -919,6 +930,7 @@ impl DeviceCapabilities {
                         WorkloadKind::AdapterSft
                             | WorkloadKind::Dpo
                             | WorkloadKind::Orpo
+                            | WorkloadKind::Kto
                             | WorkloadKind::OnlineDpo
                     ) || !request.precision.is_quantized()
                     {

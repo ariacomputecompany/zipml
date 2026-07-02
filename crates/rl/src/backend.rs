@@ -1,5 +1,8 @@
 use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity};
-use shared::{ReplayTrace, RlPolicyPublicationRecord};
+use serde::{Deserialize, Serialize};
+use shared::{ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace, RolloutTraceEnvelope};
+use std::collections::BTreeMap;
+use std::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSession {
@@ -58,4 +61,1018 @@ pub trait RlTrainerBackend {
         session: &BackendSession,
         publication: &RlPolicyPublicationRecord,
     ) -> Result<(), RlRuntimeError>;
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeRlAlgorithm {
+    Ppo,
+    Grpo,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct NativeRlConfig {
+    pub algorithm: NativeRlAlgorithm,
+    pub learning_rate_micros: u64,
+    pub clip_range_micros: u64,
+    pub value_loss_coef_micros: u64,
+    pub kl_coef_micros: u64,
+    pub entropy_coef_micros: u64,
+    pub max_grad_norm_micros: u64,
+    pub minibatch_target_samples: usize,
+    pub gradient_accumulation_steps: u32,
+    pub reward_normalization_epsilon_micros: u64,
+    pub off_policy_clip_micros: u64,
+    pub initial_loss_scale: f64,
+}
+
+impl Default for NativeRlConfig {
+    fn default() -> Self {
+        Self {
+            algorithm: NativeRlAlgorithm::Ppo,
+            learning_rate_micros: 50_000,
+            clip_range_micros: 200_000,
+            value_loss_coef_micros: 500_000,
+            kl_coef_micros: 80_000,
+            entropy_coef_micros: 10_000,
+            max_grad_norm_micros: 1_000_000,
+            minibatch_target_samples: 8,
+            gradient_accumulation_steps: 4,
+            reward_normalization_epsilon_micros: 1_000,
+            off_policy_clip_micros: 250_000,
+            initial_loss_scale: 128.0,
+        }
+    }
+}
+
+impl NativeRlConfig {
+    pub fn validate(self) -> Result<Self, RlRuntimeError> {
+        if self.minibatch_target_samples == 0 {
+            return Err(RlRuntimeError::Backend(
+                "native rl backend requires minibatch_target_samples > 0".to_string(),
+            ));
+        }
+        if self.gradient_accumulation_steps == 0 {
+            return Err(RlRuntimeError::Backend(
+                "native rl backend requires gradient_accumulation_steps > 0".to_string(),
+            ));
+        }
+        if self.initial_loss_scale <= 0.0 {
+            return Err(RlRuntimeError::Backend(
+                "native rl backend requires initial_loss_scale > 0".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeRlUpdateSummary {
+    pub update_id: String,
+    pub algorithm: NativeRlAlgorithm,
+    pub optimizer_step: u64,
+    pub admitted_replay_count: usize,
+    pub sample_count: usize,
+    pub minibatch_count: usize,
+    pub policy_loss: f64,
+    pub value_loss: f64,
+    pub kl_penalty: f64,
+    pub entropy_bonus: f64,
+    pub reward_mean: f64,
+    pub reward_stddev: f64,
+    pub normalized_advantage_mean: f64,
+    pub importance_weight_mean: f64,
+    pub gradient_norm: f64,
+    pub clipped_gradient_norm: f64,
+    pub value_bias: f64,
+    pub off_policy_corrections: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeRlSessionSnapshot {
+    pub session_id: String,
+    pub job_id: String,
+    pub policy_sequence: u64,
+    pub optimizer_step: u64,
+    pub published_policy_count: u64,
+    pub processed_replay_count: u64,
+    pub processed_sample_count: u64,
+    pub processed_token_count: u64,
+    pub running_reward_mean: f64,
+    pub running_reward_variance: f64,
+    pub running_kl_mean: f64,
+    pub value_bias: f64,
+    pub optimizer_momentum: f64,
+    pub loss_scale: f64,
+    pub last_backend_state_reference: String,
+    pub last_checkpoint_id: Option<String>,
+    pub last_update: Option<NativeRlUpdateSummary>,
+    pub published_policy_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativeRlCheckpointState {
+    snapshot: NativeRlSessionSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct SurrogateSample {
+    replay_trace_id: String,
+    reward: f64,
+    value_target: f64,
+    kl_proxy: f64,
+    entropy_proxy: f64,
+    importance_weight: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeRlTrainerBackend {
+    config: NativeRlConfig,
+    sessions: BTreeMap<String, NativeRlSessionSnapshot>,
+    checkpoints: BTreeMap<String, NativeRlCheckpointState>,
+}
+
+impl Default for NativeRlTrainerBackend {
+    fn default() -> Self {
+        Self::new(NativeRlConfig::default()).expect("default config should be valid")
+    }
+}
+
+impl NativeRlTrainerBackend {
+    pub fn new(config: NativeRlConfig) -> Result<Self, RlRuntimeError> {
+        Ok(Self {
+            config: config.validate()?,
+            sessions: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
+        })
+    }
+
+    pub fn session_snapshot(&self, session_id: &str) -> Option<&NativeRlSessionSnapshot> {
+        self.sessions.get(session_id)
+    }
+
+    fn session_mut(
+        &mut self,
+        session: &BackendSession,
+    ) -> Result<&mut NativeRlSessionSnapshot, RlRuntimeError> {
+        self.sessions.get_mut(&session.session_id).ok_or_else(|| {
+            RlRuntimeError::Backend(format!("unknown native rl session {}", session.session_id))
+        })
+    }
+
+    fn replays_to_samples(
+        &self,
+        target_policy_sequence: u64,
+        admitted_replays: &[ReplayTrace],
+    ) -> Vec<SurrogateSample> {
+        let mut samples = Vec::new();
+        for replay in admitted_replays {
+            if let Some(envelope) = load_rollout_envelope(replay) {
+                let mut envelope_samples =
+                    samples_from_envelope(replay, &envelope, target_policy_sequence);
+                if !envelope_samples.is_empty() {
+                    samples.append(&mut envelope_samples);
+                    continue;
+                }
+            }
+            samples.extend(samples_from_metadata(replay, target_policy_sequence));
+        }
+        samples
+    }
+
+    fn summarize_batch(
+        &self,
+        update_id: &str,
+        samples: &[SurrogateSample],
+        admitted_replay_count: usize,
+        optimizer_step: u64,
+        value_bias: f64,
+    ) -> NativeRlUpdateSummary {
+        let reward_mean = mean(samples.iter().map(|sample| sample.reward));
+        let reward_stddev = stddev(samples.iter().map(|sample| sample.reward), reward_mean);
+        let advantage_denominator = reward_stddev.max(micros_to_unit(
+            self.config.reward_normalization_epsilon_micros,
+        ));
+        let minibatch_count = samples
+            .len()
+            .max(1)
+            .div_ceil(self.config.minibatch_target_samples);
+        let clip = micros_to_unit(self.config.clip_range_micros);
+        let value_coef = micros_to_unit(self.config.value_loss_coef_micros);
+        let kl_coef = micros_to_unit(self.config.kl_coef_micros);
+        let entropy_coef = micros_to_unit(self.config.entropy_coef_micros);
+
+        let mut policy_loss = 0.0;
+        let mut value_loss = 0.0;
+        let mut kl_penalty = 0.0;
+        let mut entropy_bonus = 0.0;
+        let mut normalized_advantage_mean = 0.0;
+        let mut importance_weight_mean = 0.0;
+        let mut off_policy_corrections = 0_u64;
+
+        match self.config.algorithm {
+            NativeRlAlgorithm::Ppo => {
+                for sample in samples {
+                    let advantage = (sample.reward - reward_mean) / advantage_denominator;
+                    let clipped_weight = sample.importance_weight.clamp(1.0 - clip, 1.0 + clip);
+                    policy_loss += -advantage * clipped_weight;
+                    value_loss += value_coef * (sample.value_target - value_bias).powi(2);
+                    kl_penalty += kl_coef * sample.kl_proxy;
+                    entropy_bonus += entropy_coef * sample.entropy_proxy;
+                    normalized_advantage_mean += advantage;
+                    importance_weight_mean += sample.importance_weight;
+                    if (sample.importance_weight - clipped_weight).abs() > f64::EPSILON {
+                        off_policy_corrections += 1;
+                    }
+                }
+            }
+            NativeRlAlgorithm::Grpo => {
+                let grouped = group_mean_rewards(samples);
+                for sample in samples {
+                    let group_mean = grouped
+                        .get(&sample.replay_trace_id)
+                        .copied()
+                        .unwrap_or(reward_mean);
+                    let advantage = (sample.reward - group_mean) / advantage_denominator;
+                    let clipped_weight = sample.importance_weight.clamp(1.0 - clip, 1.0 + clip);
+                    policy_loss += -advantage * clipped_weight;
+                    value_loss += value_coef * 0.5 * (sample.value_target - value_bias).abs();
+                    kl_penalty += kl_coef * sample.kl_proxy;
+                    entropy_bonus += entropy_coef * sample.entropy_proxy;
+                    normalized_advantage_mean += advantage;
+                    importance_weight_mean += sample.importance_weight;
+                    if (sample.importance_weight - clipped_weight).abs() > f64::EPSILON {
+                        off_policy_corrections += 1;
+                    }
+                }
+            }
+        }
+
+        let count = samples.len().max(1) as f64;
+        policy_loss /= count;
+        value_loss /= count;
+        kl_penalty /= count;
+        entropy_bonus /= count;
+        normalized_advantage_mean /= count;
+        importance_weight_mean /= count;
+        let gradient_norm = (policy_loss.abs() + value_loss + kl_penalty).sqrt();
+        let clipped_gradient_norm =
+            gradient_norm.min(micros_to_unit(self.config.max_grad_norm_micros));
+
+        NativeRlUpdateSummary {
+            update_id: update_id.to_string(),
+            algorithm: self.config.algorithm,
+            optimizer_step,
+            admitted_replay_count,
+            sample_count: samples.len(),
+            minibatch_count,
+            policy_loss,
+            value_loss,
+            kl_penalty,
+            entropy_bonus,
+            reward_mean,
+            reward_stddev,
+            normalized_advantage_mean,
+            importance_weight_mean,
+            gradient_norm,
+            clipped_gradient_norm,
+            value_bias,
+            off_policy_corrections,
+        }
+    }
+}
+
+impl RlTrainerBackend for NativeRlTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        "zipml-native-rl"
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, RlRuntimeError> {
+        let session = BackendSession {
+            session_id: format!(
+                "native-rl:{}:{}",
+                request.identity.job.job_id, request.identity.assignment.device_id
+            ),
+            backend_name: self.backend_name().to_string(),
+        };
+        self.sessions
+            .entry(session.session_id.clone())
+            .or_insert_with(|| NativeRlSessionSnapshot {
+                session_id: session.session_id.clone(),
+                job_id: request.identity.job.job_id.clone(),
+                policy_sequence: 0,
+                optimizer_step: 0,
+                published_policy_count: 0,
+                processed_replay_count: 0,
+                processed_sample_count: 0,
+                processed_token_count: 0,
+                running_reward_mean: 0.0,
+                running_reward_variance: 0.0,
+                running_kl_mean: 0.0,
+                value_bias: 0.0,
+                optimizer_momentum: 0.0,
+                loss_scale: self.config.initial_loss_scale,
+                last_backend_state_reference: format!("native-rl://{}/boot", session.session_id),
+                last_checkpoint_id: None,
+                last_update: None,
+                published_policy_ids: Vec::new(),
+            });
+        Ok(session)
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        let persisted = self
+            .checkpoints
+            .get(&checkpoint.backend_state_reference)
+            .cloned()
+            .ok_or_else(|| {
+                RlRuntimeError::Backend(format!(
+                    "missing native rl checkpoint state {}",
+                    checkpoint.backend_state_reference
+                ))
+            })?;
+        self.sessions
+            .insert(session.session_id.clone(), persisted.snapshot.clone());
+        Ok(())
+    }
+
+    fn run_update(
+        &mut self,
+        session: &BackendSession,
+        request: &BackendUpdateRequest,
+    ) -> Result<BackendUpdateResult, RlRuntimeError> {
+        let samples =
+            self.replays_to_samples(request.target_policy_sequence, &request.admitted_replays);
+        if samples.is_empty() {
+            return Err(RlRuntimeError::Backend(format!(
+                "native rl backend received no usable samples for {}",
+                request.update_id
+            )));
+        }
+
+        let minibatch_target_samples = self.config.minibatch_target_samples;
+        let (current_optimizer_step, current_value_bias) = {
+            let session_state = self.session_mut(session)?;
+            (session_state.optimizer_step, session_state.value_bias)
+        };
+        let next_optimizer_step = current_optimizer_step
+            .saturating_add(samples.len().max(1).div_ceil(minibatch_target_samples) as u64);
+        let mut summary = self.summarize_batch(
+            &request.update_id,
+            &samples,
+            request.admitted_replays.len(),
+            next_optimizer_step,
+            current_value_bias,
+        );
+        let session_state = self.session_mut(session)?;
+
+        session_state.optimizer_momentum =
+            (session_state.optimizer_momentum * 0.85) + (summary.clipped_gradient_norm * 0.15);
+        session_state.value_bias = (session_state.value_bias * 0.8) + (summary.reward_mean * 0.2);
+        session_state.running_reward_mean =
+            (session_state.running_reward_mean * 0.7) + (summary.reward_mean * 0.3);
+        session_state.running_reward_variance =
+            (session_state.running_reward_variance * 0.7) + (summary.reward_stddev.powi(2) * 0.3);
+        session_state.running_kl_mean =
+            (session_state.running_kl_mean * 0.7) + (summary.kl_penalty * 0.3);
+        session_state.loss_scale =
+            (session_state.loss_scale * 0.98).max(1.0) + (summary.entropy_bonus * 0.02);
+        session_state.optimizer_step = next_optimizer_step;
+        session_state.policy_sequence = request.target_policy_sequence;
+        session_state.processed_replay_count += request.admitted_replays.len() as u64;
+        session_state.processed_sample_count += samples.len() as u64;
+        session_state.processed_token_count += request
+            .admitted_replays
+            .iter()
+            .map(|trace| trace.token_count)
+            .sum::<u64>();
+        summary.value_bias = session_state.value_bias;
+        session_state.last_backend_state_reference = format!(
+            "native-rl://{}/policy-{}/step-{}",
+            session.session_id, request.target_policy_sequence, next_optimizer_step
+        );
+        session_state.last_update = Some(summary);
+
+        Ok(BackendUpdateResult {
+            committed_step: next_optimizer_step,
+            backend_state_reference: session_state.last_backend_state_reference.clone(),
+            applied_replay_trace_ids: request
+                .admitted_replays
+                .iter()
+                .map(|trace| trace.replay_trace_id.clone())
+                .collect(),
+        })
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RlLearnerCheckpoint,
+    ) -> Result<(), RlRuntimeError> {
+        let session_state = self.session_mut(session)?;
+        session_state.last_checkpoint_id = Some(checkpoint.record.checkpoint_id.clone());
+        session_state.last_backend_state_reference = checkpoint.backend_state_reference.clone();
+        let snapshot = session_state.clone();
+        self.checkpoints.insert(
+            checkpoint.backend_state_reference.clone(),
+            NativeRlCheckpointState { snapshot },
+        );
+        Ok(())
+    }
+
+    fn publish_policy(
+        &mut self,
+        session: &BackendSession,
+        publication: &RlPolicyPublicationRecord,
+    ) -> Result<(), RlRuntimeError> {
+        let session_state = self.session_mut(session)?;
+        session_state.policy_sequence = publication.policy.sequence;
+        session_state.published_policy_count += 1;
+        session_state
+            .published_policy_ids
+            .push(publication.publication_id.clone());
+        Ok(())
+    }
+}
+
+fn load_rollout_envelope(replay: &ReplayTrace) -> Option<RolloutTraceEnvelope> {
+    let path = storage_uri_to_local_path(&replay.storage_uri)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let envelope: RolloutTraceEnvelope = serde_json::from_str(&raw).ok()?;
+    if envelope.replay_trace_id == replay.replay_trace_id {
+        Some(envelope)
+    } else {
+        None
+    }
+}
+
+fn storage_uri_to_local_path(storage_uri: &str) -> Option<&str> {
+    if storage_uri.starts_with('/') {
+        Some(storage_uri)
+    } else {
+        storage_uri
+            .strip_prefix("file://")
+            .or_else(|| storage_uri.strip_prefix("path://"))
+    }
+}
+
+fn samples_from_envelope(
+    replay: &ReplayTrace,
+    envelope: &RolloutTraceEnvelope,
+    target_policy_sequence: u64,
+) -> Vec<SurrogateSample> {
+    if envelope.samples.is_empty() {
+        return samples_from_metadata(replay, target_policy_sequence);
+    }
+
+    envelope
+        .samples
+        .iter()
+        .map(|sample| SurrogateSample {
+            replay_trace_id: replay.replay_trace_id.clone(),
+            reward: reward_from_rollout_sample(sample),
+            value_target: value_target_from_rollout_sample(sample),
+            kl_proxy: kl_proxy_from_rollout_sample(sample, replay, target_policy_sequence),
+            entropy_proxy: entropy_proxy_from_rollout_sample(sample),
+            importance_weight: importance_weight_from_rollout_sample(sample, replay),
+        })
+        .collect()
+}
+
+fn samples_from_metadata(
+    replay: &ReplayTrace,
+    target_policy_sequence: u64,
+) -> Vec<SurrogateSample> {
+    let synthetic_count = replay.sample_count.clamp(1, 8) as usize;
+    let reward_seed = stable_fraction(&replay.content_hash);
+    let base_reward =
+        ((reward_seed * 2.0) - 1.0) + replay.reward_model_version_id.is_some() as u8 as f64;
+    let value_target = (replay.token_count as f64 / replay.sample_count.max(1) as f64) / 128.0;
+    let kl_proxy = (replay.max_logprob_drift_micros as f64 / 1_000_000.0)
+        + (target_policy_sequence as f64 * 0.0);
+    let importance_weight = (1.0 - (kl_proxy * 0.1))
+        .clamp(1.0 - micros_to_unit(250_000), 1.0 + micros_to_unit(250_000));
+
+    (0..synthetic_count)
+        .map(|index| {
+            let jitter = stable_fraction(&format!("{}:{index}", replay.replay_trace_id)) - 0.5;
+            SurrogateSample {
+                replay_trace_id: replay.replay_trace_id.clone(),
+                reward: base_reward + jitter,
+                value_target: value_target + (jitter * 0.1),
+                kl_proxy,
+                entropy_proxy: 0.15 + ((replay.sample_count as f64 % 5.0) * 0.01),
+                importance_weight,
+            }
+        })
+        .collect()
+}
+
+fn reward_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
+    let reward_score = sample
+        .reward
+        .as_ref()
+        .map(|reward| reward.score_micros as f64 / 1_000_000.0)
+        .unwrap_or_else(|| {
+            verifier_reward(
+                sample
+                    .verifier
+                    .as_ref()
+                    .map(|verifier| verifier.verdict.as_str()),
+            )
+        });
+    let length_bonus = sample.output_token_count as f64 / 512.0;
+    reward_score + length_bonus
+}
+
+fn value_target_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
+    (sample.total_token_count as f64 / 256.0)
+        + sample
+            .observed_logprob_drift_micros
+            .map(|drift| drift as f64 / 5_000_000.0)
+            .unwrap_or(0.0)
+}
+
+fn kl_proxy_from_rollout_sample(
+    sample: &RolloutSampleTrace,
+    replay: &ReplayTrace,
+    target_policy_sequence: u64,
+) -> f64 {
+    let drift = sample
+        .observed_logprob_drift_micros
+        .unwrap_or(replay.max_logprob_drift_micros) as f64
+        / 1_000_000.0;
+    let sequence_gap = target_policy_sequence.saturating_sub(sample.policy_sequence) as f64 * 0.05;
+    drift + sequence_gap
+}
+
+fn entropy_proxy_from_rollout_sample(sample: &RolloutSampleTrace) -> f64 {
+    let length_ratio = sample.output_token_count as f64 / (sample.total_token_count.max(1) as f64);
+    (0.1 + length_ratio).min(1.0)
+}
+
+fn importance_weight_from_rollout_sample(sample: &RolloutSampleTrace, replay: &ReplayTrace) -> f64 {
+    let drift = sample
+        .observed_logprob_drift_micros
+        .unwrap_or(replay.max_logprob_drift_micros) as f64
+        / 1_000_000.0;
+    let raw = 1.0 - drift.min(0.5);
+    raw.clamp(0.75, 1.25)
+}
+
+fn verifier_reward(verdict: Option<&str>) -> f64 {
+    match verdict {
+        Some("pass") | Some("accepted") => 1.0,
+        Some("retry") => -0.25,
+        Some("fail") | Some("rejected") => -1.0,
+        Some(_) | None => 0.0,
+    }
+}
+
+fn stable_fraction(value: &str) -> f64 {
+    let hash = value.bytes().fold(0_u64, |acc, byte| {
+        acc.wrapping_mul(131).wrapping_add(u64::from(byte) + 17)
+    });
+    (hash % 10_000) as f64 / 10_000.0
+}
+
+fn micros_to_unit(micros: u64) -> f64 {
+    micros as f64 / 1_000_000.0
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, count) = values.fold((0.0, 0_u64), |(sum, count), value| (sum + value, count + 1));
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}
+
+fn stddev(values: impl Iterator<Item = f64>, mean: f64) -> f64 {
+    let (sum_sq, count) = values.fold((0.0, 0_u64), |(sum_sq, count), value| {
+        (sum_sq + (value - mean).powi(2), count + 1)
+    });
+    if count <= 1 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt()
+    }
+}
+
+fn group_mean_rewards(samples: &[SurrogateSample]) -> BTreeMap<String, f64> {
+    let mut grouped: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    for sample in samples {
+        let entry = grouped
+            .entry(sample.replay_trace_id.clone())
+            .or_insert((0.0, 0));
+        entry.0 += sample.reward;
+        entry.1 += 1;
+    }
+    grouped
+        .into_iter()
+        .map(|(replay_trace_id, (sum, count))| (replay_trace_id, sum / count as f64))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeIdentity};
+    use shared::{
+        CheckpointPublicationRecord, ExternalTrainerBackend, PersistedCheckpointRecord,
+        RlPolicyVersion, RoleAssignment, RoleGroup, RoleKind, RolloutDeterminismMode,
+        RolloutParityMitigation, RolloutRoutingProvenance, RuntimeFamily, RuntimeOwnershipMode,
+        TrainingJob, WorkSegment, WorkloadKind,
+    };
+    use std::env;
+    use std::path::PathBuf;
+    use time::OffsetDateTime;
+
+    #[test]
+    fn native_backend_runs_update_writes_checkpoint_and_restores() {
+        let mut backend = NativeRlTrainerBackend::default();
+        let session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("session should start");
+        let replay = replay_with_trace_file("replay-a", 7, 220_000, "pass");
+
+        let result = backend
+            .run_update(
+                &session,
+                &BackendUpdateRequest {
+                    update_id: "update-1".to_string(),
+                    target_policy_sequence: 7,
+                    admitted_replays: vec![replay.clone()],
+                },
+            )
+            .expect("update should run");
+        let checkpoint = checkpoint(
+            "ckpt-1",
+            &result.backend_state_reference,
+            result.committed_step,
+        );
+        backend
+            .write_checkpoint(&session, &checkpoint)
+            .expect("checkpoint should persist");
+
+        let before_restore = backend
+            .session_snapshot(&session.session_id)
+            .expect("session snapshot")
+            .clone();
+        assert_eq!(before_restore.optimizer_step, result.committed_step);
+        assert_eq!(before_restore.policy_sequence, 7);
+        assert_eq!(before_restore.processed_replay_count, 1);
+        assert_eq!(before_restore.last_checkpoint_id.as_deref(), Some("ckpt-1"));
+
+        let next_session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("session should restart");
+        backend
+            .restore_checkpoint(&next_session, &checkpoint)
+            .expect("restore should succeed");
+        let restored = backend
+            .session_snapshot(&next_session.session_id)
+            .expect("restored snapshot");
+        assert_eq!(restored.optimizer_step, before_restore.optimizer_step);
+        assert_eq!(
+            restored.processed_sample_count,
+            before_restore.processed_sample_count
+        );
+        assert_eq!(restored.last_checkpoint_id.as_deref(), Some("ckpt-1"));
+    }
+
+    #[test]
+    fn native_backend_tracks_publications() {
+        let mut backend = NativeRlTrainerBackend::new(NativeRlConfig {
+            algorithm: NativeRlAlgorithm::Grpo,
+            ..NativeRlConfig::default()
+        })
+        .expect("config valid");
+        let session = backend
+            .start_session(&BackendStartRequest {
+                identity: identity(),
+                config: RlRuntimeConfig::default(),
+            })
+            .expect("session should start");
+        let replay = replay_from_metadata("replay-grpo");
+        let result = backend
+            .run_update(
+                &session,
+                &BackendUpdateRequest {
+                    update_id: "update-grpo".to_string(),
+                    target_policy_sequence: 9,
+                    admitted_replays: vec![replay],
+                },
+            )
+            .expect("update should run");
+        let checkpoint = checkpoint(
+            "ckpt-grpo",
+            &result.backend_state_reference,
+            result.committed_step,
+        );
+        backend
+            .write_checkpoint(&session, &checkpoint)
+            .expect("checkpoint should persist");
+        backend
+            .publish_policy(
+                &session,
+                &RlPolicyPublicationRecord {
+                    publication_id: "pub-9".to_string(),
+                    commit_id: "commit-9".to_string(),
+                    job_id: "job-rl-1".to_string(),
+                    checkpoint_id: "ckpt-grpo".to_string(),
+                    policy: RlPolicyVersion {
+                        publication_id: "pub-9".to_string(),
+                        model_version_id: "model-v1".to_string(),
+                        adapter_version_id: Some("adapter-v1".to_string()),
+                        sequence: 9,
+                        published_at: "2026-07-01T00:02:00Z".to_string(),
+                    },
+                    replay_trace_ids: vec!["replay-grpo".to_string()],
+                    published_at: "2026-07-01T00:02:00Z".to_string(),
+                },
+            )
+            .expect("publish should succeed");
+
+        let snapshot = backend
+            .session_snapshot(&session.session_id)
+            .expect("snapshot should exist");
+        assert_eq!(snapshot.policy_sequence, 9);
+        assert_eq!(snapshot.published_policy_count, 1);
+        assert_eq!(snapshot.published_policy_ids, vec!["pub-9".to_string()]);
+        assert_eq!(
+            snapshot.last_update.as_ref().map(|update| update.algorithm),
+            Some(NativeRlAlgorithm::Grpo)
+        );
+    }
+
+    fn identity() -> RlRuntimeIdentity {
+        RlRuntimeIdentity {
+            job: TrainingJob {
+                job_id: "job-rl-1".to_string(),
+                network_id: "net-1".to_string(),
+                workload_kind: WorkloadKind::RlLearn,
+                runtime_family: RuntimeFamily::Rl,
+                runtime_mode: shared::RuntimeMode::AsyncTrain,
+                ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
+                trainer_backend: ExternalTrainerBackend::ZipmlNative,
+                status: "queued".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                dataset_shard_ids: Vec::new(),
+                replay_trace_ids: vec!["replay-a".to_string()],
+                required_roles: vec![RoleKind::Learner],
+                target_global_batch_size: 8,
+                target_micro_batch_size: 2,
+                gradient_accumulation_steps: 4,
+                max_steps: None,
+                max_samples: None,
+                created_at: "2026-07-01T00:00:00Z".to_string(),
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            },
+            assignment: RoleAssignment {
+                assignment_id: "assign-1".to_string(),
+                job_id: "job-rl-1".to_string(),
+                network_id: "net-1".to_string(),
+                device_id: "device-1".to_string(),
+                workload_kind: WorkloadKind::RlLearn,
+                role: RoleKind::Learner,
+                execution_plan: shared::ExecutionPlan {
+                    plan_id: "plan-1".to_string(),
+                    runtime_mode: shared::RuntimeMode::AsyncTrain,
+                    role_groups: vec![RoleGroup {
+                        group_id: "learner-group".to_string(),
+                        execution_island_id: "island-1".to_string(),
+                        workload_kind: WorkloadKind::RlLearn,
+                        role: RoleKind::Learner,
+                        model_family: "llm".to_string(),
+                        compatibility_class:
+                            shared::ProviderCompatibilityClass::HeterogeneousPortable,
+                        backend_contract_hash: None,
+                        fast_path_eligible: true,
+                        protocol_class:
+                            shared::ExecutionProtocolClass::ProviderHeterogeneousPortableRing,
+                        island_class:
+                            shared::ExecutionIslandClass::ProviderHeterogeneousPortablePod,
+                        transport_tier: shared::TransportCapabilityTier::DirectPreferred,
+                        total_capacity_units: 1,
+                        members: Vec::new(),
+                        peer_punch_plans: Vec::new(),
+                    }],
+                    auxiliary_groups: Vec::new(),
+                    segments: vec![WorkSegment {
+                        segment_id: "seg-1".to_string(),
+                        session_id: "session-1".to_string(),
+                        role_group_id: "learner-group".to_string(),
+                        execution_island_id: "island-1".to_string(),
+                        workload_kind: WorkloadKind::RlLearn,
+                        role: RoleKind::Learner,
+                        model_version_id: "model-v1".to_string(),
+                        dataset_shard_ids: Vec::new(),
+                        replay_trace_ids: vec!["replay-a".to_string()],
+                        participant_device_ids: vec!["device-1".to_string()],
+                    }],
+                    initial_segment_id: "seg-1".to_string(),
+                },
+                active_segment: WorkSegment {
+                    segment_id: "seg-1".to_string(),
+                    session_id: "session-1".to_string(),
+                    role_group_id: "learner-group".to_string(),
+                    execution_island_id: "island-1".to_string(),
+                    workload_kind: WorkloadKind::RlLearn,
+                    role: RoleKind::Learner,
+                    model_version_id: "model-v1".to_string(),
+                    dataset_shard_ids: Vec::new(),
+                    replay_trace_ids: vec!["replay-a".to_string()],
+                    participant_device_ids: vec!["device-1".to_string()],
+                },
+            },
+        }
+    }
+
+    fn checkpoint(
+        checkpoint_id: &str,
+        backend_state_reference: &str,
+        committed_step: u64,
+    ) -> RlLearnerCheckpoint {
+        RlLearnerCheckpoint {
+            record: PersistedCheckpointRecord {
+                checkpoint_id: checkpoint_id.to_string(),
+                job_id: "job-rl-1".to_string(),
+                session_id: "session-1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                workload_kind: WorkloadKind::RlLearn,
+                role: RoleKind::Learner,
+                state_sequence_position: Some(7),
+                size_bytes: 1024,
+                content_hash: "sha256:checkpoint".to_string(),
+                storage_uri: "checkpoint://net-1/ckpt-1".to_string(),
+                artifact_manifest_id: None,
+                storage_tier: Some("hot".to_string()),
+                checksum_algorithm: Some("sha256".to_string()),
+                parallelism_layout: None,
+                restore_compatibility: None,
+                created_at: "2026-07-01T00:01:00Z".to_string(),
+            },
+            publication: CheckpointPublicationRecord {
+                publication_id: format!("{checkpoint_id}-pub"),
+                checkpoint_id: checkpoint_id.to_string(),
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                status: "published".to_string(),
+                publication_uri: Some(format!("checkpoint-publication://{checkpoint_id}")),
+                publication_tier: Some("hot".to_string()),
+                created_at: "2026-07-01T00:01:00Z".to_string(),
+            },
+            backend_state_reference: backend_state_reference.to_string(),
+            committed_step,
+            policy_sequence: 7,
+            admitted_replay_trace_ids: vec!["replay-a".to_string()],
+            applied_replay_trace_ids: vec!["replay-a".to_string()],
+        }
+    }
+
+    fn replay_from_metadata(replay_trace_id: &str) -> ReplayTrace {
+        ReplayTrace {
+            replay_trace_id: replay_trace_id.to_string(),
+            job_id: "job-rl-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_model_version_id: "actor-model-v1".to_string(),
+            reference_model_version_id: Some("reference-v1".to_string()),
+            reward_model_version_id: Some("reward-v1".to_string()),
+            verifier_model_version_id: Some("verifier-v1".to_string()),
+            rollout_engine_id: "engine-1".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 20_000,
+            parity_mitigation: RolloutParityMitigation::MaskedImportanceSampling,
+            routing_provenance: RolloutRoutingProvenance::default(),
+            sample_count: 4,
+            token_count: 128,
+            storage_uri: "checkpoint://unavailable".to_string(),
+            content_hash: format!("sha256:{replay_trace_id}"),
+            created_at: "2026-07-01T00:00:30Z".to_string(),
+        }
+    }
+
+    fn replay_with_trace_file(
+        replay_trace_id: &str,
+        policy_sequence: u64,
+        reward_micros: i64,
+        verdict: &str,
+    ) -> ReplayTrace {
+        let mut replay = replay_from_metadata(replay_trace_id);
+        let envelope = RolloutTraceEnvelope {
+            replay_trace_id: replay_trace_id.to_string(),
+            rollout_shard_id: "shard-1".to_string(),
+            job_id: "job-rl-1".to_string(),
+            rollout_session_id: "rollout-1".to_string(),
+            actor_device_id: "device-actor-1".to_string(),
+            actor_mode: shared::ActorMode::Training,
+            actor_model_version_id: "actor-model-v1".to_string(),
+            policy_sequence,
+            reference_model_version_id: Some("reference-v1".to_string()),
+            reward_model_version_id: Some("reward-v1".to_string()),
+            verifier_model_version_id: Some("verifier-v1".to_string()),
+            rollout_engine_id: "engine-1".to_string(),
+            rollout_backend: "zipml-native-rollout".to_string(),
+            rollout_backend_version: "0.1.0".to_string(),
+            precision_recipe: "bf16".to_string(),
+            determinism_mode: RolloutDeterminismMode::Deterministic,
+            max_logprob_drift_micros: 20_000,
+            parity_mitigation: RolloutParityMitigation::MaskedImportanceSampling,
+            routing_provenance: RolloutRoutingProvenance::default(),
+            sample_count: 2,
+            token_count: 96,
+            started_at: "2026-07-01T00:00:00Z".to_string(),
+            completed_at: "2026-07-01T00:00:05Z".to_string(),
+            samples: vec![
+                RolloutSampleTrace {
+                    prompt_id: "p1".to_string(),
+                    input_token_count: 12,
+                    output_token_count: 20,
+                    total_token_count: 32,
+                    completion_text: "first completion".to_string(),
+                    actor_model_version_id: "actor-model-v1".to_string(),
+                    policy_sequence,
+                    reference_model_version_id: Some("reference-v1".to_string()),
+                    policy_logprob_micros: Some(-220_000),
+                    reference_logprob_micros: Some(-245_000),
+                    reward: Some(shared::RewardAttachment {
+                        reward_model_version_id: "reward-v1".to_string(),
+                        score_micros: reward_micros,
+                        latency_ms: 12,
+                    }),
+                    verifier: Some(shared::VerifierAttachment {
+                        verifier_model_version_id: "verifier-v1".to_string(),
+                        verdict: verdict.to_string(),
+                        latency_ms: 8,
+                    }),
+                    observed_logprob_drift_micros: Some(10_000),
+                },
+                RolloutSampleTrace {
+                    prompt_id: "p2".to_string(),
+                    input_token_count: 10,
+                    output_token_count: 18,
+                    total_token_count: 28,
+                    completion_text: "second completion".to_string(),
+                    actor_model_version_id: "actor-model-v1".to_string(),
+                    policy_sequence,
+                    reference_model_version_id: Some("reference-v1".to_string()),
+                    policy_logprob_micros: Some(-200_000),
+                    reference_logprob_micros: Some(-235_000),
+                    reward: Some(shared::RewardAttachment {
+                        reward_model_version_id: "reward-v1".to_string(),
+                        score_micros: reward_micros / 2,
+                        latency_ms: 10,
+                    }),
+                    verifier: Some(shared::VerifierAttachment {
+                        verifier_model_version_id: "verifier-v1".to_string(),
+                        verdict: verdict.to_string(),
+                        latency_ms: 9,
+                    }),
+                    observed_logprob_drift_micros: Some(18_000),
+                },
+            ],
+        };
+        let path = write_envelope_to_temp_file(replay_trace_id, &envelope);
+        replay.storage_uri = format!("file://{}", path.display());
+        replay.sample_count = envelope.sample_count;
+        replay.token_count = envelope.token_count;
+        replay
+    }
+
+    fn write_envelope_to_temp_file(
+        replay_trace_id: &str,
+        envelope: &RolloutTraceEnvelope,
+    ) -> PathBuf {
+        let file = env::temp_dir().join(format!(
+            "zipml-native-rl-{}-{}.json",
+            replay_trace_id,
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        fs::write(
+            &file,
+            serde_json::to_vec(envelope).expect("serialize envelope"),
+        )
+        .expect("write envelope");
+        file
+    }
 }

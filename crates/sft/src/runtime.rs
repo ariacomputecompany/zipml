@@ -81,6 +81,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_persisted_state(
         job: TrainingJob,
         assignment: RoleAssignment,
@@ -205,6 +206,27 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
         Ok(())
     }
 
+    pub fn seed_checkpoint(
+        &mut self,
+        checkpoint: LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        if !checkpoint_layout_is_compatible(
+            checkpoint.record.parallelism_layout.as_ref(),
+            checkpoint.record.restore_compatibility.as_ref(),
+            &self.identity.assignment,
+        ) {
+            return Err(SftRuntimeError::ResumeCheckpointMismatch);
+        }
+        self.dataset_cursor.restore(&checkpoint.resume_cursor)?;
+        self.metrics.optimizer_steps_completed = checkpoint.optimizer_steps_completed;
+        self.metrics.micro_batches_completed = checkpoint.micro_batches_completed;
+        self.metrics.samples_consumed = checkpoint.record.global_sample_count;
+        self.checkpoints.push(checkpoint);
+        self.active_window = None;
+        self.session = None;
+        Ok(())
+    }
+
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
@@ -273,9 +295,10 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
 
     fn should_checkpoint(&self) -> bool {
         self.metrics.optimizer_steps_completed > 0
-            && self.metrics.optimizer_steps_completed
-                % self.config.checkpoint_cadence.save_every_steps
-                == 0
+            && self
+                .metrics
+                .optimizer_steps_completed
+                .is_multiple_of(self.config.checkpoint_cadence.save_every_steps)
     }
 
     fn build_checkpoint(
@@ -486,9 +509,9 @@ fn validate_runtime_inputs(
         || job.target_global_batch_size == 0
         || per_step == 0
         || per_step > u64::from(job.target_global_batch_size)
-        || job.target_global_batch_size
-            % (job.target_micro_batch_size * job.gradient_accumulation_steps)
-            != 0
+        || !job
+            .target_global_batch_size
+            .is_multiple_of(job.target_micro_batch_size * job.gradient_accumulation_steps)
     {
         return Err(SftRuntimeError::InvalidBatchGeometry {
             target_global_batch_size: job.target_global_batch_size,

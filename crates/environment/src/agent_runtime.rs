@@ -1,0 +1,260 @@
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+
+use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use shared::{
+    AgentFaultInjectionKind, AgentGoalState, AgentTaskSession, AgentToolInvocation, AgentToolKind,
+    AgentToolResult, AgentToolUseContract, AgentTurnRecord, AgentVerifierOutcome,
+    AgentVerifierPolicy, JsonOnlyPolicy,
+};
+
+use crate::agent_backend::AgentEnvironmentBackend;
+use crate::agent_verifier::evaluate_agent_session;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEnvironmentError {
+    InvalidContract(String),
+    TurnNotFound(String),
+    JsonOnlyViolation(String),
+    Backend(String),
+}
+
+impl Display for AgentEnvironmentError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidContract(message) => write!(f, "{message}"),
+            Self::TurnNotFound(turn_id) => write!(f, "unknown agent turn {turn_id}"),
+            Self::JsonOnlyViolation(message) => write!(f, "{message}"),
+            Self::Backend(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl Error for AgentEnvironmentError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentInjectedFault {
+    pub trigger_tool_kind: AgentToolKind,
+    pub fault_kind: AgentFaultInjectionKind,
+    pub remaining_triggers: u32,
+}
+
+pub struct AgentEnvironmentRuntime<B> {
+    backend: B,
+    session: AgentTaskSession,
+    verifier_policy: AgentVerifierPolicy,
+    pending_faults: Vec<AgentInjectedFault>,
+}
+
+impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
+    pub fn new(
+        contract: AgentToolUseContract,
+        template: shared::AgentTaskTemplate,
+        verifier_policy: AgentVerifierPolicy,
+        backend: B,
+    ) -> Result<Self, AgentEnvironmentError> {
+        validate_contract(&contract)?;
+        let now = now_rfc3339()?;
+        Ok(Self {
+            backend,
+            session: AgentTaskSession {
+                session_id: format!("agent-session-{}", contract.contract_id),
+                contract,
+                template,
+                turns: Vec::new(),
+                persisted_goal: None,
+                opened_at: now.clone(),
+                updated_at: now,
+            },
+            verifier_policy,
+            pending_faults: Vec::new(),
+        })
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn session(&self) -> &AgentTaskSession {
+        &self.session
+    }
+
+    pub fn inject_fault(&mut self, fault: AgentInjectedFault) {
+        self.pending_faults.push(fault);
+    }
+
+    pub fn start_turn(&mut self, turn_id: &str, user_request: &str) {
+        self.session.turns.push(AgentTurnRecord {
+            turn_id: turn_id.to_string(),
+            user_request: user_request.to_string(),
+            tool_invocations: Vec::new(),
+            tool_results: Vec::new(),
+            assistant_response: None,
+            claimed_complete: false,
+            produced_artifacts: Vec::new(),
+            goal_state: None,
+            response_json: None,
+            schema_violations: Vec::new(),
+        });
+    }
+
+    pub fn execute_tool(
+        &mut self,
+        turn_id: &str,
+        invocation: AgentToolInvocation,
+    ) -> Result<AgentToolResult, AgentEnvironmentError> {
+        let turn_idx = self.turn_index(turn_id)?;
+        self.session.turns[turn_idx]
+            .tool_invocations
+            .push(invocation.clone());
+        let mut result = self.backend.execute_tool(&invocation)?;
+        if let Some(idx) = self.pending_faults.iter().position(|fault| {
+            fault.trigger_tool_kind == invocation.tool_kind && fault.remaining_triggers > 0
+        }) {
+            let fault = &mut self.pending_faults[idx];
+            fault.remaining_triggers -= 1;
+            apply_fault(&mut result, fault.fault_kind);
+        }
+        self.session.turns[turn_idx]
+            .tool_results
+            .push(result.clone());
+        self.session.updated_at = now_rfc3339()?;
+        Ok(result)
+    }
+
+    pub fn finish_turn(
+        &mut self,
+        turn_id: &str,
+        assistant_response: &str,
+        claimed_complete: bool,
+        produced_artifacts: Vec<String>,
+        goal_state: Option<AgentGoalState>,
+    ) -> Result<(), AgentEnvironmentError> {
+        let json_policy = self.session.contract.json_only_policy.clone();
+        let goal_persistence_required = self.session.contract.goal_persistence_required;
+        let turn_idx = self.turn_index(turn_id)?;
+        {
+            let turn = &mut self.session.turns[turn_idx];
+            turn.assistant_response = Some(assistant_response.to_string());
+            turn.claimed_complete = claimed_complete;
+            turn.produced_artifacts = produced_artifacts;
+        }
+
+        if let Some(goal_state) = goal_state {
+            self.session.turns[turn_idx].goal_state = Some(goal_state.clone());
+            if goal_persistence_required {
+                self.session.persisted_goal = Some(goal_state);
+            }
+        }
+
+        if json_policy.enabled {
+            let parsed = parse_json_only_response(assistant_response, &json_policy)?;
+            let turn = &mut self.session.turns[turn_idx];
+            for required_key in &json_policy.required_top_level_keys {
+                if parsed.get(required_key).is_none() {
+                    turn.schema_violations
+                        .push(format!("missing required top-level key {required_key}"));
+                }
+            }
+            turn.response_json = Some(parsed);
+        }
+
+        self.session.updated_at = now_rfc3339()?;
+        Ok(())
+    }
+
+    pub fn evaluate(&self) -> AgentVerifierOutcome {
+        evaluate_agent_session(&self.session, &self.verifier_policy)
+    }
+
+    fn turn_index(&self, turn_id: &str) -> Result<usize, AgentEnvironmentError> {
+        self.session
+            .turns
+            .iter()
+            .position(|turn| turn.turn_id == turn_id)
+            .ok_or_else(|| AgentEnvironmentError::TurnNotFound(turn_id.to_string()))
+    }
+}
+
+fn validate_contract(contract: &AgentToolUseContract) -> Result<(), AgentEnvironmentError> {
+    if contract.max_turn_count == 0 {
+        return Err(AgentEnvironmentError::InvalidContract(
+            "agent environment max_turn_count must be positive".to_string(),
+        ));
+    }
+    if contract.allowed_tool_kinds.is_empty() {
+        return Err(AgentEnvironmentError::InvalidContract(
+            "agent environment requires at least one allowed tool kind".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_json_only_response(
+    assistant_response: &str,
+    json_policy: &JsonOnlyPolicy,
+) -> Result<Value, AgentEnvironmentError> {
+    let trimmed = assistant_response.trim();
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|error| {
+        AgentEnvironmentError::JsonOnlyViolation(format!(
+            "assistant response must be valid JSON: {error}"
+        ))
+    })?;
+    if json_policy.forbid_surrounding_text && !looks_like_single_json_value(trimmed) {
+        return Err(AgentEnvironmentError::JsonOnlyViolation(
+            "assistant response contained non-JSON framing".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn looks_like_single_json_value(value: &str) -> bool {
+    matches!(
+        (value.as_bytes().first(), value.as_bytes().last()),
+        (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+    )
+}
+
+fn apply_fault(result: &mut AgentToolResult, fault_kind: AgentFaultInjectionKind) {
+    result.fault_injected = Some(fault_kind);
+    match fault_kind {
+        AgentFaultInjectionKind::ToolTimeout | AgentFaultInjectionKind::ToolFailure => {
+            result.success = false;
+            result.exit_code = Some(1);
+            result.stderr = Some(format!("fault injected: {fault_kind:?}"));
+        }
+        AgentFaultInjectionKind::MalformedJsonOutput => {
+            result.success = false;
+            result.schema_valid = false;
+            result.stdout = Some("not-json".to_string());
+            result.structured_output = None;
+        }
+        AgentFaultInjectionKind::SchemaViolation => {
+            result.success = true;
+            result.schema_valid = false;
+        }
+        AgentFaultInjectionKind::PatchConflict => {
+            result.success = false;
+            result.exit_code = Some(1);
+            result.stderr = Some("fault injected: patch conflict".to_string());
+        }
+        AgentFaultInjectionKind::GoalStoreUnavailable => {
+            result.success = false;
+            result.exit_code = Some(1);
+            result.stderr = Some("fault injected: goal store unavailable".to_string());
+        }
+    }
+}
+
+fn now_rfc3339() -> Result<String, AgentEnvironmentError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
+}

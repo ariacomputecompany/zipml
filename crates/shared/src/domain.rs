@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::architecture::{ExternalTrainerBackend, RuntimeFamily, RuntimeOwnershipMode};
 use crate::rollout::{RolloutDeterminismMode, RolloutParityMitigation, RolloutRoutingProvenance};
-use crate::runtime::{RoleKind, WorkloadKind};
+use crate::runtime::{RoleKind, RuntimeMode, WorkloadKind};
 use crate::RoleAssignment;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -375,6 +376,10 @@ pub struct TrainingJob {
     pub job_id: String,
     pub network_id: String,
     pub workload_kind: WorkloadKind,
+    pub runtime_family: RuntimeFamily,
+    pub runtime_mode: RuntimeMode,
+    pub ownership_mode: RuntimeOwnershipMode,
+    pub trainer_backend: ExternalTrainerBackend,
     pub status: String,
     pub model_version_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

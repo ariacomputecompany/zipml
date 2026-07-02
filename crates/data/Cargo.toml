@@ -1,0 +1,9 @@
+[package]
+name = "data"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+shared = { package = "shared", path = "../shared" }
+thiserror = "2"

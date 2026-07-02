@@ -53,6 +53,8 @@ fn rollout_contracts_round_trip() {
         actor_model_version_id: "model-v2".to_string(),
         policy_sequence: 7,
         reference_model_version_id: Some("model-ref-v1".to_string()),
+        policy_logprob_micros: Some(-1_240),
+        reference_logprob_micros: Some(-1_263),
         reward: Some(RewardAttachment {
             reward_model_version_id: "reward-v1".to_string(),
             score_micros: 420_000,

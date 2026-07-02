@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use crate::architecture::{ExternalTrainerBackend, RuntimeFamily, RuntimeOwnershipMode};
 use crate::data::{
-    DataArtifactKind, DataCursorKind, DataLeaseState, DataRequeueReason, DataRetentionPolicyKind,
-    DatasetShardState, ReplayDedupScope, ReplayIntegrityStatus, ReplayTraceState,
+    CorpusSourceKind, CorpusTransformKind, CurriculumStrategy, DataArtifactKind, DataCursorKind,
+    DataLeaseState, DataRequeueReason, DataRetentionPolicyKind, DatasetShardState,
+    HardNegativeViolationKind, ReplayDedupScope, ReplayIntegrityStatus, ReplayTraceState,
+    TeacherInferenceMode, TrajectoryQualityLabel,
 };
 use crate::domain::{
     ArtifactChunkManifest, ArtifactManifest, ArtifactTier, CheckpointRestoreCompatibility,
@@ -11,16 +14,22 @@ use crate::domain::{
 use crate::failover::{RecoveryFailureKind, RecoveryRoleState, StaleWorkAction};
 use crate::rollout::RolloutRoutingProvenance;
 use crate::runtime::{
-    ExecutionIslandClass, RoleKind, TransportCapabilityTier, WorkClaimMode, WorkloadKind,
+    ExecutionIslandClass, RoleKind, RuntimeMode, TransportCapabilityTier, WorkClaimMode,
+    WorkloadKind,
+};
+use crate::security::{
+    ArtifactPublicationProvenanceRecord, DatasetProvenanceRecord, DestructiveActionPolicyRecord,
+    SandboxPolicyRecord, SecretHandlingPolicyRecord, TeacherModelRunProvenanceRecord,
 };
 use crate::status::{
     ArtifactTransferSessionStatus, CheckpointRestoreStatus, RetentionPolicyStatus,
     RolloutEngineMemoryRegionStatus,
 };
-use crate::{
-    ProviderCompatibilityClass, RolloutDeterminismMode, RolloutWeightRefitMethod,
+use crate::verification::{
+    GateStatus, ReleaseStage, VerificationMetricSnapshot, VerificationProviderShape,
+    VerificationRunnerKind,
 };
-use crate::verification::{GateStatus, ReleaseStage, VerificationRunnerKind};
+use crate::{ProviderCompatibilityClass, RolloutDeterminismMode, RolloutWeightRefitMethod};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +43,13 @@ pub enum PersistenceEntityKind {
     DatasetShardLease,
     DatasetProgressCursor,
     DatasetCacheEntry,
+    CorpusSource,
+    TeacherOrchestrationRun,
+    NormalizedTrajectory,
+    DatasetLineageRecord,
+    HardNegativeRecord,
+    CurriculumSnapshot,
+    CurriculumStage,
     ReplayTrace,
     ReplayTraceIngestion,
     ReplayTraceIndex,
@@ -69,6 +85,12 @@ pub enum PersistenceEntityKind {
     VerificationRun,
     ReleaseGateReport,
     WorkerTrust,
+    TeacherModelRunProvenance,
+    DatasetProvenance,
+    ArtifactPublicationProvenance,
+    SecretHandlingPolicy,
+    SandboxPolicy,
+    DestructiveActionPolicy,
     ArtifactAccessPolicy,
     PolicyPublicationAuthorization,
     PeerConnectivityPolicy,
@@ -271,6 +293,111 @@ pub struct DatasetCacheEntryRecord {
     pub local_path: Option<String>,
     pub bytes_cached: u64,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorpusSourceRecord {
+    pub source_id: String,
+    pub dataset_id: String,
+    pub source_kind: CorpusSourceKind,
+    pub source_uri: String,
+    pub source_revision: String,
+    pub content_hash: String,
+    pub license_label: String,
+    pub attribution: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeacherOrchestrationRunRecord {
+    pub teacher_run_id: String,
+    pub dataset_id: String,
+    pub source_id: String,
+    pub teacher_model_version_id: String,
+    pub inference_mode: TeacherInferenceMode,
+    pub prompt_contract_id: String,
+    pub decoding_profile: String,
+    pub sample_count: u64,
+    pub token_count: u64,
+    pub trace_uri: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NormalizedTrajectoryRecord {
+    pub trajectory_id: String,
+    pub dataset_id: String,
+    pub source_id: String,
+    pub source_kind: CorpusSourceKind,
+    pub quality_label: TrajectoryQualityLabel,
+    pub task_category: String,
+    pub language: String,
+    pub turn_count: u32,
+    pub tool_call_count: u32,
+    pub token_count: u64,
+    pub difficulty_score: u32,
+    pub failure_tags: Vec<String>,
+    pub lineage_id: String,
+    pub content_hash: String,
+    pub storage_uri: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetLineageRecordRow {
+    pub lineage_id: String,
+    pub dataset_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_shard_id: Option<String>,
+    pub source_id: String,
+    pub source_kind: CorpusSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teacher_run_id: Option<String>,
+    pub transform_kind: CorpusTransformKind,
+    pub transform_fingerprint: String,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardNegativeRecordRow {
+    pub hard_negative_id: String,
+    pub dataset_id: String,
+    pub anchor_trajectory_id: String,
+    pub negative_trajectory_id: String,
+    pub violation_kind: HardNegativeViolationKind,
+    pub mining_strategy: String,
+    pub score_margin: i32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CurriculumSnapshotRecord {
+    pub curriculum_id: String,
+    pub workload_kind: WorkloadKind,
+    pub strategy: CurriculumStrategy,
+    pub source_dataset_ids: Vec<String>,
+    pub seed: u64,
+    pub stage_count: u32,
+    pub materialized_sample_count: u64,
+    pub hard_negative_count: u64,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CurriculumStageRecord {
+    pub stage_id: String,
+    pub curriculum_id: String,
+    pub stage_index: u32,
+    pub dataset_id: String,
+    pub minimum_difficulty: u32,
+    pub maximum_difficulty: u32,
+    pub sample_budget: u64,
+    pub hard_negative_ratio_bps: u32,
+    pub trajectory_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -519,6 +646,10 @@ pub struct TrainingJobRecord {
     pub job_id: String,
     pub network_id: String,
     pub workload_kind: WorkloadKind,
+    pub runtime_family: RuntimeFamily,
+    pub runtime_mode: RuntimeMode,
+    pub ownership_mode: RuntimeOwnershipMode,
+    pub trainer_backend: ExternalTrainerBackend,
     pub status: String,
     pub model_version_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -771,9 +902,15 @@ pub struct VerificationRunRecord {
     pub runner_kind: VerificationRunnerKind,
     pub status: GateStatus,
     pub deterministic_seed: u64,
+    pub provider_shape: VerificationProviderShape,
     pub host_backed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_record_path: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::verification::verification_metrics_are_empty"
+    )]
+    pub metrics: VerificationMetricSnapshot,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
@@ -793,9 +930,16 @@ pub struct ReleaseGateReportRecord {
     pub created_at: String,
 }
 
+pub type PersistedTeacherModelRunProvenanceRecord = TeacherModelRunProvenanceRecord;
+pub type PersistedDatasetProvenanceRecord = DatasetProvenanceRecord;
+pub type PersistedArtifactPublicationProvenanceRecord = ArtifactPublicationProvenanceRecord;
+pub type PersistedSecretHandlingPolicyRecord = SecretHandlingPolicyRecord;
+pub type PersistedSandboxPolicyRecord = SandboxPolicyRecord;
+pub type PersistedDestructiveActionPolicyRecord = DestructiveActionPolicyRecord;
+
 pub fn canonical_schema_manifest() -> SchemaManifest {
     SchemaManifest {
-        schema_version: 7,
+        schema_version: 8,
         tables: vec![
             table(
                 "networks",
@@ -909,6 +1053,86 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("dataset_shard_id"),
                     text("device_id"),
                     ts("updated_at"),
+                ],
+            ),
+            table(
+                "corpus_sources",
+                PersistenceEntityKind::CorpusSource,
+                vec![
+                    pk("source_id"),
+                    text("dataset_id"),
+                    text("source_kind"),
+                    text("content_hash"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "teacher_orchestration_runs",
+                PersistenceEntityKind::TeacherOrchestrationRun,
+                vec![
+                    pk("teacher_run_id"),
+                    text("dataset_id"),
+                    text("source_id"),
+                    text("teacher_model_version_id"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "normalized_trajectories",
+                PersistenceEntityKind::NormalizedTrajectory,
+                vec![
+                    pk("trajectory_id"),
+                    text("dataset_id"),
+                    text("source_id"),
+                    text("quality_label"),
+                    json_col("failure_tags"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "dataset_lineage_records",
+                PersistenceEntityKind::DatasetLineageRecord,
+                vec![
+                    pk("lineage_id"),
+                    text("dataset_id"),
+                    text("source_id"),
+                    text("transform_kind"),
+                    text("content_hash"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "hard_negative_records",
+                PersistenceEntityKind::HardNegativeRecord,
+                vec![
+                    pk("hard_negative_id"),
+                    text("dataset_id"),
+                    text("anchor_trajectory_id"),
+                    text("negative_trajectory_id"),
+                    text("violation_kind"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "curriculum_snapshots",
+                PersistenceEntityKind::CurriculumSnapshot,
+                vec![
+                    pk("curriculum_id"),
+                    text("workload_kind"),
+                    text("strategy"),
+                    bigint("seed"),
+                    ts("created_at"),
+                ],
+            ),
+            table(
+                "curriculum_stages",
+                PersistenceEntityKind::CurriculumStage,
+                vec![
+                    pk("stage_id"),
+                    text("curriculum_id"),
+                    text("dataset_id"),
+                    json_col("trajectory_ids"),
+                    bigint("sample_budget"),
                 ],
             ),
             table(
@@ -1302,6 +1526,73 @@ pub fn canonical_schema_manifest() -> SchemaManifest {
                     text("trust_tier"),
                     text("attestation_mode"),
                     ts("verified_at"),
+                ],
+            ),
+            table(
+                "teacher_model_run_provenance",
+                PersistenceEntityKind::TeacherModelRunProvenance,
+                vec![
+                    pk("teacher_run_id"),
+                    text("network_id"),
+                    text("job_id"),
+                    text("provider"),
+                    ts("generated_at"),
+                ],
+            ),
+            table(
+                "dataset_provenance_records",
+                PersistenceEntityKind::DatasetProvenance,
+                vec![
+                    pk("provenance_id"),
+                    text("dataset_shard_id"),
+                    text("source_kind"),
+                    text("content_hash"),
+                    ts("imported_at"),
+                ],
+            ),
+            table(
+                "artifact_publication_provenance",
+                PersistenceEntityKind::ArtifactPublicationProvenance,
+                vec![
+                    pk("provenance_id"),
+                    text("resource_kind"),
+                    text("resource_id"),
+                    text("publication_channel"),
+                    ts("published_at"),
+                ],
+            ),
+            table(
+                "secret_handling_policies",
+                PersistenceEntityKind::SecretHandlingPolicy,
+                vec![
+                    pk("policy_id"),
+                    text("network_id"),
+                    text("scope"),
+                    text("backend"),
+                    ts("updated_at"),
+                ],
+            ),
+            table(
+                "sandbox_policies",
+                PersistenceEntityKind::SandboxPolicy,
+                vec![
+                    pk("policy_id"),
+                    text("network_id"),
+                    text("workload_kind"),
+                    text("filesystem_mode"),
+                    text("network_mode"),
+                    ts("updated_at"),
+                ],
+            ),
+            table(
+                "destructive_action_policies",
+                PersistenceEntityKind::DestructiveActionPolicy,
+                vec![
+                    pk("policy_id"),
+                    text("network_id"),
+                    text("action_kind"),
+                    text("approval_mode"),
+                    ts("updated_at"),
                 ],
             ),
             table(

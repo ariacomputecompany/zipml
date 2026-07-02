@@ -3,21 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::connectivity::{DeviceConnectivityState, DirectPeerCandidate, PeerPunchPlan};
 use crate::provider::{BackendContractDescriptor, ProviderCompatibilityClass};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
     FitFirst,
+    #[default]
     ThroughputFirst,
     LatencyFirst,
     ResilientEdge,
     SyncTrain,
     AsyncTrain,
-}
-
-impl Default for RuntimeMode {
-    fn default() -> Self {
-        Self::ThroughputFirst
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,6 +22,7 @@ pub enum WorkloadKind {
     AdapterSft,
     Dpo,
     Orpo,
+    Kto,
     OnlineDpo,
     RewardModel,
     RlRollout,
@@ -60,19 +56,14 @@ pub enum RoleKind {
     DatasetCache,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkClaimMode {
+    #[default]
     Any,
     Rollout,
     Learner,
     Evaluation,
-}
-
-impl Default for WorkClaimMode {
-    fn default() -> Self {
-        Self::Any
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

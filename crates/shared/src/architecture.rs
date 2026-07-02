@@ -18,7 +18,10 @@ impl RuntimeFamily {
         match workload_kind {
             WorkloadKind::RlRollout | WorkloadKind::Evaluation => Self::Rollout,
             WorkloadKind::Sft | WorkloadKind::AdapterSft | WorkloadKind::RewardModel => Self::Sft,
-            WorkloadKind::Dpo | WorkloadKind::Orpo | WorkloadKind::OnlineDpo => Self::Preference,
+            WorkloadKind::Dpo
+            | WorkloadKind::Orpo
+            | WorkloadKind::Kto
+            | WorkloadKind::OnlineDpo => Self::Preference,
             WorkloadKind::RlLearn => Self::Rl,
             WorkloadKind::SyncTrain => Self::SyncTrain,
             WorkloadKind::AsyncTrain => Self::AsyncTrain,
@@ -36,6 +39,7 @@ pub enum RuntimeOwnershipMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalTrainerBackend {
+    ZipmlNative,
     Trl,
     OpenRlhf,
     Unsloth,
@@ -119,7 +123,7 @@ pub struct WorkloadSupportPolicy {
     pub optional_roles: Vec<RoleKind>,
     pub ownership_mode: RuntimeOwnershipMode,
     #[serde(default)]
-    pub allowed_external_backends: Vec<ExternalTrainerBackend>,
+    pub allowed_trainer_backends: Vec<ExternalTrainerBackend>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,7 +166,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
                 RoleKind::Aggregator,
             ],
             ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
-            allowed_external_backends: Vec::new(),
+            allowed_trainer_backends: vec![ExternalTrainerBackend::ZipmlNative],
         },
         WorkloadSupportPolicy {
             workload_kind: WorkloadKind::Evaluation,
@@ -171,7 +175,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Actor],
             optional_roles: vec![RoleKind::Verifier, RoleKind::Aggregator],
             ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
-            allowed_external_backends: Vec::new(),
+            allowed_trainer_backends: vec![ExternalTrainerBackend::ZipmlNative],
         },
         WorkloadSupportPolicy {
             workload_kind: WorkloadKind::Sft,
@@ -184,7 +188,8 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             optional_roles: vec![RoleKind::DatasetCache],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::Unsloth,
                 ExternalTrainerBackend::LlamaFactory,
@@ -201,7 +206,8 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             optional_roles: vec![RoleKind::DatasetCache],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::Unsloth,
                 ExternalTrainerBackend::LlamaFactory,
@@ -214,7 +220,8 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             optional_roles: vec![RoleKind::DatasetCache],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::LlamaFactory,
             ],
@@ -230,7 +237,8 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ],
             optional_roles: vec![RoleKind::DatasetCache],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -247,7 +255,26 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             ],
             optional_roles: vec![RoleKind::DatasetCache],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::Trl,
+                ExternalTrainerBackend::OpenRlhf,
+                ExternalTrainerBackend::LlamaFactory,
+            ],
+        },
+        WorkloadSupportPolicy {
+            workload_kind: WorkloadKind::Kto,
+            runtime_family: RuntimeFamily::Preference,
+            supported_runtime_modes: vec![RuntimeMode::FitFirst, RuntimeMode::ThroughputFirst],
+            required_roles: vec![
+                RoleKind::Learner,
+                RoleKind::ReferenceModel,
+                RoleKind::CheckpointStore,
+            ],
+            optional_roles: vec![RoleKind::DatasetCache],
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -269,7 +296,8 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
                 RoleKind::Aggregator,
             ],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
                 ExternalTrainerBackend::Trl,
                 ExternalTrainerBackend::OpenRlhf,
                 ExternalTrainerBackend::LlamaFactory,
@@ -291,7 +319,10 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
                 RoleKind::Aggregator,
             ],
             ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
-            allowed_external_backends: vec![ExternalTrainerBackend::OpenRlhf],
+            allowed_trainer_backends: vec![
+                ExternalTrainerBackend::ZipmlNative,
+                ExternalTrainerBackend::OpenRlhf,
+            ],
         },
         WorkloadSupportPolicy {
             workload_kind: WorkloadKind::SyncTrain,
@@ -300,7 +331,7 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             optional_roles: vec![RoleKind::Aggregator],
             ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
-            allowed_external_backends: Vec::new(),
+            allowed_trainer_backends: vec![ExternalTrainerBackend::ZipmlNative],
         },
         WorkloadSupportPolicy {
             workload_kind: WorkloadKind::AsyncTrain,
@@ -309,9 +340,16 @@ pub fn canonical_workload_support_matrix() -> Vec<WorkloadSupportPolicy> {
             required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
             optional_roles: vec![RoleKind::Aggregator],
             ownership_mode: RuntimeOwnershipMode::ZipmlOwnsLoop,
-            allowed_external_backends: Vec::new(),
+            allowed_trainer_backends: vec![ExternalTrainerBackend::ZipmlNative],
         },
     ]
+}
+
+pub fn canonical_workload_support_policy(workload_kind: WorkloadKind) -> WorkloadSupportPolicy {
+    canonical_workload_support_matrix()
+        .into_iter()
+        .find(|entry| entry.workload_kind == workload_kind)
+        .expect("every workload kind must have a support policy")
 }
 
 pub fn canonical_trainer_interop_policies() -> Vec<TrainerInteropPolicy> {
@@ -577,12 +615,9 @@ pub fn validate_single_production_path(
     workload_kind: WorkloadKind,
     runtime_mode: RuntimeMode,
     ownership_mode: RuntimeOwnershipMode,
-    external_backend: Option<ExternalTrainerBackend>,
+    trainer_backend: ExternalTrainerBackend,
 ) -> Result<(), ArchitectureViolation> {
-    let policy = canonical_workload_support_matrix()
-        .into_iter()
-        .find(|entry| entry.workload_kind == workload_kind)
-        .expect("every workload kind must have a support policy");
+    let policy = canonical_workload_support_policy(workload_kind);
 
     if !policy.supported_runtime_modes.contains(&runtime_mode) {
         return Err(ArchitectureViolation {
@@ -604,34 +639,14 @@ pub fn validate_single_production_path(
         });
     }
 
-    match external_backend {
-        Some(backend) => {
-            if ownership_mode != RuntimeOwnershipMode::EmbeddedTrainerBackend {
-                return Err(ArchitectureViolation {
-                    code: "external_backend_without_embedded_boundary".to_string(),
-                    message: "external trainer backends are only allowed inside an embedded trainer boundary".to_string(),
-                });
-            }
-
-            if !policy.allowed_external_backends.contains(&backend) {
-                return Err(ArchitectureViolation {
-                    code: "unsupported_external_backend".to_string(),
-                    message: format!("{backend:?} is not allowed for {:?}", policy.runtime_family),
-                });
-            }
-        }
-        None => {
-            if ownership_mode == RuntimeOwnershipMode::EmbeddedTrainerBackend
-                && !policy.allowed_external_backends.is_empty()
-            {
-                return Err(ArchitectureViolation {
-                    code: "missing_embedded_backend".to_string(),
-                    message: format!(
-                        "{workload_kind:?} requires an explicit embedded trainer backend to avoid hidden local loops"
-                    ),
-                });
-            }
-        }
+    if !policy.allowed_trainer_backends.contains(&trainer_backend) {
+        return Err(ArchitectureViolation {
+            code: "unsupported_trainer_backend".to_string(),
+            message: format!(
+                "{trainer_backend:?} is not allowed for {:?}",
+                policy.runtime_family
+            ),
+        });
     }
 
     Ok(())

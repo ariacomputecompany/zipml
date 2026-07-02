@@ -117,6 +117,97 @@ pub enum AuthorizationDeniedReason {
     AttestationExpired,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeacherModelProviderKind {
+    OpenAi,
+    Anthropic,
+    Google,
+    Meta,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetSourceKind {
+    HumanAuthored,
+    TeacherGenerated,
+    RepoIngested,
+    PublicCorpus,
+    ReplayDerived,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationChannelKind {
+    InternalRegistry,
+    HuggingFace,
+    FileExport,
+    PartnerDelivery,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LicenseReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretBackendKind {
+    Env,
+    OsKeychain,
+    Vault,
+    KmsWrappedFile,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretScopeKind {
+    Worker,
+    Job,
+    Publication,
+    DatasetIngestion,
+    TeacherOrchestration,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxFilesystemMode {
+    ReadOnly,
+    WorkspaceWrite,
+    HostWrite,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxNetworkMode {
+    Disabled,
+    Allowlisted,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernedActionKind {
+    ShellCommand,
+    GitHistoryRewrite,
+    GitPush,
+    ExternalPublication,
+    DatasetRetirement,
+    SecretMaterialization,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DestructiveApprovalMode {
+    OperatorOnly,
+    DualControl,
+    AutomatedWithTrace,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerTrustProfile {
     pub device_id: String,
@@ -349,6 +440,332 @@ pub struct SensitiveActionAuditEventRecord {
     pub occurred_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeacherModelRunProvenance {
+    pub teacher_run_id: String,
+    pub network_id: String,
+    pub job_id: String,
+    pub provider: TeacherModelProviderKind,
+    pub model_reference: String,
+    pub prompt_contract_hash: String,
+    pub sampling_config_hash: String,
+    pub output_schema_hash: String,
+    pub approved_output_license: String,
+    pub retained_for_training: bool,
+    pub generated_at: String,
+}
+
+impl TeacherModelRunProvenance {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.teacher_run_id.is_empty()
+            || self.network_id.is_empty()
+            || self.job_id.is_empty()
+            || self.model_reference.is_empty()
+        {
+            return Err("teacher provenance requires stable identity fields".to_string());
+        }
+        if self.prompt_contract_hash.is_empty()
+            || self.sampling_config_hash.is_empty()
+            || self.output_schema_hash.is_empty()
+        {
+            return Err(
+                "teacher provenance requires prompt, sampling, and schema hashes".to_string(),
+            );
+        }
+        if self.retained_for_training && self.approved_output_license.is_empty() {
+            return Err(
+                "teacher provenance retained for training requires an approved output license"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeacherModelRunProvenanceRecord {
+    pub teacher_run_id: String,
+    pub network_id: String,
+    pub job_id: String,
+    pub provider: String,
+    pub model_reference: String,
+    pub prompt_contract_hash: String,
+    pub sampling_config_hash: String,
+    pub output_schema_hash: String,
+    pub approved_output_license: String,
+    pub retained_for_training: bool,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetProvenance {
+    pub provenance_id: String,
+    pub dataset_shard_id: String,
+    pub source_kind: DatasetSourceKind,
+    pub source_uri: String,
+    pub content_hash: String,
+    pub license_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_spdx_id: Option<String>,
+    pub attribution_required: bool,
+    pub contains_pii: bool,
+    pub contains_synthetic_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teacher_run_id: Option<String>,
+    pub imported_at: String,
+}
+
+impl DatasetProvenance {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.provenance_id.is_empty()
+            || self.dataset_shard_id.is_empty()
+            || self.source_uri.is_empty()
+            || self.content_hash.is_empty()
+        {
+            return Err(
+                "dataset provenance requires stable shard, source, and hash fields".to_string(),
+            );
+        }
+        if self.contains_synthetic_data && self.teacher_run_id.is_none() {
+            return Err(
+                "synthetic dataset provenance requires a teacher_run_id for auditability"
+                    .to_string(),
+            );
+        }
+        if self.attribution_required && self.license_label.is_empty() {
+            return Err("attribution-required datasets must declare a license label".to_string());
+        }
+        if matches!(self.license_spdx_id.as_deref(), Some("")) {
+            return Err("license_spdx_id cannot be empty when provided".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetProvenanceRecord {
+    pub provenance_id: String,
+    pub dataset_shard_id: String,
+    pub source_kind: String,
+    pub source_uri: String,
+    pub content_hash: String,
+    pub license_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license_spdx_id: Option<String>,
+    pub attribution_required: bool,
+    pub contains_pii: bool,
+    pub contains_synthetic_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teacher_run_id: Option<String>,
+    pub imported_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactPublicationProvenance {
+    pub provenance_id: String,
+    pub resource_kind: SecuredResourceKind,
+    pub resource_id: String,
+    pub publication_channel: PublicationChannelKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub source_dataset_shard_ids: Vec<String>,
+    #[serde(default)]
+    pub source_replay_trace_ids: Vec<String>,
+    pub lineage_hash: String,
+    pub license_review_status: LicenseReviewStatus,
+    pub published_by_device_id: String,
+    pub published_at: String,
+}
+
+impl ArtifactPublicationProvenance {
+    pub fn validate(&self) -> Result<(), String> {
+        let has_lineage_parent = self.source_checkpoint_id.is_some()
+            || !self.source_dataset_shard_ids.is_empty()
+            || !self.source_replay_trace_ids.is_empty();
+        if !has_lineage_parent {
+            return Err(
+                "artifact publication provenance requires at least one checkpoint, dataset, or replay parent"
+                    .to_string(),
+            );
+        }
+        if self.provenance_id.is_empty()
+            || self.resource_id.is_empty()
+            || self.lineage_hash.is_empty()
+            || self.published_by_device_id.is_empty()
+        {
+            return Err(
+                "artifact publication provenance requires stable identity and lineage".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactPublicationProvenanceRecord {
+    pub provenance_id: String,
+    pub resource_kind: String,
+    pub resource_id: String,
+    pub publication_channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub source_dataset_shard_ids: Vec<String>,
+    #[serde(default)]
+    pub source_replay_trace_ids: Vec<String>,
+    pub lineage_hash: String,
+    pub license_review_status: String,
+    pub published_by_device_id: String,
+    pub published_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretHandlingPolicy {
+    pub policy_id: String,
+    pub network_id: String,
+    pub scope: SecretScopeKind,
+    pub backend: SecretBackendKind,
+    pub allow_env_injection: bool,
+    pub allow_plaintext_persistence: bool,
+    pub require_redaction_in_logs: bool,
+    pub max_ttl_seconds: u64,
+    pub updated_at: String,
+}
+
+impl SecretHandlingPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.policy_id.is_empty() || self.network_id.is_empty() {
+            return Err("secret handling policy requires stable identity fields".to_string());
+        }
+        if self.max_ttl_seconds == 0 {
+            return Err(
+                "secret handling policy must define a positive max_ttl_seconds".to_string(),
+            );
+        }
+        if !self.allow_env_injection && matches!(self.backend, SecretBackendKind::Env) {
+            return Err("env-backed secrets require allow_env_injection".to_string());
+        }
+        if self.allow_plaintext_persistence && self.require_redaction_in_logs {
+            return Err(
+                "plaintext secret persistence is incompatible with required log redaction"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretHandlingPolicyRecord {
+    pub policy_id: String,
+    pub network_id: String,
+    pub scope: String,
+    pub backend: String,
+    pub allow_env_injection: bool,
+    pub allow_plaintext_persistence: bool,
+    pub require_redaction_in_logs: bool,
+    pub max_ttl_seconds: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    pub policy_id: String,
+    pub network_id: String,
+    pub workload_kind: WorkloadKind,
+    pub filesystem_mode: SandboxFilesystemMode,
+    pub network_mode: SandboxNetworkMode,
+    pub allow_shell_commands: bool,
+    pub allow_git_writes: bool,
+    pub allow_binary_execution: bool,
+    pub allow_model_publication: bool,
+    pub require_audit_trail: bool,
+    pub updated_at: String,
+}
+
+impl SandboxPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.policy_id.is_empty() || self.network_id.is_empty() {
+            return Err("sandbox policy requires stable identity fields".to_string());
+        }
+        if !self.allow_shell_commands && self.allow_binary_execution {
+            return Err("binary execution requires shell command permission".to_string());
+        }
+        if self.allow_model_publication && matches!(self.network_mode, SandboxNetworkMode::Disabled)
+        {
+            return Err("model publication requires network access".to_string());
+        }
+        if matches!(self.filesystem_mode, SandboxFilesystemMode::HostWrite)
+            && !self.require_audit_trail
+        {
+            return Err("host-write sandboxes require an audit trail".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxPolicyRecord {
+    pub policy_id: String,
+    pub network_id: String,
+    pub workload_kind: String,
+    pub filesystem_mode: String,
+    pub network_mode: String,
+    pub allow_shell_commands: bool,
+    pub allow_git_writes: bool,
+    pub allow_binary_execution: bool,
+    pub allow_model_publication: bool,
+    pub require_audit_trail: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DestructiveActionPolicy {
+    pub policy_id: String,
+    pub network_id: String,
+    pub action_kind: GovernedActionKind,
+    pub approval_mode: DestructiveApprovalMode,
+    pub allow_when_worktree_dirty: bool,
+    pub allow_force: bool,
+    pub require_provenance_reference: bool,
+    pub updated_at: String,
+}
+
+impl DestructiveActionPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.policy_id.is_empty() || self.network_id.is_empty() {
+            return Err("destructive action policy requires stable identity fields".to_string());
+        }
+        if self.allow_force && matches!(self.approval_mode, DestructiveApprovalMode::OperatorOnly) {
+            return Err(
+                "forceful destructive actions require dual control or trace automation".to_string(),
+            );
+        }
+        if self.require_provenance_reference
+            && matches!(self.action_kind, GovernedActionKind::SecretMaterialization)
+        {
+            return Err(
+                "secret materialization cannot rely on provenance references in place of secret policy"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DestructiveActionPolicyRecord {
+    pub policy_id: String,
+    pub network_id: String,
+    pub action_kind: String,
+    pub approval_mode: String,
+    pub allow_when_worktree_dirty: bool,
+    pub allow_force: bool,
+    pub require_provenance_reference: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -637,14 +1054,14 @@ fn access_mode_for_action(action: SensitiveActionKind) -> ArtifactAccessMode {
 }
 
 fn access_mode_allows(policy_mode: &str, requested_mode: ArtifactAccessMode) -> bool {
-    match (policy_mode, requested_mode) {
-        ("read", ArtifactAccessMode::Read) => true,
-        ("write", ArtifactAccessMode::Write) => true,
-        ("read_write", ArtifactAccessMode::Read) => true,
-        ("read_write", ArtifactAccessMode::Write) => true,
-        ("admin", _) => true,
-        _ => false,
-    }
+    matches!(
+        (policy_mode, requested_mode),
+        ("read", ArtifactAccessMode::Read)
+            | ("write", ArtifactAccessMode::Write)
+            | ("read_write", ArtifactAccessMode::Read)
+            | ("read_write", ArtifactAccessMode::Write)
+            | ("admin", _)
+    )
 }
 
 fn trust_tier_allows(actual: &str, required: &str) -> bool {

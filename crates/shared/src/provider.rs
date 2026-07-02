@@ -1,5 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,13 +20,17 @@ impl ExecutionProviderKind {
             Self::Cuda => "cuda",
         }
     }
+}
 
-    pub fn from_str(value: &str) -> Option<Self> {
+impl FromStr for ExecutionProviderKind {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "cpu" => Some(Self::Cpu),
-            "metal" => Some(Self::Metal),
-            "cuda" => Some(Self::Cuda),
-            _ => None,
+            "cpu" => Ok(Self::Cpu),
+            "metal" => Ok(Self::Metal),
+            "cuda" => Ok(Self::Cuda),
+            _ => Err(()),
         }
     }
 }
@@ -139,7 +144,10 @@ impl BackendContractDescriptor {
             supports_rl_training: !matches!(provider, ExecutionProviderKind::Cpu),
             supports_deterministic_inference: !matches!(provider, ExecutionProviderKind::Cpu),
             supports_distributed_weight_refit: matches!(provider, ExecutionProviderKind::Cuda),
-            supports_distributed_checkpoint_reshape: !matches!(provider, ExecutionProviderKind::Cpu),
+            supports_distributed_checkpoint_reshape: !matches!(
+                provider,
+                ExecutionProviderKind::Cpu
+            ),
             supports_routing_replay: !matches!(provider, ExecutionProviderKind::Cpu),
             fast_path_eligible: true,
             memory_model,
@@ -223,8 +231,7 @@ impl BackendContractDescriptor {
                 self.provider.as_str()
             ));
         }
-        if self.supports_distributed_weight_refit
-            && !self.verified_runtime.distributed_weight_refit
+        if self.supports_distributed_weight_refit && !self.verified_runtime.distributed_weight_refit
         {
             return Err(format!(
                 "provider {} advertises distributed weight refit without runtime verification",
@@ -265,7 +272,8 @@ impl BackendContractDescriptor {
         self.supports_rl_training.hash(&mut hasher);
         self.supports_deterministic_inference.hash(&mut hasher);
         self.supports_distributed_weight_refit.hash(&mut hasher);
-        self.supports_distributed_checkpoint_reshape.hash(&mut hasher);
+        self.supports_distributed_checkpoint_reshape
+            .hash(&mut hasher);
         self.supports_routing_replay.hash(&mut hasher);
         self.fast_path_eligible.hash(&mut hasher);
         self.memory_model.hash(&mut hasher);

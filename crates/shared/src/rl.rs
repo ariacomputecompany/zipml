@@ -346,7 +346,8 @@ pub fn evaluate_rl_replay_candidate(
             contract.replay_filter.max_policy_lag
         }
     };
-    let allowed_policy_lag = base_allowed_policy_lag.max(contract.stale_replay_correction.hard_policy_lag);
+    let allowed_policy_lag =
+        base_allowed_policy_lag.max(contract.stale_replay_correction.hard_policy_lag);
 
     if observed_policy_lag > allowed_policy_lag {
         return rejected(
@@ -447,7 +448,8 @@ pub fn evaluate_rl_replay_candidate(
         }
     }
 
-    let correction_mode = if observed_policy_lag > contract.stale_replay_correction.soft_policy_lag {
+    let correction_mode = if observed_policy_lag > contract.stale_replay_correction.soft_policy_lag
+    {
         match contract.stale_replay_correction.mode {
             RlStaleReplayCorrectionMode::Reject => None,
             mode => Some(mode),
@@ -457,7 +459,10 @@ pub fn evaluate_rl_replay_candidate(
     };
     let importance_weight_micros = correction_mode.map(|_| {
         let lag = observed_policy_lag.max(1);
-        (contract.stale_replay_correction.max_importance_weight_micros / lag)
+        (contract
+            .stale_replay_correction
+            .max_importance_weight_micros
+            / lag)
             .max(1)
     });
 
@@ -544,17 +549,17 @@ pub fn recover_rl_learner_update(
         }
     }
 
-    if publication.require_checkpoint && state.phase == RlLearnerUpdatePhase::CommitPending {
-        if policy.rebuild_from_replay_on_missing_checkpoint
-            && !state.admitted_replay_trace_ids.is_empty()
-        {
-            return RlRecoveryDecision {
-                action: RlRecoveryAction::RebuildFromReplay,
-                next_phase: RlLearnerUpdatePhase::PendingReplay,
-                checkpoint_id: None,
-                reason: "checkpoint missing before policy publication".to_string(),
-            };
-        }
+    if publication.require_checkpoint
+        && state.phase == RlLearnerUpdatePhase::CommitPending
+        && policy.rebuild_from_replay_on_missing_checkpoint
+        && !state.admitted_replay_trace_ids.is_empty()
+    {
+        return RlRecoveryDecision {
+            action: RlRecoveryAction::RebuildFromReplay,
+            next_phase: RlLearnerUpdatePhase::PendingReplay,
+            checkpoint_id: None,
+            reason: "checkpoint missing before policy publication".to_string(),
+        };
     }
 
     if policy.rebuild_from_replay_on_missing_checkpoint

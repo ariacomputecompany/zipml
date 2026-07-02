@@ -329,6 +329,10 @@ pub struct RolloutSampleTrace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_model_version_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_logprob_micros: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_logprob_micros: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reward: Option<RewardAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<VerifierAttachment>,

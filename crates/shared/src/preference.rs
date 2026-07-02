@@ -7,6 +7,7 @@ use crate::runtime::WorkloadKind;
 pub enum PreferenceOptimizationMethod {
     Dpo,
     Orpo,
+    Kto,
     OnlineDpo,
 }
 
@@ -15,6 +16,7 @@ impl PreferenceOptimizationMethod {
         match self {
             Self::Dpo => WorkloadKind::Dpo,
             Self::Orpo => WorkloadKind::Orpo,
+            Self::Kto => WorkloadKind::Kto,
             Self::OnlineDpo => WorkloadKind::OnlineDpo,
         }
     }

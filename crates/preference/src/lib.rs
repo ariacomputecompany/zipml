@@ -3,15 +3,19 @@ use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+pub mod backend;
+pub mod runtime;
+pub mod types;
+
 use shared::{
     authorize_runtime_request, ArtifactAccessPolicyRecord, ArtifactTier, AuthorizationDeniedReason,
-    AuthorizationRequest, AuthorizationStatus, CheckpointRecord,
-    CheckpointRestoreCompatibility, DataLeaseState, DatasetProgressCursorRecord, DatasetShard,
-    DatasetShardLeaseRecord, EvaluationResult, PreferenceOptimizationMethod, PreferenceShard,
-    PreferenceShardSourceKind, PreferenceVersionBinding, PreferenceWindowContract,
-    PreferenceWorkloadContract, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, RoleKind, RolePermissionPolicyRecord,
-    RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent,
+    AuthorizationRequest, AuthorizationStatus, CheckpointRecord, CheckpointRestoreCompatibility,
+    DataLeaseState, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
+    EvaluationResult, PreferenceOptimizationMethod, PreferenceShard, PreferenceShardSourceKind,
+    PreferenceVersionBinding, PreferenceWindowContract, PreferenceWorkloadContract,
+    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    ReplayTraceState, RoleKind, RolePermissionPolicyRecord, RuntimeFamily, RuntimeMode,
+    RuntimeOwnershipMode, RuntimeSecuritySnapshot, SecuredResourceKind, SensitiveActionAuditEvent,
     SensitiveActionKind, TrainingJob, WorkerTrustRecord, WorkloadKind,
 };
 
@@ -96,6 +100,16 @@ pub enum PreferenceRuntimeError {
         allowed_skew: u32,
     },
     CheckpointMismatch(String),
+    Backend(String),
+    MissingWindowBatch {
+        window_id: String,
+    },
+    WindowBatchPairCountMismatch {
+        window_id: String,
+        expected_pairs: u32,
+        actual_pairs: u32,
+    },
+    InvalidCheckpointReference(String),
     WindowOrderViolation {
         expected_window_id: String,
         observed_window_id: String,
@@ -224,6 +238,20 @@ impl std::fmt::Display for PreferenceRuntimeError {
                 "online batch skew exceeded for sequence {sequence_number}: min={min_pairs}, max={max_pairs}, allowed={allowed_skew}"
             ),
             Self::CheckpointMismatch(message) => write!(f, "{message}"),
+            Self::Backend(message) | Self::InvalidCheckpointReference(message) => {
+                write!(f, "{message}")
+            }
+            Self::MissingWindowBatch { window_id } => {
+                write!(f, "window batch {window_id} is missing")
+            }
+            Self::WindowBatchPairCountMismatch {
+                window_id,
+                expected_pairs,
+                actual_pairs,
+            } => write!(
+                f,
+                "window {window_id} expected {expected_pairs} pairs but source produced {actual_pairs}"
+            ),
             Self::WindowOrderViolation {
                 expected_window_id,
                 observed_window_id,
@@ -313,6 +341,8 @@ pub struct PreferenceCheckpointState {
 pub struct RuntimeCheckpoint {
     pub checkpoint_record: CheckpointRecord,
     pub runtime_state: PreferenceCheckpointState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_state_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -440,6 +470,29 @@ impl PreferenceSession {
         }))
     }
 
+    pub fn planned_steps(&self) -> Result<Vec<PreparedPreferenceStep>, PreferenceRuntimeError> {
+        self.windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                let shard = self
+                    .shard_lookup
+                    .get(&window.preference_shard_id)
+                    .ok_or_else(|| {
+                        PreferenceRuntimeError::UnknownWindow(window.window_id.clone())
+                    })?;
+                Ok(PreparedPreferenceStep {
+                    window: window.clone(),
+                    binding: self.seed.contract.version_binding.clone(),
+                    optimizer_step_on_commit: (index as u64
+                        / u64::from(self.seed.contract.gradient_accumulation_steps))
+                        + 1,
+                    source_kind: shard.source_kind,
+                })
+            })
+            .collect()
+    }
+
     pub fn commit_window(
         &mut self,
         result: PreferenceWindowResult,
@@ -472,16 +525,19 @@ impl PreferenceSession {
         self.state.running_loss_micros += u128::from(result.loss_micros);
         self.state.running_margin_micros += i128::from(result.reward_margin_micros);
         self.state.chosen_wins += u64::from(result.chosen_wins);
-        if self.state.windows_committed % u64::from(self.seed.contract.gradient_accumulation_steps)
-            == 0
+        if self
+            .state
+            .windows_committed
+            .is_multiple_of(u64::from(self.seed.contract.gradient_accumulation_steps))
         {
             self.state.optimizer_steps += 1;
         }
 
-        let checkpoint = if self.state.windows_committed
-            % u64::from(self.seed.contract.checkpoint_interval_windows)
-            == 0
-            || self.state.next_window_index == self.windows.len()
+        let checkpoint = if self.state.next_window_index == self.windows.len()
+            || self
+                .state
+                .windows_committed
+                .is_multiple_of(u64::from(self.seed.contract.checkpoint_interval_windows))
         {
             self.authorize(
                 SensitiveActionKind::WriteArtifact,
@@ -493,10 +549,11 @@ impl PreferenceSession {
             None
         };
 
-        let evaluation = if self.state.windows_committed
-            % u64::from(self.seed.contract.evaluation_interval_windows)
-            == 0
-            || self.state.next_window_index == self.windows.len()
+        let evaluation = if self.state.next_window_index == self.windows.len()
+            || self
+                .state
+                .windows_committed
+                .is_multiple_of(u64::from(self.seed.contract.evaluation_interval_windows))
         {
             Some(self.evaluation(format!("eval-{planned_window_id}"), created_at))
         } else {
@@ -548,6 +605,7 @@ impl PreferenceSession {
                 created_at: created_at.to_string(),
             },
             runtime_state: self.state.clone(),
+            backend_state_reference: None,
         }
     }
 
@@ -883,6 +941,7 @@ fn method_label(method: PreferenceOptimizationMethod) -> &'static str {
     match method {
         PreferenceOptimizationMethod::Dpo => "dpo",
         PreferenceOptimizationMethod::Orpo => "orpo",
+        PreferenceOptimizationMethod::Kto => "kto",
         PreferenceOptimizationMethod::OnlineDpo => "online_dpo",
     }
 }
@@ -1037,6 +1096,7 @@ pub fn demo_seed(workload_kind: WorkloadKind) -> PreferenceSessionSeed {
     let method = match workload_kind {
         WorkloadKind::Dpo => PreferenceOptimizationMethod::Dpo,
         WorkloadKind::Orpo => PreferenceOptimizationMethod::Orpo,
+        WorkloadKind::Kto => PreferenceOptimizationMethod::Kto,
         WorkloadKind::OnlineDpo => PreferenceOptimizationMethod::OnlineDpo,
         _ => PreferenceOptimizationMethod::Dpo,
     };
@@ -1047,6 +1107,14 @@ pub fn demo_seed(workload_kind: WorkloadKind) -> PreferenceSessionSeed {
             job_id: "job-pref-demo".to_string(),
             network_id: "net-1".to_string(),
             workload_kind,
+            runtime_family: RuntimeFamily::Preference,
+            runtime_mode: if online {
+                RuntimeMode::ThroughputFirst
+            } else {
+                RuntimeMode::FitFirst
+            },
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: shared::ExternalTrainerBackend::ZipmlNative,
             status: "running".to_string(),
             model_version_id: "policy-v2".to_string(),
             adapter_version_id: Some("adapter-v2".to_string()),
@@ -1158,6 +1226,7 @@ fn demo_runtime_security(workload_kind: WorkloadKind) -> RuntimeSecuritySnapshot
     let workload_label = match workload_kind {
         WorkloadKind::Dpo => "dpo",
         WorkloadKind::Orpo => "orpo",
+        WorkloadKind::Kto => "kto",
         WorkloadKind::OnlineDpo => "online_dpo",
         _ => unreachable!(),
     };
@@ -1200,6 +1269,10 @@ fn demo_runtime_security(workload_kind: WorkloadKind) -> RuntimeSecuritySnapshot
             checkpoint_policy("ckpt-1", "write"),
             checkpoint_policy("ckpt-2", "write"),
             checkpoint_policy("ckpt-4", "write"),
+            checkpoint_policy("job-pref-demo-pref-ckpt-000002", "write"),
+            checkpoint_policy("job-pref-demo-pref-ckpt-000004", "write"),
+            checkpoint_policy("job-pref-demo-pref-ckpt-000002", "read"),
+            checkpoint_policy("job-pref-demo-pref-ckpt-000004", "read"),
             checkpoint_policy("ckpt-restore-2", "read"),
             checkpoint_policy("ckpt-restore-1", "write"),
             checkpoint_policy("ckpt-denied", "write"),

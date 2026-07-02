@@ -1,11 +1,16 @@
 use shared::{
-    canonical_schema_manifest, DataArtifactKind, DataCursorKind, DataLeaseState, DataRequeueReason,
-    DataRetentionPolicy, DataRetentionPolicyKind, DatasetProgressCursor,
-    DatasetProgressCursorRecord, DatasetShardLease, DatasetShardLeaseRecord, DatasetShardManifest,
-    DatasetShardManifestRecord, DatasetShardState, ReplayDedupRecord, ReplayDedupRecordRow,
-    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndex, ReplayTraceIndexRecord,
+    canonical_schema_manifest, CorpusSource, CorpusSourceKind, CorpusSourceRecord,
+    CorpusTransformKind, CurriculumSnapshot, CurriculumSnapshotRecord, CurriculumStage,
+    CurriculumStageRecord, CurriculumStrategy, DataArtifactKind, DataCursorKind, DataLeaseState,
+    DataRequeueReason, DataRetentionPolicy, DataRetentionPolicyKind, DatasetLineageRecord,
+    DatasetLineageRecordRow, DatasetProgressCursor, DatasetProgressCursorRecord, DatasetShardLease,
+    DatasetShardLeaseRecord, DatasetShardManifest, DatasetShardManifestRecord, DatasetShardState,
+    HardNegativeRecord, HardNegativeRecordRow, HardNegativeViolationKind, NormalizedTrajectory,
+    NormalizedTrajectoryRecord, ReplayDedupRecord, ReplayDedupRecordRow, ReplayDedupScope,
+    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndex, ReplayTraceIndexRecord,
     ReplayTraceIngestion, ReplayTraceIngestionRecord, ReplayTraceState, ReplayVersionFilter,
-    RoleKind, WorkloadKind,
+    RoleKind, TeacherInferenceMode, TeacherOrchestrationRun, TeacherOrchestrationRunRecord,
+    TrajectoryQualityLabel, WorkloadKind,
 };
 
 fn sample_replay_trace() -> ReplayTrace {
@@ -218,6 +223,153 @@ fn replay_ingestion_index_and_dedup_preserve_corruption_and_retention_state() {
 }
 
 #[test]
+fn corpus_lineage_curriculum_and_teacher_records_round_trip() {
+    let source = CorpusSource {
+        source_id: "source-1".to_string(),
+        dataset_id: "agent-train".to_string(),
+        source_kind: CorpusSourceKind::PublicRepository,
+        source_uri: "https://github.com/example/repo".to_string(),
+        source_revision: "3f1ac0d".to_string(),
+        content_hash: "fnv1a:repo".to_string(),
+        license_label: "apache-2.0".to_string(),
+        attribution: "example/repo".to_string(),
+        created_at: "2026-07-01T00:00:00Z".to_string(),
+    };
+    let teacher = TeacherOrchestrationRun {
+        teacher_run_id: "teacher-1".to_string(),
+        dataset_id: "agent-train".to_string(),
+        source_id: source.source_id.clone(),
+        teacher_model_version_id: "teacher-v2".to_string(),
+        inference_mode: TeacherInferenceMode::ToolReflection,
+        prompt_contract_id: "prompt-v4".to_string(),
+        decoding_profile: "deterministic-json".to_string(),
+        sample_count: 24,
+        token_count: 12_288,
+        trace_uri: "s3://zipml/teacher/teacher-1.jsonl".to_string(),
+        created_at: "2026-07-01T00:00:01Z".to_string(),
+    };
+    let trajectory = NormalizedTrajectory {
+        trajectory_id: "traj-1".to_string(),
+        dataset_id: "agent-train".to_string(),
+        source_id: source.source_id.clone(),
+        source_kind: source.source_kind,
+        quality_label: TrajectoryQualityLabel::HardNegative,
+        task_category: "bugfix".to_string(),
+        language: "rust".to_string(),
+        turn_count: 6,
+        tool_call_count: 3,
+        token_count: 2_048,
+        difficulty_score: 71,
+        failure_tags: vec!["wrong_tool".to_string(), "false_finish".to_string()],
+        lineage_id: "lineage-1".to_string(),
+        content_hash: "fnv1a:traj".to_string(),
+        storage_uri: "s3://zipml/corpus/traj-1.jsonl".to_string(),
+        created_at: "2026-07-01T00:00:02Z".to_string(),
+    };
+    let lineage = DatasetLineageRecord {
+        lineage_id: trajectory.lineage_id.clone(),
+        dataset_id: trajectory.dataset_id.clone(),
+        dataset_shard_id: None,
+        source_id: source.source_id.clone(),
+        source_kind: source.source_kind,
+        trajectory_id: Some(trajectory.trajectory_id.clone()),
+        teacher_run_id: Some(teacher.teacher_run_id.clone()),
+        transform_kind: CorpusTransformKind::TeacherSynthesis,
+        transform_fingerprint: "fnv1a:transform".to_string(),
+        content_hash: "fnv1a:lineage".to_string(),
+        created_at: "2026-07-01T00:00:03Z".to_string(),
+    };
+    let hard_negative = HardNegativeRecord {
+        hard_negative_id: "hn-1".to_string(),
+        dataset_id: trajectory.dataset_id.clone(),
+        anchor_trajectory_id: "traj-anchor".to_string(),
+        negative_trajectory_id: trajectory.trajectory_id.clone(),
+        violation_kind: HardNegativeViolationKind::WrongTool,
+        mining_strategy: "category_margin".to_string(),
+        score_margin: 18,
+        created_at: "2026-07-01T00:00:04Z".to_string(),
+    };
+    let curriculum = CurriculumSnapshot {
+        curriculum_id: "curriculum-1".to_string(),
+        workload_kind: WorkloadKind::AdapterSft,
+        strategy: CurriculumStrategy::InterleaveHardNegatives,
+        source_dataset_ids: vec!["agent-train".to_string()],
+        seed: 99,
+        stage_count: 2,
+        materialized_sample_count: 24,
+        hard_negative_count: 4,
+        content_hash: "fnv1a:curriculum".to_string(),
+        created_at: "2026-07-01T00:00:05Z".to_string(),
+    };
+    let stage = CurriculumStage {
+        stage_id: "curriculum-1:0".to_string(),
+        curriculum_id: curriculum.curriculum_id.clone(),
+        stage_index: 0,
+        dataset_id: "agent-train".to_string(),
+        minimum_difficulty: 12,
+        maximum_difficulty: 32,
+        sample_budget: 12,
+        hard_negative_ratio_bps: 2500,
+        trajectory_ids: vec!["traj-0".to_string(), trajectory.trajectory_id.clone()],
+    };
+
+    let persisted_source = serde_json::from_value::<CorpusSourceRecord>(
+        serde_json::to_value(&source).expect("serialize source"),
+    )
+    .expect("deserialize source");
+    let persisted_teacher = serde_json::from_value::<TeacherOrchestrationRunRecord>(
+        serde_json::to_value(&teacher).expect("serialize teacher"),
+    )
+    .expect("deserialize teacher");
+    let persisted_trajectory = serde_json::from_value::<NormalizedTrajectoryRecord>(
+        serde_json::to_value(&trajectory).expect("serialize trajectory"),
+    )
+    .expect("deserialize trajectory");
+    let persisted_lineage = serde_json::from_value::<DatasetLineageRecordRow>(
+        serde_json::to_value(&lineage).expect("serialize lineage"),
+    )
+    .expect("deserialize lineage");
+    let persisted_hard_negative = serde_json::from_value::<HardNegativeRecordRow>(
+        serde_json::to_value(&hard_negative).expect("serialize hard negative"),
+    )
+    .expect("deserialize hard negative");
+    let persisted_curriculum = serde_json::from_value::<CurriculumSnapshotRecord>(
+        serde_json::to_value(&curriculum).expect("serialize curriculum"),
+    )
+    .expect("deserialize curriculum");
+    let persisted_stage = serde_json::from_value::<CurriculumStageRecord>(
+        serde_json::to_value(&stage).expect("serialize stage"),
+    )
+    .expect("deserialize stage");
+
+    assert_eq!(
+        persisted_source.source_kind,
+        CorpusSourceKind::PublicRepository
+    );
+    assert_eq!(
+        persisted_teacher.inference_mode,
+        TeacherInferenceMode::ToolReflection
+    );
+    assert_eq!(
+        persisted_trajectory.quality_label,
+        TrajectoryQualityLabel::HardNegative
+    );
+    assert_eq!(
+        persisted_lineage.transform_kind,
+        CorpusTransformKind::TeacherSynthesis
+    );
+    assert_eq!(
+        persisted_hard_negative.violation_kind,
+        HardNegativeViolationKind::WrongTool
+    );
+    assert_eq!(
+        persisted_curriculum.strategy,
+        CurriculumStrategy::InterleaveHardNegatives
+    );
+    assert_eq!(persisted_stage.trajectory_ids.len(), 2);
+}
+
+#[test]
 fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
     let schema = canonical_schema_manifest();
     let table_names: Vec<_> = schema
@@ -226,7 +378,7 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
         .map(|table| table.table_name.as_str())
         .collect();
 
-    assert_eq!(schema.schema_version, 7);
+    assert_eq!(schema.schema_version, 8);
     assert!(table_names.contains(&"dataset_shard_manifests"));
     assert!(table_names.contains(&"dataset_shard_leases"));
     assert!(table_names.contains(&"dataset_progress_cursors"));
@@ -234,6 +386,13 @@ fn canonical_schema_manifest_registers_dataset_and_replay_lifecycle_tables() {
     assert!(table_names.contains(&"replay_trace_indexes"));
     assert!(table_names.contains(&"replay_dedup_records"));
     assert!(table_names.contains(&"data_retention_policies"));
+    assert!(table_names.contains(&"corpus_sources"));
+    assert!(table_names.contains(&"teacher_orchestration_runs"));
+    assert!(table_names.contains(&"normalized_trajectories"));
+    assert!(table_names.contains(&"dataset_lineage_records"));
+    assert!(table_names.contains(&"hard_negative_records"));
+    assert!(table_names.contains(&"curriculum_snapshots"));
+    assert!(table_names.contains(&"curriculum_stages"));
     assert!(table_names.contains(&"environment_contracts"));
     assert!(table_names.contains(&"environment_workers"));
     assert!(table_names.contains(&"observation_action_bindings"));

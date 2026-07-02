@@ -1,0 +1,143 @@
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::WorkerRuntimeError;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeIdentity {
+    pub node_id: String,
+    pub machine_name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeHome {
+    root: PathBuf,
+}
+
+impl RuntimeHome {
+    pub fn discover() -> Result<Self, WorkerRuntimeError> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkerRuntimeError::InvalidState("HOME is not set".to_string()))?;
+        Ok(Self::new(home.join(".zipml")))
+    }
+
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn ensure_layout(&self) -> Result<(), WorkerRuntimeError> {
+        fs::create_dir_all(self.nodes_dir())?;
+        fs::create_dir_all(self.logs_dir())?;
+        Ok(())
+    }
+
+    pub fn load_or_create_node_identity(&self) -> Result<NodeIdentity, WorkerRuntimeError> {
+        self.ensure_layout()?;
+        let path = self.node_identity_path();
+        if path.exists() {
+            return self.read_json(&path);
+        }
+
+        let machine_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string());
+        let created_at = now_rfc3339()?;
+        let mut hasher = DefaultHasher::new();
+        machine_name.hash(&mut hasher);
+        created_at.hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        let node_id = format!("node-{:016x}", hasher.finish());
+        let identity = NodeIdentity {
+            node_id,
+            machine_name,
+            created_at,
+        };
+        self.write_json(&path, &identity)?;
+        Ok(identity)
+    }
+
+    pub fn node_dir(&self, node_id: &str) -> PathBuf {
+        self.nodes_dir().join(node_id)
+    }
+
+    pub fn workers_dir(&self, node_id: &str) -> PathBuf {
+        self.node_dir(node_id).join("workers")
+    }
+
+    pub fn worker_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.workers_dir(node_id).join(worker_id)
+    }
+
+    pub fn worker_spec_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_dir(node_id, worker_id).join("spec.json")
+    }
+
+    pub fn worker_state_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_dir(node_id, worker_id).join("state.json")
+    }
+
+    pub fn worker_log_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.logs_dir()
+            .join(node_id)
+            .join(format!("{worker_id}.log"))
+    }
+
+    pub fn ensure_worker_dirs(
+        &self,
+        node_id: &str,
+        worker_id: &str,
+    ) -> Result<(), WorkerRuntimeError> {
+        fs::create_dir_all(self.worker_dir(node_id, worker_id))?;
+        fs::create_dir_all(self.logs_dir().join(node_id))?;
+        Ok(())
+    }
+
+    pub fn read_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &Path,
+    ) -> Result<T, WorkerRuntimeError> {
+        let contents = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&contents)?)
+    }
+
+    pub fn write_json<T: Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+    ) -> Result<(), WorkerRuntimeError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_string_pretty(value)?;
+        fs::write(path, payload)?;
+        Ok(())
+    }
+
+    fn node_identity_path(&self) -> PathBuf {
+        self.root.join("node.json")
+    }
+
+    fn nodes_dir(&self) -> PathBuf {
+        self.root.join("nodes")
+    }
+
+    fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+}
+
+pub(crate) fn now_rfc3339() -> Result<String, WorkerRuntimeError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| WorkerRuntimeError::InvalidState(error.to_string()))
+}

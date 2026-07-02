@@ -8,10 +8,10 @@ use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
     DataCursorKind, DataLeaseState, DataRequeueReason, DatasetProgressCursorRecord, DatasetShard,
     DatasetShardLeaseRecord, DatasetShardState, ExecutionGroupMember, ExecutionIslandClass,
-    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass,
-    RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord, RuntimeMode,
-    RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier, WorkSegment, WorkerTrustRecord,
-    WorkloadKind,
+    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ExternalTrainerBackend,
+    ProviderCompatibilityClass, RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord,
+    RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainingJob,
+    TransportCapabilityTier, WorkSegment, WorkerTrustRecord, WorkloadKind,
 };
 
 #[derive(Default)]
@@ -437,6 +437,10 @@ fn runtime_identity(
         job_id: "job-1".to_string(),
         network_id: "net-1".to_string(),
         workload_kind,
+        runtime_family: RuntimeFamily::Sft,
+        runtime_mode: RuntimeMode::FitFirst,
+        ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+        trainer_backend: ExternalTrainerBackend::ZipmlNative,
         status: "queued".to_string(),
         model_version_id: "model-v1".to_string(),
         adapter_version_id,

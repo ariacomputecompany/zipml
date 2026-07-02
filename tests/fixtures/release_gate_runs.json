@@ -1,0 +1,90 @@
+{
+  "items": [
+    {
+      "run_id": "adapter-doctor",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_doctor",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": false,
+      "started_at": "2026-07-01T01:00:00Z",
+      "completed_at": "2026-07-01T01:01:00Z"
+    },
+    {
+      "run_id": "adapter-test",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_test",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": false,
+      "metrics": {
+        "recovery_success_count": 1,
+        "recovery_attempt_count": 1
+      },
+      "started_at": "2026-07-01T01:02:00Z",
+      "completed_at": "2026-07-01T01:03:00Z"
+    },
+    {
+      "run_id": "adapter-run",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_run",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": true,
+      "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
+      "metrics": {
+        "learner_steps_per_hour": 4096,
+        "recovery_time_ms": 30000,
+        "recovery_success_count": 1,
+        "recovery_attempt_count": 1
+      },
+      "started_at": "2026-07-01T01:04:00Z",
+      "completed_at": "2026-07-01T01:05:00Z"
+    },
+    {
+      "run_id": "adapter-verify",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_trace_verify",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": true,
+      "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
+      "started_at": "2026-07-01T01:06:00Z",
+      "completed_at": "2026-07-01T01:07:00Z"
+    },
+    {
+      "run_id": "adapter-replay",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_replay",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": true,
+      "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
+      "started_at": "2026-07-01T01:08:00Z",
+      "completed_at": "2026-07-01T01:09:00Z"
+    },
+    {
+      "run_id": "adapter-ci",
+      "scenario_id": "adapter-sft-resume",
+      "workload_kind": "adapter_sft",
+      "runner_kind": "fozzy_ci",
+      "status": "passing",
+      "deterministic_seed": 18,
+      "provider_shape": "mixed_capacity",
+      "host_backed": true,
+      "trace_record_path": "artifacts/fozzy/adapter-sft-resume.trace.fozzy",
+      "started_at": "2026-07-01T01:10:00Z",
+      "completed_at": "2026-07-01T01:11:00Z"
+    }
+  ]
+}

@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use shared::RoleAssignment;
 
 use crate::types::{
@@ -68,4 +73,825 @@ pub trait LocalTrainerBackend {
         session: &BackendSession,
         export: &ExportArtifact,
     ) -> Result<(), SftRuntimeError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SimpleTokenizer {
+    pub vocab: Vec<String>,
+    pub pad_token_id: u32,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub unk_token_id: u32,
+}
+
+impl SimpleTokenizer {
+    fn token_id_map(&self) -> HashMap<&str, u32> {
+        self.vocab
+            .iter()
+            .enumerate()
+            .map(|(index, token)| (token.as_str(), index as u32))
+            .collect()
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let token_ids = self.token_id_map();
+        text.split_whitespace()
+            .map(|token| token_ids.get(token).copied().unwrap_or(self.unk_token_id))
+            .collect()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeTrainingSample {
+    pub prompt: String,
+    pub response: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeModelAsset {
+    pub model_version_id: String,
+    pub tokenizer_revision: String,
+    pub sequence_length: u32,
+    pub base_weights: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeAdapterAsset {
+    pub adapter_version_id: String,
+    pub rank: u32,
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeTrainerAssets {
+    pub tokenizer: SimpleTokenizer,
+    pub model: NativeModelAsset,
+    pub adapter: Option<NativeAdapterAsset>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativePrecisionRecipe {
+    Bf16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeTrainerConfig {
+    pub learning_rate: f32,
+    pub weight_decay: f32,
+    pub max_grad_norm: f32,
+    pub warmup_steps: u32,
+    pub precision: NativePrecisionRecipe,
+    pub artifact_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedSequenceBatch {
+    pub input_token_ids: Vec<u32>,
+    pub label_token_ids: Vec<Option<u32>>,
+    pub response_mask: Vec<bool>,
+    pub sample_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct AdapterState {
+    rank: usize,
+    alpha: f32,
+    left: Vec<Vec<f32>>,
+    right: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct AdamMatrixState {
+    first_moment: Vec<Vec<f32>>,
+    second_moment: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct OptimizerState {
+    step: u64,
+    full_weight: Option<AdamMatrixState>,
+    adapter_left: Option<AdamMatrixState>,
+    adapter_right: Option<AdamMatrixState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct TrainerState {
+    update_mode: LearnerUpdateMode,
+    full_weights: Option<Vec<Vec<f32>>>,
+    adapter: Option<AdapterState>,
+    optimizer: OptimizerState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GradientAccumulator {
+    full_weight: Option<Vec<Vec<f32>>>,
+    adapter_left: Option<Vec<Vec<f32>>>,
+    adapter_right: Option<Vec<Vec<f32>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PersistedCheckpointState {
+    session_id: String,
+    state: TrainerState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PersistedExportBundle {
+    publication_id: String,
+    artifact_id: String,
+    artifact_kind: String,
+    model_version_id: String,
+    adapter_version_id: Option<String>,
+    checkpoint_id: String,
+    precision: NativePrecisionRecipe,
+    merged_weights: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSessionState {
+    state: TrainerState,
+    gradients: GradientAccumulator,
+}
+
+pub struct NativeSftTrainerBackend {
+    assets: NativeTrainerAssets,
+    config: NativeTrainerConfig,
+    datasets: HashMap<PathBuf, Vec<NativeTrainingSample>>,
+    sessions: HashMap<String, ActiveSessionState>,
+}
+
+impl NativeSftTrainerBackend {
+    pub fn new(
+        assets: NativeTrainerAssets,
+        config: NativeTrainerConfig,
+    ) -> Result<Self, SftRuntimeError> {
+        let vocab_size = assets.tokenizer.vocab_size();
+        if vocab_size == 0 {
+            return Err(SftRuntimeError::Backend(
+                "tokenizer vocabulary cannot be empty".to_string(),
+            ));
+        }
+        if assets.model.base_weights.len() != vocab_size
+            || assets
+                .model
+                .base_weights
+                .iter()
+                .any(|row| row.len() != vocab_size)
+        {
+            return Err(SftRuntimeError::Backend(format!(
+                "model weight matrix must be square with vocab size {vocab_size}"
+            )));
+        }
+        if config.learning_rate <= 0.0 {
+            return Err(SftRuntimeError::Backend(
+                "learning rate must be positive".to_string(),
+            ));
+        }
+        if config.max_grad_norm <= 0.0 {
+            return Err(SftRuntimeError::Backend(
+                "max_grad_norm must be positive".to_string(),
+            ));
+        }
+        fs::create_dir_all(&config.artifact_root).map_err(io_error)?;
+        Ok(Self {
+            assets,
+            config,
+            datasets: HashMap::new(),
+            sessions: HashMap::new(),
+        })
+    }
+
+    pub fn prepare_packed_batch(
+        &self,
+        samples: &[NativeTrainingSample],
+    ) -> Result<PackedSequenceBatch, SftRuntimeError> {
+        let max_sequence_length: usize = self
+            .assets
+            .model
+            .sequence_length
+            .try_into()
+            .map_err(|_| SftRuntimeError::Backend("sequence length overflow".to_string()))?;
+        if max_sequence_length < 2 {
+            return Err(SftRuntimeError::Backend(
+                "sequence length must be at least two tokens".to_string(),
+            ));
+        }
+
+        let mut input_token_ids = Vec::new();
+        let mut label_token_ids = Vec::new();
+        let mut response_mask = Vec::new();
+        let mut current_pack_len = 0usize;
+
+        for sample in samples {
+            let prompt_tokens = self.assets.tokenizer.encode(&sample.prompt);
+            let response_tokens = self.assets.tokenizer.encode(&sample.response);
+            let mut sequence = Vec::with_capacity(prompt_tokens.len() + response_tokens.len() + 2);
+            sequence.push(self.assets.tokenizer.bos_token_id);
+            sequence.extend(prompt_tokens.iter().copied());
+            let response_start = sequence.len();
+            sequence.extend(response_tokens.iter().copied());
+            sequence.push(self.assets.tokenizer.eos_token_id);
+
+            if sequence.len() < 2 {
+                continue;
+            }
+
+            let sample_pairs = sequence.len() - 1;
+            let sample_response_mask = (0..sample_pairs)
+                .map(|index| index + 1 >= response_start)
+                .collect::<Vec<_>>();
+
+            if current_pack_len > 0 && current_pack_len + sample_pairs > max_sequence_length - 1 {
+                current_pack_len = 0;
+            }
+
+            for (index, include_loss) in sample_response_mask.into_iter().enumerate() {
+                input_token_ids.push(sequence[index]);
+                label_token_ids.push(Some(sequence[index + 1]));
+                response_mask.push(include_loss);
+            }
+            current_pack_len += sample_pairs;
+        }
+
+        Ok(PackedSequenceBatch {
+            input_token_ids,
+            label_token_ids,
+            response_mask,
+            sample_count: samples.len() as u32,
+        })
+    }
+
+    fn initial_state(
+        &self,
+        update_mode: LearnerUpdateMode,
+    ) -> Result<TrainerState, SftRuntimeError> {
+        match update_mode {
+            LearnerUpdateMode::Adapter => {
+                let asset = self.assets.adapter.as_ref().ok_or_else(|| {
+                    SftRuntimeError::Backend(
+                        "adapter update mode requires adapter asset configuration".to_string(),
+                    )
+                })?;
+                let vocab_size = self.assets.tokenizer.vocab_size();
+                let rank = usize::try_from(asset.rank)
+                    .map_err(|_| SftRuntimeError::Backend("adapter rank overflow".to_string()))?;
+                Ok(TrainerState {
+                    update_mode,
+                    full_weights: None,
+                    adapter: Some(AdapterState {
+                        rank,
+                        alpha: asset.alpha,
+                        left: vec![vec![0.0; rank]; vocab_size],
+                        right: vec![vec![0.0; vocab_size]; rank],
+                    }),
+                    optimizer: OptimizerState {
+                        step: 0,
+                        full_weight: None,
+                        adapter_left: Some(zero_adam_state(vocab_size, rank)),
+                        adapter_right: Some(zero_adam_state(rank, vocab_size)),
+                    },
+                })
+            }
+            LearnerUpdateMode::FullWeight => {
+                let vocab_size = self.assets.tokenizer.vocab_size();
+                Ok(TrainerState {
+                    update_mode,
+                    full_weights: Some(self.assets.model.base_weights.clone()),
+                    adapter: None,
+                    optimizer: OptimizerState {
+                        step: 0,
+                        full_weight: Some(zero_adam_state(vocab_size, vocab_size)),
+                        adapter_left: None,
+                        adapter_right: None,
+                    },
+                })
+            }
+        }
+    }
+
+    fn empty_gradients(&self, state: &TrainerState) -> GradientAccumulator {
+        empty_gradients_for_state(self.assets.tokenizer.vocab_size(), state)
+    }
+
+    fn session_state_mut(
+        &mut self,
+        session_id: &str,
+    ) -> Result<&mut ActiveSessionState, SftRuntimeError> {
+        self.sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SftRuntimeError::Backend(format!("session {session_id} is not active")))
+    }
+
+    fn load_dataset(
+        &mut self,
+        storage_uri: &str,
+    ) -> Result<&[NativeTrainingSample], SftRuntimeError> {
+        let path = resolve_storage_path(storage_uri)?;
+        if !self.datasets.contains_key(&path) {
+            let contents = fs::read_to_string(&path).map_err(io_error)?;
+            let samples = contents
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<NativeTrainingSample>(line).map_err(json_error))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.datasets.insert(path.clone(), samples);
+        }
+        Ok(self
+            .datasets
+            .get(&path)
+            .map(Vec::as_slice)
+            .expect("dataset cache entry"))
+    }
+
+    fn merged_weights_for_state(base_weights: &[Vec<f32>], state: &TrainerState) -> Vec<Vec<f32>> {
+        match state.update_mode {
+            LearnerUpdateMode::FullWeight => state
+                .full_weights
+                .clone()
+                .expect("full-weight state must carry model"),
+            LearnerUpdateMode::Adapter => {
+                let adapter = state.adapter.as_ref().expect("adapter state");
+                let mut merged = base_weights.to_vec();
+                let scale = if adapter.rank == 0 {
+                    0.0
+                } else {
+                    adapter.alpha / adapter.rank as f32
+                };
+                for (token_index, row) in merged.iter_mut().enumerate() {
+                    for (target_index, value) in row.iter_mut().enumerate() {
+                        let mut delta = 0.0;
+                        for rank_index in 0..adapter.rank {
+                            delta += adapter.left[token_index][rank_index]
+                                * adapter.right[rank_index][target_index];
+                        }
+                        *value += delta * scale;
+                    }
+                }
+                merged
+            }
+        }
+    }
+
+    fn accumulate_batch_gradients(
+        base_weights: &[Vec<f32>],
+        vocab_size: usize,
+        state: &TrainerState,
+        gradients: &mut GradientAccumulator,
+        packed: &PackedSequenceBatch,
+    ) -> Result<(), SftRuntimeError> {
+        let supervised_positions = packed
+            .response_mask
+            .iter()
+            .filter(|&&masked| masked)
+            .count();
+        if supervised_positions == 0 {
+            return Ok(());
+        }
+
+        let merged_weights = Self::merged_weights_for_state(base_weights, state);
+        for index in 0..packed.input_token_ids.len() {
+            if !packed.response_mask[index] {
+                continue;
+            }
+            let input_id: usize = usize::try_from(packed.input_token_ids[index])
+                .map_err(|_| SftRuntimeError::Backend("input token id overflow".to_string()))?;
+            let target_id: usize =
+                usize::try_from(packed.label_token_ids[index].ok_or_else(|| {
+                    SftRuntimeError::Backend("missing training label".to_string())
+                })?)
+                .map_err(|_| SftRuntimeError::Backend("target token id overflow".to_string()))?;
+            let logits = merged_weights
+                .get(input_id)
+                .ok_or_else(|| SftRuntimeError::Backend("input token out of range".to_string()))?;
+            let probabilities = stable_softmax(logits);
+            let scale = 1.0 / supervised_positions as f32;
+
+            match state.update_mode {
+                LearnerUpdateMode::FullWeight => {
+                    let full_weight = gradients
+                        .full_weight
+                        .as_mut()
+                        .expect("full-weight gradients");
+                    for token_index in 0..vocab_size {
+                        let mut gradient = probabilities[token_index];
+                        if token_index == target_id {
+                            gradient -= 1.0;
+                        }
+                        full_weight[input_id][token_index] += gradient * scale;
+                    }
+                }
+                LearnerUpdateMode::Adapter => {
+                    let adapter = state.adapter.as_ref().expect("adapter state");
+                    let left_gradients = gradients
+                        .adapter_left
+                        .as_mut()
+                        .expect("adapter-left gradients");
+                    let right_gradients = gradients
+                        .adapter_right
+                        .as_mut()
+                        .expect("adapter-right gradients");
+                    let scale_factor = if adapter.rank == 0 {
+                        0.0
+                    } else {
+                        adapter.alpha / adapter.rank as f32
+                    };
+                    for token_index in 0..vocab_size {
+                        let mut gradient = probabilities[token_index];
+                        if token_index == target_id {
+                            gradient -= 1.0;
+                        }
+                        gradient *= scale;
+                        for rank_index in 0..adapter.rank {
+                            left_gradients[input_id][rank_index] +=
+                                gradient * adapter.right[rank_index][token_index] * scale_factor;
+                            right_gradients[rank_index][token_index] +=
+                                gradient * adapter.left[input_id][rank_index] * scale_factor;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_optimizer_step(
+        config: &NativeTrainerConfig,
+        state: &mut TrainerState,
+        gradients: &GradientAccumulator,
+    ) -> Result<(), SftRuntimeError> {
+        let grad_norm = gradients.global_norm();
+        let clip_scale = if grad_norm > config.max_grad_norm {
+            config.max_grad_norm / grad_norm
+        } else {
+            1.0
+        };
+        let step = state.optimizer.step + 1;
+        let learning_rate =
+            scheduled_learning_rate(config.learning_rate, config.warmup_steps, step);
+
+        match state.update_mode {
+            LearnerUpdateMode::FullWeight => {
+                let params = state.full_weights.as_mut().expect("full weights");
+                let grads = gradients.full_weight.as_ref().expect("full gradients");
+                let optimizer = state
+                    .optimizer
+                    .full_weight
+                    .as_mut()
+                    .expect("full-weight optimizer");
+                adamw_update(
+                    params,
+                    grads,
+                    optimizer,
+                    learning_rate,
+                    config.weight_decay,
+                    clip_scale,
+                    step,
+                );
+            }
+            LearnerUpdateMode::Adapter => {
+                let adapter = state.adapter.as_mut().expect("adapter state");
+                let left_grads = gradients
+                    .adapter_left
+                    .as_ref()
+                    .expect("adapter-left gradients");
+                let right_grads = gradients
+                    .adapter_right
+                    .as_ref()
+                    .expect("adapter-right gradients");
+                let left_optimizer = state
+                    .optimizer
+                    .adapter_left
+                    .as_mut()
+                    .expect("adapter-left optimizer");
+                let right_optimizer = state
+                    .optimizer
+                    .adapter_right
+                    .as_mut()
+                    .expect("adapter-right optimizer");
+                adamw_update(
+                    &mut adapter.left,
+                    left_grads,
+                    left_optimizer,
+                    learning_rate,
+                    config.weight_decay,
+                    clip_scale,
+                    step,
+                );
+                adamw_update(
+                    &mut adapter.right,
+                    right_grads,
+                    right_optimizer,
+                    learning_rate,
+                    config.weight_decay,
+                    clip_scale,
+                    step,
+                );
+            }
+        }
+        state.optimizer.step = step;
+        Ok(())
+    }
+}
+
+fn empty_gradients_for_state(vocab_size: usize, state: &TrainerState) -> GradientAccumulator {
+    match state.update_mode {
+        LearnerUpdateMode::Adapter => {
+            let adapter = state.adapter.as_ref().expect("adapter state");
+            GradientAccumulator {
+                full_weight: None,
+                adapter_left: Some(zero_matrix(vocab_size, adapter.rank)),
+                adapter_right: Some(zero_matrix(adapter.rank, vocab_size)),
+            }
+        }
+        LearnerUpdateMode::FullWeight => GradientAccumulator {
+            full_weight: Some(zero_matrix(vocab_size, vocab_size)),
+            adapter_left: None,
+            adapter_right: None,
+        },
+    }
+}
+
+impl LocalTrainerBackend for NativeSftTrainerBackend {
+    fn backend_name(&self) -> &'static str {
+        "native_sft"
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, SftRuntimeError> {
+        if request.identity.job.model_version_id != self.assets.model.model_version_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "model asset {} does not match job model {}",
+                self.assets.model.model_version_id, request.identity.job.model_version_id
+            )));
+        }
+        if request.identity.update_mode == LearnerUpdateMode::Adapter {
+            let adapter_id = request
+                .identity
+                .job
+                .adapter_version_id
+                .as_ref()
+                .ok_or_else(|| {
+                    SftRuntimeError::Backend("adapter job missing adapter id".to_string())
+                })?;
+            let configured = self.assets.adapter.as_ref().ok_or_else(|| {
+                SftRuntimeError::Backend("adapter asset not configured".to_string())
+            })?;
+            if &configured.adapter_version_id != adapter_id {
+                return Err(SftRuntimeError::Backend(format!(
+                    "adapter asset {} does not match job adapter {}",
+                    configured.adapter_version_id, adapter_id
+                )));
+            }
+        }
+
+        let session = BackendSession {
+            session_id: format!("{}:{}", request.identity.job.job_id, self.backend_name()),
+            backend_name: self.backend_name().to_string(),
+            update_mode: request.identity.update_mode,
+        };
+        let state = self.initial_state(request.identity.update_mode)?;
+        let gradients = self.empty_gradients(&state);
+        self.sessions.insert(
+            session.session_id.clone(),
+            ActiveSessionState { state, gradients },
+        );
+        Ok(session)
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        let checkpoint_path = self
+            .config
+            .artifact_root
+            .join("checkpoints")
+            .join(&checkpoint.record.checkpoint_id)
+            .join("state.json");
+        let persisted: PersistedCheckpointState =
+            serde_json::from_str(&fs::read_to_string(&checkpoint_path).map_err(io_error)?)
+                .map_err(json_error)?;
+        let vocab_size = self.assets.tokenizer.vocab_size();
+        let active = self.session_state_mut(&session.session_id)?;
+        active.state = persisted.state;
+        active.gradients = empty_gradients_for_state(vocab_size, &active.state);
+        Ok(())
+    }
+
+    fn run_micro_batch(
+        &mut self,
+        session: &BackendSession,
+        slice: &MicroBatchSlice,
+    ) -> Result<BackendMicroBatchResult, SftRuntimeError> {
+        let start = usize::try_from(slice.start_sample)
+            .map_err(|_| SftRuntimeError::Backend("start_sample overflow".to_string()))?;
+        let count = usize::try_from(slice.sample_count)
+            .map_err(|_| SftRuntimeError::Backend("sample_count overflow".to_string()))?;
+        let end = start + count;
+        let samples = {
+            let dataset = self.load_dataset(&slice.storage_uri)?;
+            let dataset_slice = dataset.get(start..end).ok_or_else(|| {
+                SftRuntimeError::Backend(format!(
+                    "dataset slice {}..{} is out of range for {}",
+                    start, end, slice.storage_uri
+                ))
+            })?;
+            dataset_slice.to_vec()
+        };
+        let packed = self.prepare_packed_batch(&samples)?;
+        let base_weights = self.assets.model.base_weights.clone();
+        let vocab_size = self.assets.tokenizer.vocab_size();
+        let active = self.session_state_mut(&session.session_id)?;
+        Self::accumulate_batch_gradients(
+            &base_weights,
+            vocab_size,
+            &active.state,
+            &mut active.gradients,
+            &packed,
+        )?;
+        Ok(BackendMicroBatchResult {
+            samples_processed: slice.sample_count,
+        })
+    }
+
+    fn finish_optimizer_step(
+        &mut self,
+        session: &BackendSession,
+        window_id: &str,
+        optimizer_step: u64,
+    ) -> Result<BackendUpdateResult, SftRuntimeError> {
+        let config = self.config.clone();
+        let vocab_size = self.assets.tokenizer.vocab_size();
+        let active = self.session_state_mut(&session.session_id)?;
+        Self::apply_optimizer_step(&config, &mut active.state, &active.gradients)?;
+        active.gradients = empty_gradients_for_state(vocab_size, &active.state);
+        Ok(BackendUpdateResult {
+            optimizer_step_completed: optimizer_step,
+            backend_state_reference: format!("{window_id}:optimizer_step:{optimizer_step}"),
+        })
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &LearnerCheckpoint,
+    ) -> Result<(), SftRuntimeError> {
+        let artifact_root = self.config.artifact_root.clone();
+        let active = self.session_state_mut(&session.session_id)?;
+        let directory = artifact_root
+            .join("checkpoints")
+            .join(&checkpoint.record.checkpoint_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        let persisted = PersistedCheckpointState {
+            session_id: session.session_id.clone(),
+            state: active.state.clone(),
+        };
+        fs::write(
+            directory.join("state.json"),
+            serde_json::to_vec_pretty(&persisted).map_err(json_error)?,
+        )
+        .map_err(io_error)?;
+        Ok(())
+    }
+
+    fn publish_export(
+        &mut self,
+        session: &BackendSession,
+        export: &ExportArtifact,
+    ) -> Result<(), SftRuntimeError> {
+        let artifact_root = self.config.artifact_root.clone();
+        let precision = self.config.precision;
+        let base_weights = self.assets.model.base_weights.clone();
+        let active = self.session_state_mut(&session.session_id)?;
+        let merged_weights = Self::merged_weights_for_state(&base_weights, &active.state);
+        let directory = artifact_root.join("exports").join(&export.artifact_id);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        let bundle = PersistedExportBundle {
+            publication_id: export.publication_id.clone(),
+            artifact_id: export.artifact_id.clone(),
+            artifact_kind: export.artifact_kind.clone(),
+            model_version_id: export.model_version_id.clone(),
+            adapter_version_id: export.adapter_version_id.clone(),
+            checkpoint_id: export.checkpoint_id.clone(),
+            precision,
+            merged_weights,
+        };
+        fs::write(
+            directory.join("export.json"),
+            serde_json::to_vec_pretty(&bundle).map_err(json_error)?,
+        )
+        .map_err(io_error)?;
+        Ok(())
+    }
+}
+
+impl GradientAccumulator {
+    fn global_norm(&self) -> f32 {
+        let mut sum = 0.0f32;
+        for matrix in [
+            self.full_weight.as_ref(),
+            self.adapter_left.as_ref(),
+            self.adapter_right.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for row in matrix {
+                for value in row {
+                    sum += value * value;
+                }
+            }
+        }
+        sum.sqrt().max(1e-12)
+    }
+}
+
+fn zero_matrix(rows: usize, cols: usize) -> Vec<Vec<f32>> {
+    vec![vec![0.0; cols]; rows]
+}
+
+fn zero_adam_state(rows: usize, cols: usize) -> AdamMatrixState {
+    AdamMatrixState {
+        first_moment: zero_matrix(rows, cols),
+        second_moment: zero_matrix(rows, cols),
+    }
+}
+
+fn scheduled_learning_rate(base_lr: f32, warmup_steps: u32, step: u64) -> f32 {
+    if warmup_steps == 0 || step as u32 > warmup_steps {
+        return base_lr;
+    }
+    base_lr * (step as f32 / warmup_steps as f32)
+}
+
+fn adamw_update(
+    params: &mut [Vec<f32>],
+    grads: &[Vec<f32>],
+    optimizer: &mut AdamMatrixState,
+    learning_rate: f32,
+    weight_decay: f32,
+    clip_scale: f32,
+    step: u64,
+) {
+    let beta1 = 0.9f32;
+    let beta2 = 0.999f32;
+    let epsilon = 1e-8f32;
+    let bias_correction1 = 1.0 - beta1.powi(step as i32);
+    let bias_correction2 = 1.0 - beta2.powi(step as i32);
+
+    for row_index in 0..params.len() {
+        for col_index in 0..params[row_index].len() {
+            let gradient = grads[row_index][col_index] * clip_scale
+                + weight_decay * params[row_index][col_index];
+            optimizer.first_moment[row_index][col_index] =
+                beta1 * optimizer.first_moment[row_index][col_index] + (1.0 - beta1) * gradient;
+            optimizer.second_moment[row_index][col_index] = beta2
+                * optimizer.second_moment[row_index][col_index]
+                + (1.0 - beta2) * gradient * gradient;
+
+            let m_hat = optimizer.first_moment[row_index][col_index] / bias_correction1.max(1e-12);
+            let v_hat = optimizer.second_moment[row_index][col_index] / bias_correction2.max(1e-12);
+            params[row_index][col_index] -= learning_rate * m_hat / (v_hat.sqrt() + epsilon);
+        }
+    }
+}
+
+fn stable_softmax(logits: &[f32]) -> Vec<f32> {
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps = logits
+        .iter()
+        .map(|logit| (logit - max_logit).exp())
+        .collect::<Vec<_>>();
+    let sum = exps.iter().sum::<f32>().max(1e-12);
+    exps.into_iter().map(|value| value / sum).collect()
+}
+
+fn resolve_storage_path(storage_uri: &str) -> Result<PathBuf, SftRuntimeError> {
+    if let Some(path) = storage_uri.strip_prefix("file://") {
+        return Ok(PathBuf::from(path));
+    }
+    let candidate = Path::new(storage_uri);
+    if candidate.is_absolute() || candidate.exists() {
+        return Ok(candidate.to_path_buf());
+    }
+    Err(SftRuntimeError::Backend(format!(
+        "unsupported dataset storage uri {storage_uri}"
+    )))
+}
+
+fn io_error(error: std::io::Error) -> SftRuntimeError {
+    SftRuntimeError::Backend(error.to_string())
+}
+
+fn json_error(error: serde_json::Error) -> SftRuntimeError {
+    SftRuntimeError::Backend(error.to_string())
 }

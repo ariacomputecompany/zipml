@@ -86,6 +86,63 @@ pub enum DataRetentionPolicyKind {
     HoldUntilReleased,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpusSourceKind {
+    LocalRepository,
+    PublicRepository,
+    HumanTrajectory,
+    SyntheticTrajectory,
+    ReplayTrace,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpusTransformKind {
+    RepositoryImport,
+    TrajectoryNormalization,
+    TeacherSynthesis,
+    HardNegativeMining,
+    CurriculumMaterialization,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryQualityLabel {
+    Canonical,
+    Synthetic,
+    HardNegative,
+    Quarantined,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeacherInferenceMode {
+    SupervisedDemonstration,
+    SelfCorrection,
+    PreferenceJudgment,
+    ToolReflection,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HardNegativeViolationKind {
+    FalseFinish,
+    WrongTool,
+    RetrySpiral,
+    SchemaViolation,
+    UnsafeAction,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CurriculumStrategy {
+    StableDifficulty,
+    InterleaveHardNegatives,
+    ReplayBootstrap,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetShardManifest {
     pub manifest_id: String,
@@ -244,4 +301,109 @@ pub struct DataRetentionPolicy {
     pub retain_until: Option<String>,
     pub protect_from_cleanup: bool,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorpusSource {
+    pub source_id: String,
+    pub dataset_id: String,
+    pub source_kind: CorpusSourceKind,
+    pub source_uri: String,
+    pub source_revision: String,
+    pub content_hash: String,
+    pub license_label: String,
+    pub attribution: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeacherOrchestrationRun {
+    pub teacher_run_id: String,
+    pub dataset_id: String,
+    pub source_id: String,
+    pub teacher_model_version_id: String,
+    pub inference_mode: TeacherInferenceMode,
+    pub prompt_contract_id: String,
+    pub decoding_profile: String,
+    pub sample_count: u64,
+    pub token_count: u64,
+    pub trace_uri: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NormalizedTrajectory {
+    pub trajectory_id: String,
+    pub dataset_id: String,
+    pub source_id: String,
+    pub source_kind: CorpusSourceKind,
+    pub quality_label: TrajectoryQualityLabel,
+    pub task_category: String,
+    pub language: String,
+    pub turn_count: u32,
+    pub tool_call_count: u32,
+    pub token_count: u64,
+    pub difficulty_score: u32,
+    pub failure_tags: Vec<String>,
+    pub lineage_id: String,
+    pub content_hash: String,
+    pub storage_uri: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetLineageRecord {
+    pub lineage_id: String,
+    pub dataset_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_shard_id: Option<String>,
+    pub source_id: String,
+    pub source_kind: CorpusSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teacher_run_id: Option<String>,
+    pub transform_kind: CorpusTransformKind,
+    pub transform_fingerprint: String,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HardNegativeRecord {
+    pub hard_negative_id: String,
+    pub dataset_id: String,
+    pub anchor_trajectory_id: String,
+    pub negative_trajectory_id: String,
+    pub violation_kind: HardNegativeViolationKind,
+    pub mining_strategy: String,
+    pub score_margin: i32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CurriculumSnapshot {
+    pub curriculum_id: String,
+    pub workload_kind: WorkloadKind,
+    pub strategy: CurriculumStrategy,
+    pub source_dataset_ids: Vec<String>,
+    pub seed: u64,
+    pub stage_count: u32,
+    pub materialized_sample_count: u64,
+    pub hard_negative_count: u64,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CurriculumStage {
+    pub stage_id: String,
+    pub curriculum_id: String,
+    pub stage_index: u32,
+    pub dataset_id: String,
+    pub minimum_difficulty: u32,
+    pub maximum_difficulty: u32,
+    pub sample_budget: u64,
+    pub hard_negative_ratio_bps: u32,
+    pub trajectory_ids: Vec<String>,
 }

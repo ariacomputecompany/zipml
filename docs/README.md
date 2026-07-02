@@ -33,6 +33,8 @@ This directory is the canonical home for project documentation beyond the root
   External trainer interoperability boundaries.
 - [rfcs/0004-state-machines.md](/Users/deepsaint/Desktop/zipml/docs/rfcs/0004-state-machines.md)
   Durable lifecycle and state-machine policy.
+- [rfcs/0005-native-trainer-stack.md](/Users/deepsaint/Desktop/zipml/docs/rfcs/0005-native-trainer-stack.md)
+  Canonical native trainer compatibility matrix.
 
 ## Operations
 

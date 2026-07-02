@@ -3,62 +3,70 @@ use shared::preference::{
     PreferenceVersionBinding, PreferenceWorkloadContract,
 };
 use shared::{
-    canonical_interface_review_policy, canonical_observability_manifest,
+    canonical_interface_review_policy, canonical_native_trainer_handoffs,
+    canonical_native_trainer_surface_matrix, canonical_observability_manifest,
     canonical_release_readiness_policy, canonical_scenario_matrix, canonical_schema_manifest,
     canonical_state_machines, canonical_trainer_interop_policies,
-    canonical_workload_support_matrix, checkpoint_layout_is_compatible,
+    canonical_workload_support_matrix, checkpoint_layout_is_compatible, evaluate_release_readiness,
     evaluate_rl_replay_candidate, learner_parallelism_layout, recover_rl_learner_update,
-    summarize_rl_actor_version_skew, validate_single_production_path, ActorLifecycleState,
-    ActorMode, AdapterVersion, ArtifactAccessMode, ArtifactAccessPolicy,
-    ArtifactAccessPolicyRecord, ArtifactFormat, ArtifactKind, ArtifactShard, ArtifactTier,
-    AuthorizationDecision, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
-    BackendContractDescriptor, CheckpointFallbackPlan, CheckpointFallbackReason,
-    CheckpointPublicationRecord, CheckpointRestoreCompatibility, ClaimWorkAssignmentRequest,
-    ConnectivityPath, CreateNetworkRequest, DataLocalityKind, DeviceCapabilities,
-    DeviceStatusUpdate, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
-    DirectPeerCandidate, EventCategory, EventSeverity, ExecutionGroupMember, ExecutionIslandClass,
-    ExecutionPlan, ExecutionProtocolClass, ExecutionProviderInfo, ExecutionProviderKind,
-    ExternalTrainerBackend, FailoverDecision, GateStatus, IntegrityAlgorithm, InterfaceReviewStage,
-    LocalRuntimeBindingRequest, LocalRuntimeVariant, LowVramMode, LowVramPolicy, MachineState,
-    MemoryModel, NetworkConnectivity, ParallelismLayout, PausePlan, PeerConnectivityPolicy,
+    summarize_rl_actor_version_skew, validate_native_trainer_handoff,
+    validate_single_production_path, ActorLifecycleState, ActorMode, AdapterVersion,
+    ArtifactAccessMode, ArtifactAccessPolicy, ArtifactAccessPolicyRecord, ArtifactFormat,
+    ArtifactKind, ArtifactShard, ArtifactTier, AuthorizationDecision, AuthorizationDeniedReason,
+    AuthorizationRequest, AuthorizationStatus, BackendContractDescriptor, CheckpointFallbackPlan,
+    CheckpointFallbackReason, CheckpointPublicationRecord, CheckpointRestoreCompatibility,
+    ClaimWorkAssignmentRequest, ConnectivityPath, CreateNetworkRequest, DataLocalityKind,
+    DatasetProvenance, DatasetProvenanceRecord, DatasetSourceKind, DestructiveActionPolicy,
+    DestructiveActionPolicyRecord, DestructiveApprovalMode, DeviceCapabilities, DeviceStatusUpdate,
+    DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport, DirectPeerCandidate,
+    EventCategory, EventSeverity, ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan,
+    ExecutionProtocolClass, ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend,
+    FailoverDecision, GateStatus, GovernedActionKind, IntegrityAlgorithm, InterfaceReviewStage,
+    LicenseReviewStatus, LocalRuntimeBindingRequest, LocalRuntimeVariant, LowVramMode,
+    LowVramPolicy, MachineState, MemoryModel, NativeTrainerHandoffKind, NativeTrainerPayload,
+    NetworkConnectivity, ParallelismLayout, PausePlan, PeerConnectivityPolicy,
     PeerConnectivityPolicyRecord, PeerPolicyDirection, PeerPolicyDisposition, PeerPunchPlan,
     PersistedCheckpointRecord, PersistedStateTransferRecord, PersistedWorkSessionRecord,
     PersistenceEntityKind, PlannerIntent, PlannerWorkloadRequest, PolicyPublication,
     PolicyPublicationAuthorization, PolicyPublicationAuthorizationRecord, PolicyScope,
     PrecisionMode, ProviderCompatibilityClass, ProviderMemoryBudget, ProviderRejectionCode,
-    PunchPathReason, PunchPathStrategy, RecoveryEventRecord, RecoveryFailureKind,
-    RecoveryRetryStatus, RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus,
-    RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy, ReleaseGateReportRecord,
-    ReleaseStage, ReplayCacheEntryRecord, ReplayTrace, RestoreTargetKind, ResumeMode, ResumePlan,
-    RetentionClass, RewardAttachment, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
-    RlLearnerCommitRecord, RlLearnerPolicyMode, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
-    RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding,
-    RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy, RlReplayCandidate,
-    RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy, RoleAssignment,
-    RoleGroup, RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord, RolePermissionRule,
-    RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation, RolloutParityPolicy,
-    RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance, RolloutSampleTrace,
-    RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitPolicy,
-    RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, RuntimeStateMachineKind,
-    SchedulerBlockedReason, SchedulerClaimContext, SchedulerDecision, SchedulerEventRecord,
-    SchedulerPolicyMode, SecuredResourceKind, SecurityCapability, SensitiveActionAuditEvent,
-    SensitiveActionAuditEventRecord, SensitiveActionKind, StaleWorkAction,
-    StaleWorkReclamationPlan, StructuredEvent, StructuredEventField, Tier, TrainingJob,
-    TrainingJobRecord, TransportAdmissionRejectionReason, TransportBandwidthDemand,
+    PublicationChannelKind, PunchPathReason, PunchPathStrategy, RecoveryEventRecord,
+    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
+    ReleaseGateReportRecord, ReleaseStage, ReplayCacheEntryRecord, ReplayTrace, RestoreTargetKind,
+    ResumeMode, ResumePlan, RetentionClass, RewardAttachment, RlActorStatus, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerCommitRecord, RlLearnerPolicyMode, RlLearnerStatusSnapshot,
+    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
+    RlProvenanceBinding, RlPublicationPolicy, RlRecoveryAction, RlRecoveryPolicy,
+    RlReplayCandidate, RlReplayFilterPolicy, RlReplayRejectReason, RlStaleReplayCorrectionPolicy,
+    RoleAssignment, RoleGroup, RoleGroupMemberRecord, RoleKind, RolePermissionPolicyRecord,
+    RolePermissionRule, RolloutDeterminismMode, RolloutLongTailPolicy, RolloutParityMitigation,
+    RolloutParityPolicy, RolloutPrompt, RolloutRecoveryPoint, RolloutRoutingProvenance,
+    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
+    RolloutWeightRefitPolicy, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
+    RuntimeStateMachineKind, SandboxFilesystemMode, SandboxNetworkMode, SandboxPolicy,
+    SandboxPolicyRecord, SchedulerBlockedReason, SchedulerClaimContext, SchedulerDecision,
+    SchedulerEventRecord, SchedulerPolicyMode, SecretBackendKind, SecretHandlingPolicy,
+    SecretHandlingPolicyRecord, SecretScopeKind, SecuredResourceKind, SecurityCapability,
+    SensitiveActionAuditEvent, SensitiveActionAuditEventRecord, SensitiveActionKind,
+    StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, StructuredEventField,
+    TeacherModelProviderKind, TeacherModelRunProvenance, TeacherModelRunProvenanceRecord, Tier,
+    TrainingJob, TrainingJobRecord, TransportAdmissionRejectionReason, TransportBandwidthDemand,
     TransportCapabilityTier, TransportClassTelemetry, TransportDataplaneStatus,
     TransportDropAccounting, TransportDropReason, TransportEnvelope, TransportPathKind,
     TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy, TransportQueueDirection,
-    TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationRunRecord,
-    VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord, WorkClaimMode,
-    WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
-    WorkerAttestationMode, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
+    TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationMetricSnapshot,
+    VerificationProviderShape, VerificationRunRecord, VerificationRunnerKind, VerifierAttachment,
+    WorkAssignmentRecord, WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord,
+    WorkSchedulingPolicy, WorkSegment, WorkerAttestationMode, WorkerTrustProfile,
+    WorkerTrustRecord, WorkloadKind,
 };
 
 #[test]
 fn canonical_workload_matrix_has_single_family_per_workload() {
     let matrix = canonical_workload_support_matrix();
 
-    assert_eq!(matrix.len(), 11);
+    assert_eq!(matrix.len(), 12);
     assert!(matrix
         .iter()
         .any(|entry| entry.workload_kind == WorkloadKind::RlRollout
@@ -78,6 +86,34 @@ fn canonical_workload_matrix_has_single_family_per_workload() {
 }
 
 #[test]
+fn canonical_agentic_stack_contracts_bind_roles_transport_and_verification() {
+    let contracts = shared::canonical_agentic_training_stack_contracts();
+
+    assert_eq!(contracts.len(), 2);
+    assert!(contracts.iter().any(|contract| {
+        contract.workload_kind == WorkloadKind::RlRollout
+            && contract.required_roles.contains(&RoleKind::Environment)
+            && contract
+                .transport
+                .required_traffic_classes
+                .contains(&TransportTrafficClass::Evaluation)
+            && contract.reward_verifier.require_verifier_model
+    }));
+    assert!(contracts.iter().any(|contract| {
+        contract.workload_kind == WorkloadKind::RlLearn
+            && contract.required_roles.contains(&RoleKind::Learner)
+            && contract
+                .transport
+                .required_traffic_classes
+                .contains(&TransportTrafficClass::Replay)
+            && contract
+                .verification
+                .required_gates
+                .contains(&shared::ReadinessGateKind::FailureInjectionRecovery)
+    }));
+}
+
+#[test]
 fn trainer_interop_is_explicit_and_scoped() {
     let policies = canonical_trainer_interop_policies();
 
@@ -93,6 +129,65 @@ fn trainer_interop_is_explicit_and_scoped() {
         .iter()
         .any(|policy| policy.backend == ExternalTrainerBackend::Unsloth
             && policy.allowed_roles == vec![RoleKind::Learner]));
+}
+
+#[test]
+fn native_trainer_surface_matrix_covers_core_families() {
+    let matrix = canonical_native_trainer_surface_matrix();
+
+    assert_eq!(matrix.len(), 4);
+    assert!(matrix.iter().any(|entry| {
+        entry.runtime_family == RuntimeFamily::Sft
+            && entry.checkpoint_publication_required
+            && entry
+                .resume_payloads
+                .contains(&NativeTrainerPayload::DatasetCursor)
+    }));
+    assert!(matrix.iter().any(|entry| {
+        entry.runtime_family == RuntimeFamily::Preference
+            && !entry.checkpoint_publication_required
+            && entry
+                .resume_payloads
+                .contains(&NativeTrainerPayload::PreferenceVersionBinding)
+    }));
+    assert!(matrix.iter().any(|entry| {
+        entry.runtime_family == RuntimeFamily::Rl
+            && entry
+                .resume_payloads
+                .contains(&NativeTrainerPayload::ReplayTraceIds)
+    }));
+    assert!(matrix.iter().any(|entry| {
+        entry.runtime_family == RuntimeFamily::Rollout
+            && entry.activation_sources
+                == vec![
+                    RuntimeFamily::Sft,
+                    RuntimeFamily::Preference,
+                    RuntimeFamily::Rl,
+                ]
+    }));
+}
+
+#[test]
+fn native_trainer_rollout_handoffs_are_explicit() {
+    let handoffs = canonical_native_trainer_handoffs();
+
+    assert!(handoffs.iter().any(|contract| {
+        contract.producer_family == RuntimeFamily::Rl
+            && contract.consumer_family == RuntimeFamily::Rollout
+            && contract.handoff_kind == NativeTrainerHandoffKind::PolicyActivation
+            && contract
+                .required_payloads
+                .contains(&NativeTrainerPayload::PolicyPublication)
+    }));
+
+    let unsupported = validate_native_trainer_handoff(
+        RuntimeFamily::Preference,
+        RuntimeFamily::Rl,
+        NativeTrainerHandoffKind::PolicyActivation,
+        WorkloadKind::Dpo,
+    )
+    .expect_err("preference should not publish directly into rl learner activation");
+    assert_eq!(unsupported.code, "unsupported_native_trainer_handoff");
 }
 
 #[test]
@@ -134,7 +229,7 @@ fn single_production_path_validation_rejects_hidden_fallbacks() {
         WorkloadKind::SyncTrain,
         RuntimeMode::SyncTrain,
         RuntimeOwnershipMode::ZipmlOwnsLoop,
-        None,
+        ExternalTrainerBackend::ZipmlNative,
     )
     .expect("sync train should use the direct owned path");
 
@@ -142,7 +237,7 @@ fn single_production_path_validation_rejects_hidden_fallbacks() {
         WorkloadKind::SyncTrain,
         RuntimeMode::ThroughputFirst,
         RuntimeOwnershipMode::ZipmlOwnsLoop,
-        None,
+        ExternalTrainerBackend::ZipmlNative,
     )
     .expect_err("sync train should reject non-sync runtime modes");
     assert_eq!(wrong_mode.code, "unsupported_runtime_mode");
@@ -151,22 +246,18 @@ fn single_production_path_validation_rejects_hidden_fallbacks() {
         WorkloadKind::RlRollout,
         RuntimeMode::ThroughputFirst,
         RuntimeOwnershipMode::ZipmlOwnsLoop,
-        Some(ExternalTrainerBackend::OpenRlhf),
+        ExternalTrainerBackend::OpenRlhf,
     )
-    .expect_err("rollout should reject hidden external trainer backends");
-    assert_eq!(
-        hidden_backend.code,
-        "external_backend_without_embedded_boundary"
-    );
+    .expect_err("rollout should reject non-native trainer backends");
+    assert_eq!(hidden_backend.code, "unsupported_trainer_backend");
 
-    let missing_backend = validate_single_production_path(
+    validate_single_production_path(
         WorkloadKind::Sft,
         RuntimeMode::FitFirst,
         RuntimeOwnershipMode::EmbeddedTrainerBackend,
-        None,
+        ExternalTrainerBackend::ZipmlNative,
     )
-    .expect_err("embedded trainer paths must declare their backend explicitly");
-    assert_eq!(missing_backend.code, "missing_embedded_backend");
+    .expect("native embedded trainer backends should be explicit and accepted");
 }
 
 fn sample_device_capabilities() -> DeviceCapabilities {
@@ -598,6 +689,10 @@ fn training_job_and_adapter_version_round_trip() {
         job_id: "job-1".to_string(),
         network_id: "net-1".to_string(),
         workload_kind: WorkloadKind::AdapterSft,
+        runtime_family: RuntimeFamily::Sft,
+        runtime_mode: RuntimeMode::FitFirst,
+        ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+        trainer_backend: ExternalTrainerBackend::ZipmlNative,
         status: "queued".to_string(),
         model_version_id: "model-v1".to_string(),
         adapter_version_id: Some("adapter-v1".to_string()),
@@ -640,8 +735,8 @@ fn training_job_and_adapter_version_round_trip() {
 fn preference_contract_round_trip_and_validation() {
     let contract = PreferenceWorkloadContract {
         job_id: "job-pref-1".to_string(),
-        workload_kind: WorkloadKind::Orpo,
-        method: PreferenceOptimizationMethod::Orpo,
+        workload_kind: WorkloadKind::Kto,
+        method: PreferenceOptimizationMethod::Kto,
         version_binding: PreferenceVersionBinding {
             binding_id: "binding-1".to_string(),
             policy_model_version_id: "model-v2".to_string(),
@@ -677,8 +772,8 @@ fn preference_contract_round_trip_and_validation() {
     let decoded: PreferenceWorkloadContract =
         serde_json::from_str(&encoded).expect("deserialize preference contract");
 
-    assert_eq!(decoded.workload_kind, WorkloadKind::Orpo);
-    assert_eq!(decoded.method.workload_kind(), WorkloadKind::Orpo);
+    assert_eq!(decoded.workload_kind, WorkloadKind::Kto);
+    assert_eq!(decoded.method.workload_kind(), WorkloadKind::Kto);
     assert_eq!(decoded.preference_shards[0].pair_count, 48);
 }
 
@@ -794,7 +889,7 @@ fn local_runtime_binding_accepts_quantized_low_vram_adapter_on_metal() {
         memory_budget: ProviderMemoryBudget {
             weights_bytes: 18 * 1024 * 1024 * 1024,
             activations_bytes: 2 * 1024 * 1024 * 1024,
-            optimizer_bytes: 1 * 1024 * 1024 * 1024,
+            optimizer_bytes: 1024 * 1024 * 1024,
             rollout_buffer_bytes: 0,
             kv_cache_bytes: 0,
             checkpoint_staging_bytes: 256 * 1024 * 1024,
@@ -827,7 +922,7 @@ fn local_runtime_binding_rejects_unavailable_provider() {
             activations_bytes: 512 * 1024 * 1024,
             optimizer_bytes: 0,
             rollout_buffer_bytes: 512 * 1024 * 1024,
-            kv_cache_bytes: 1 * 1024 * 1024 * 1024,
+            kv_cache_bytes: 1024 * 1024 * 1024,
             checkpoint_staging_bytes: 0,
             runtime_reserve_bytes: 256 * 1024 * 1024,
         },
@@ -850,6 +945,10 @@ fn planner_request_preserves_training_locality_and_checkpoint_intent() {
             job_id: "job-2".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::RlLearn,
+            runtime_family: RuntimeFamily::Rl,
+            runtime_mode: RuntimeMode::AsyncTrain,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             status: "replanning".to_string(),
             model_version_id: "model-v2".to_string(),
             adapter_version_id: None,
@@ -927,6 +1026,10 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
             job_id: "job-plan-1".to_string(),
             network_id: "net-1".to_string(),
             workload_kind: WorkloadKind::RlLearn,
+            runtime_family: RuntimeFamily::Rl,
+            runtime_mode,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
             status: "queued".to_string(),
             model_version_id: "model-v3".to_string(),
             adapter_version_id: None,
@@ -1273,7 +1376,7 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
     let manifest = canonical_schema_manifest();
     let json = serde_json::to_value(&manifest).expect("serialize manifest");
 
-    assert_eq!(manifest.schema_version, 7);
+    assert_eq!(manifest.schema_version, 8);
     assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::DatasetCacheEntry
             && table.table_name == "dataset_cache_entries"
@@ -1307,6 +1410,30 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
             && table.table_name == "worker_trust_profiles"
     }));
     assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::TeacherModelRunProvenance
+            && table.table_name == "teacher_model_run_provenance"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::DatasetProvenance
+            && table.table_name == "dataset_provenance_records"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::ArtifactPublicationProvenance
+            && table.table_name == "artifact_publication_provenance"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::SecretHandlingPolicy
+            && table.table_name == "secret_handling_policies"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::SandboxPolicy
+            && table.table_name == "sandbox_policies"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::DestructiveActionPolicy
+            && table.table_name == "destructive_action_policies"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
         table.entity_kind == PersistenceEntityKind::ArtifactAccessPolicy
             && table.table_name == "artifact_access_policies"
     }));
@@ -1331,7 +1458,19 @@ fn canonical_schema_manifest_covers_cache_and_lineage_tables() {
         table.entity_kind == PersistenceEntityKind::RecoveryEvent
             && table.table_name == "recovery_events"
     }));
-    assert_eq!(manifest.tables.len(), 49);
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::CorpusSource
+            && table.table_name == "corpus_sources"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::NormalizedTrajectory
+            && table.table_name == "normalized_trajectories"
+    }));
+    assert!(manifest.tables.iter().any(|table| {
+        table.entity_kind == PersistenceEntityKind::CurriculumSnapshot
+            && table.table_name == "curriculum_snapshots"
+    }));
+    assert_eq!(manifest.tables.len(), 62);
     let recovery_table = manifest
         .tables
         .iter()
@@ -1502,6 +1641,10 @@ fn cache_publication_and_scheduler_records_round_trip() {
         job_id: "job-1".to_string(),
         network_id: "net-1".to_string(),
         workload_kind: WorkloadKind::RlLearn,
+        runtime_family: RuntimeFamily::Rl,
+        runtime_mode: RuntimeMode::AsyncTrain,
+        ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+        trainer_backend: ExternalTrainerBackend::ZipmlNative,
         status: "running".to_string(),
         model_version_id: "model-v1".to_string(),
         adapter_version_id: None,
@@ -1875,6 +2018,181 @@ fn security_persistence_and_audit_records_round_trip() {
     assert_eq!(publication_json["scope"], "network");
     assert_eq!(peer_json["direction"], "bidirectional");
     assert_eq!(audit_event.policy_ids[0], "policy-1");
+}
+
+#[test]
+fn security_governance_contracts_require_provenance_and_policy_guards() {
+    let teacher = TeacherModelRunProvenance {
+        teacher_run_id: "teacher-run-1".to_string(),
+        network_id: "net-1".to_string(),
+        job_id: "job-1".to_string(),
+        provider: TeacherModelProviderKind::OpenAi,
+        model_reference: "gpt-oss-teacher".to_string(),
+        prompt_contract_hash: "sha256:prompt".to_string(),
+        sampling_config_hash: "sha256:sampling".to_string(),
+        output_schema_hash: "sha256:schema".to_string(),
+        approved_output_license: "internal-training-approved".to_string(),
+        retained_for_training: true,
+        generated_at: "2026-07-01T05:10:00Z".to_string(),
+    };
+    let dataset = DatasetProvenance {
+        provenance_id: "dataset-prov-1".to_string(),
+        dataset_shard_id: "dataset-a".to_string(),
+        source_kind: DatasetSourceKind::TeacherGenerated,
+        source_uri: "s3://zipml/datasets/dataset-a".to_string(),
+        content_hash: "sha256:dataset-a".to_string(),
+        license_label: "internal-approved".to_string(),
+        license_spdx_id: None,
+        attribution_required: false,
+        contains_pii: false,
+        contains_synthetic_data: true,
+        teacher_run_id: Some(teacher.teacher_run_id.clone()),
+        imported_at: "2026-07-01T05:11:00Z".to_string(),
+    };
+    let publication = shared::ArtifactPublicationProvenance {
+        provenance_id: "artifact-prov-1".to_string(),
+        resource_kind: SecuredResourceKind::ModelVersion,
+        resource_id: "model-v9".to_string(),
+        publication_channel: PublicationChannelKind::InternalRegistry,
+        source_checkpoint_id: Some("ckpt-9".to_string()),
+        source_dataset_shard_ids: vec!["dataset-a".to_string()],
+        source_replay_trace_ids: vec!["replay-a".to_string()],
+        lineage_hash: "sha256:lineage".to_string(),
+        license_review_status: LicenseReviewStatus::Approved,
+        published_by_device_id: "device-1".to_string(),
+        published_at: "2026-07-01T05:12:00Z".to_string(),
+    };
+    let secret_policy = SecretHandlingPolicy {
+        policy_id: "secret-1".to_string(),
+        network_id: "net-1".to_string(),
+        scope: SecretScopeKind::TeacherOrchestration,
+        backend: SecretBackendKind::Vault,
+        allow_env_injection: true,
+        allow_plaintext_persistence: false,
+        require_redaction_in_logs: false,
+        max_ttl_seconds: 900,
+        updated_at: "2026-07-01T05:13:00Z".to_string(),
+    };
+    let sandbox_policy = SandboxPolicy {
+        policy_id: "sandbox-1".to_string(),
+        network_id: "net-1".to_string(),
+        workload_kind: WorkloadKind::RlRollout,
+        filesystem_mode: SandboxFilesystemMode::WorkspaceWrite,
+        network_mode: SandboxNetworkMode::Allowlisted,
+        allow_shell_commands: true,
+        allow_git_writes: true,
+        allow_binary_execution: true,
+        allow_model_publication: true,
+        require_audit_trail: true,
+        updated_at: "2026-07-01T05:14:00Z".to_string(),
+    };
+    let destructive_policy = DestructiveActionPolicy {
+        policy_id: "destructive-1".to_string(),
+        network_id: "net-1".to_string(),
+        action_kind: GovernedActionKind::GitHistoryRewrite,
+        approval_mode: DestructiveApprovalMode::DualControl,
+        allow_when_worktree_dirty: false,
+        allow_force: true,
+        require_provenance_reference: false,
+        updated_at: "2026-07-01T05:15:00Z".to_string(),
+    };
+
+    teacher
+        .validate()
+        .expect("teacher provenance should validate");
+    dataset
+        .validate()
+        .expect("dataset provenance should validate");
+    publication
+        .validate()
+        .expect("artifact publication provenance should validate");
+    secret_policy
+        .validate()
+        .expect("secret handling policy should validate");
+    sandbox_policy
+        .validate()
+        .expect("sandbox policy should validate");
+    destructive_policy
+        .validate()
+        .expect("destructive policy should validate");
+}
+
+#[test]
+fn security_governance_records_round_trip_without_placeholder_fields() {
+    let teacher_record = TeacherModelRunProvenanceRecord {
+        teacher_run_id: "teacher-run-1".to_string(),
+        network_id: "net-1".to_string(),
+        job_id: "job-1".to_string(),
+        provider: "open_ai".to_string(),
+        model_reference: "gpt-oss-teacher".to_string(),
+        prompt_contract_hash: "sha256:prompt".to_string(),
+        sampling_config_hash: "sha256:sampling".to_string(),
+        output_schema_hash: "sha256:schema".to_string(),
+        approved_output_license: "internal-training-approved".to_string(),
+        retained_for_training: true,
+        generated_at: "2026-07-01T05:10:00Z".to_string(),
+    };
+    let dataset_record = DatasetProvenanceRecord {
+        provenance_id: "dataset-prov-1".to_string(),
+        dataset_shard_id: "dataset-a".to_string(),
+        source_kind: "teacher_generated".to_string(),
+        source_uri: "s3://zipml/datasets/dataset-a".to_string(),
+        content_hash: "sha256:dataset-a".to_string(),
+        license_label: "internal-approved".to_string(),
+        license_spdx_id: None,
+        attribution_required: false,
+        contains_pii: false,
+        contains_synthetic_data: true,
+        teacher_run_id: Some("teacher-run-1".to_string()),
+        imported_at: "2026-07-01T05:11:00Z".to_string(),
+    };
+    let secret_record = SecretHandlingPolicyRecord {
+        policy_id: "secret-1".to_string(),
+        network_id: "net-1".to_string(),
+        scope: "teacher_orchestration".to_string(),
+        backend: "vault".to_string(),
+        allow_env_injection: true,
+        allow_plaintext_persistence: false,
+        require_redaction_in_logs: false,
+        max_ttl_seconds: 900,
+        updated_at: "2026-07-01T05:13:00Z".to_string(),
+    };
+    let sandbox_record = SandboxPolicyRecord {
+        policy_id: "sandbox-1".to_string(),
+        network_id: "net-1".to_string(),
+        workload_kind: "rl_rollout".to_string(),
+        filesystem_mode: "workspace_write".to_string(),
+        network_mode: "allowlisted".to_string(),
+        allow_shell_commands: true,
+        allow_git_writes: true,
+        allow_binary_execution: true,
+        allow_model_publication: true,
+        require_audit_trail: true,
+        updated_at: "2026-07-01T05:14:00Z".to_string(),
+    };
+    let destructive_record = DestructiveActionPolicyRecord {
+        policy_id: "destructive-1".to_string(),
+        network_id: "net-1".to_string(),
+        action_kind: "git_history_rewrite".to_string(),
+        approval_mode: "dual_control".to_string(),
+        allow_when_worktree_dirty: false,
+        allow_force: true,
+        require_provenance_reference: false,
+        updated_at: "2026-07-01T05:15:00Z".to_string(),
+    };
+
+    let teacher_json = serde_json::to_value(&teacher_record).expect("serialize teacher record");
+    let dataset_json = serde_json::to_value(&dataset_record).expect("serialize dataset record");
+    let secret_json = serde_json::to_value(&secret_record).expect("serialize secret record");
+    let sandbox_json = serde_json::to_value(&sandbox_record).expect("serialize sandbox record");
+    let destructive_json =
+        serde_json::to_value(&destructive_record).expect("serialize destructive record");
+
+    assert_eq!(teacher_json["provider"], "open_ai");
+    assert_eq!(dataset_json["source_kind"], "teacher_generated");
+    assert_eq!(secret_json["backend"], "vault");
+    assert_eq!(sandbox_json["filesystem_mode"], "workspace_write");
+    assert_eq!(destructive_json["approval_mode"], "dual_control");
 }
 
 #[test]
@@ -2479,8 +2797,16 @@ fn verification_records_round_trip_without_field_drift() {
         runner_kind: VerificationRunnerKind::FozzyRun,
         status: GateStatus::Passing,
         deterministic_seed: 18,
+        provider_shape: VerificationProviderShape::MixedCapacity,
         host_backed: true,
         trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
+        metrics: VerificationMetricSnapshot {
+            learner_steps_per_hour: Some(4_096),
+            recovery_time_ms: Some(45_000),
+            recovery_success_count: Some(1),
+            recovery_attempt_count: Some(1),
+            ..VerificationMetricSnapshot::default()
+        },
         started_at: "2026-07-01T04:00:00Z".to_string(),
         completed_at: Some("2026-07-01T04:01:00Z".to_string()),
     };
@@ -2501,7 +2827,127 @@ fn verification_records_round_trip_without_field_drift() {
 
     assert_eq!(run_json["runner_kind"], "fozzy_run");
     assert_eq!(run_json["status"], "passing");
+    assert_eq!(run_json["provider_shape"], "mixed_capacity");
     assert_eq!(report_roundtrip.trace_run_id.as_deref(), Some("run-1"));
+}
+
+#[test]
+fn release_readiness_evaluation_requires_real_gate_evidence() {
+    let runs = vec![
+        VerificationRunRecord {
+            run_id: "adapter-doctor".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyDoctor,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: false,
+            trace_record_path: None,
+            metrics: VerificationMetricSnapshot::default(),
+            started_at: "2026-07-01T01:00:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:01:00Z".to_string()),
+        },
+        VerificationRunRecord {
+            run_id: "adapter-test".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyTest,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: false,
+            trace_record_path: None,
+            metrics: VerificationMetricSnapshot {
+                recovery_success_count: Some(1),
+                recovery_attempt_count: Some(1),
+                ..VerificationMetricSnapshot::default()
+            },
+            started_at: "2026-07-01T01:02:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:03:00Z".to_string()),
+        },
+        VerificationRunRecord {
+            run_id: "adapter-run".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyRun,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: true,
+            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
+            metrics: VerificationMetricSnapshot {
+                learner_steps_per_hour: Some(4_096),
+                recovery_time_ms: Some(30_000),
+                recovery_success_count: Some(1),
+                recovery_attempt_count: Some(1),
+                ..VerificationMetricSnapshot::default()
+            },
+            started_at: "2026-07-01T01:04:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:05:00Z".to_string()),
+        },
+        VerificationRunRecord {
+            run_id: "adapter-verify".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyTraceVerify,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: true,
+            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
+            metrics: VerificationMetricSnapshot::default(),
+            started_at: "2026-07-01T01:06:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:07:00Z".to_string()),
+        },
+        VerificationRunRecord {
+            run_id: "adapter-replay".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyReplay,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: true,
+            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
+            metrics: VerificationMetricSnapshot::default(),
+            started_at: "2026-07-01T01:08:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:09:00Z".to_string()),
+        },
+        VerificationRunRecord {
+            run_id: "adapter-ci".to_string(),
+            scenario_id: "adapter-sft-resume".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runner_kind: VerificationRunnerKind::FozzyCi,
+            status: GateStatus::Passing,
+            deterministic_seed: 18,
+            provider_shape: VerificationProviderShape::MixedCapacity,
+            host_backed: true,
+            trace_record_path: Some("artifacts/fozzy/adapter-sft-resume.trace.fozzy".to_string()),
+            metrics: VerificationMetricSnapshot::default(),
+            started_at: "2026-07-01T01:10:00Z".to_string(),
+            completed_at: Some("2026-07-01T01:11:00Z".to_string()),
+        },
+    ];
+
+    let report = evaluate_release_readiness(
+        &canonical_release_readiness_policy(),
+        &canonical_scenario_matrix(),
+        &runs,
+        Some(WorkloadKind::AdapterSft),
+        "report-1",
+        "2026-07-01T01:12:00Z",
+    );
+
+    assert_eq!(report.status, GateStatus::Passing);
+    assert!(report.gate_results.iter().any(|gate| {
+        gate.gate == shared::ReadinessGateKind::TraceCaptureAndReplay
+            && gate.status == GateStatus::Passing
+    }));
+    assert!(report.gate_results.iter().any(|gate| {
+        gate.gate == shared::ReadinessGateKind::PerformanceReadiness
+            && gate.status == GateStatus::Passing
+    }));
 }
 
 #[test]
@@ -2703,7 +3149,7 @@ fn environment_persistence_records_and_schema_cover_fanout_and_telemetry() {
     let manifest = canonical_schema_manifest();
     let manifest_json = serde_json::to_value(&manifest).expect("serialize schema manifest");
 
-    assert_eq!(manifest.schema_version, 7);
+    assert_eq!(manifest.schema_version, 8);
     assert!(serde_json::to_string(&contract).is_ok());
     assert!(serde_json::to_string(&worker).is_ok());
     assert!(serde_json::to_string(&binding).is_ok());
@@ -3154,6 +3600,8 @@ fn rollout_contracts_round_trip() {
         actor_model_version_id: "model-v2".to_string(),
         policy_sequence: 7,
         reference_model_version_id: Some("model-ref-v1".to_string()),
+        policy_logprob_micros: Some(-1_240),
+        reference_logprob_micros: Some(-1_263),
         reward: Some(RewardAttachment {
             reward_model_version_id: "reward-v1".to_string(),
             score_micros: 420_000,

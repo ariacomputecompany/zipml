@@ -5,12 +5,21 @@
     { "type": "trace_event", "name": "release-readiness-gates" },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "DeterministicScenarioSuite|TraceCaptureAndReplay|HostBackedEndToEnd|FailureInjectionRecovery|PerformanceReadiness|SoakReadiness|scenario_id: \\\"adapter-sft-resume\\\"|scenario_id: \\\"rl-learner-restart\\\"|tests/sft_runtime.pass.fozzy.json|sft-runtime.trace.fozzy",
-        "crates/shared/src/verification.rs",
-        "docs/operations/verification-program.md"
+        "run",
+        "-p",
+        "cli",
+        "--target-dir",
+        "/tmp/e12-release-gate-target",
+        "--",
+        "--format",
+        "json",
+        "verify",
+        "release-gate",
+        "--workload",
+        "adapter-sft",
+        "tests/fixtures/release_gate_runs.json"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -19,12 +28,21 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "cargo",
       "args": [
-        "--line-number",
-        "DeterministicScenarioSuite|TraceCaptureAndReplay|HostBackedEndToEnd|FailureInjectionRecovery|PerformanceReadiness|SoakReadiness|scenario_id: \\\"adapter-sft-resume\\\"|scenario_id: \\\"rl-learner-restart\\\"|tests/sft_runtime.pass.fozzy.json|sft-runtime.trace.fozzy",
-        "crates/shared/src/verification.rs",
-        "docs/operations/verification-program.md"
+        "run",
+        "-p",
+        "cli",
+        "--target-dir",
+        "/tmp/e12-release-gate-target",
+        "--",
+        "--format",
+        "json",
+        "verify",
+        "release-gate",
+        "--workload",
+        "adapter-sft",
+        "tests/fixtures/release_gate_runs.json"
       ],
       "expect_exit": 0
     }

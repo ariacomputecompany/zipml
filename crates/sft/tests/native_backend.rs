@@ -1,0 +1,454 @@
+use std::fs;
+use std::path::Path;
+
+use sft::{
+    CheckpointCadence, DatasetShardAssignment, ExportPolicy, NativeAdapterAsset, NativeModelAsset,
+    NativePrecisionRecipe, NativeSftTrainerBackend, NativeTrainerAssets, NativeTrainerConfig,
+    NativeTrainingSample, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer,
+};
+use shared::{
+    AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
+    ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass,
+    ExecutionProviderKind, ExternalTrainerBackend, ProviderCompatibilityClass, RoleAssignment,
+    RoleGroup, RoleKind, RolePermissionPolicyRecord, RuntimeFamily, RuntimeMode,
+    RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainingJob, TransportCapabilityTier,
+    WorkSegment, WorkerTrustRecord, WorkloadKind,
+};
+use tempfile::tempdir;
+
+#[test]
+fn native_backend_packs_response_only_targets_and_publishes_merged_export() {
+    let workspace = tempdir().expect("tempdir");
+    let dataset_path = write_dataset(
+        workspace.path(),
+        &[
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+        ],
+    );
+
+    let backend = build_backend(workspace.path()).expect("backend");
+    let packed = backend
+        .prepare_packed_batch(&[
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+        ])
+        .expect("packed batch");
+    assert_eq!(packed.sample_count, 2);
+    assert_eq!(
+        packed.response_mask,
+        vec![false, false, true, true, true, false, false, true, true, true]
+    );
+
+    let (job, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, Some(2), Some(4));
+    let dataset_assignments = vec![dataset_assignment(&dataset_path, 4)];
+    let mut runtime = SftLearnerRuntime::new(
+        job,
+        assignment,
+        config,
+        backend,
+        dataset_assignments,
+        runtime_security(WorkloadKind::AdapterSft),
+    )
+    .expect("runtime");
+
+    let report = runtime.run_to_completion().expect("training completes");
+
+    assert_eq!(report.metrics.optimizer_steps_completed, 2);
+    assert_eq!(report.metrics.micro_batches_completed, 2);
+    assert_eq!(report.metrics.samples_consumed, 4);
+    assert_eq!(report.metrics.checkpoints_emitted, 2);
+    assert_eq!(report.metrics.exports_published, 1);
+    assert_eq!(report.exports[0].artifact_kind, "merged_model");
+
+    let export_path = workspace
+        .path()
+        .join("artifacts")
+        .join("exports")
+        .join(&report.exports[0].artifact_id)
+        .join("export.json");
+    let export = fs::read_to_string(&export_path).expect("export file");
+    assert!(export.contains("\"artifact_kind\": \"merged_model\""));
+    assert!(export.contains("\"precision\": \"bf16\""));
+}
+
+#[test]
+fn native_backend_restore_from_seeded_checkpoint_resumes_deterministically() {
+    let workspace = tempdir().expect("tempdir");
+    let dataset_path = write_dataset(
+        workspace.path(),
+        &[
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+        ],
+    );
+
+    let backend_one = build_backend(workspace.path()).expect("backend one");
+    let (job_one, assignment_one, config_one) =
+        runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(4));
+    let mut runtime_one = SftLearnerRuntime::new(
+        job_one,
+        assignment_one,
+        config_one,
+        backend_one,
+        vec![dataset_assignment(&dataset_path, 4)],
+        runtime_security(WorkloadKind::AdapterSft),
+    )
+    .expect("runtime one");
+
+    let first_report = runtime_one
+        .run_to_completion()
+        .expect("first step completes");
+    let checkpoint = first_report
+        .checkpoints
+        .last()
+        .cloned()
+        .expect("checkpoint emitted");
+
+    let backend_two = build_backend(workspace.path()).expect("backend two");
+    let (job_two, assignment_two, config_two) =
+        runtime_identity(WorkloadKind::AdapterSft, None, Some(4));
+    let mut resumed_runtime = SftLearnerRuntime::new(
+        job_two,
+        assignment_two,
+        config_two,
+        backend_two,
+        vec![dataset_assignment(&dataset_path, 4)],
+        runtime_security(WorkloadKind::AdapterSft),
+    )
+    .expect("resumed runtime");
+    resumed_runtime
+        .seed_checkpoint(checkpoint)
+        .expect("seed checkpoint");
+
+    let resumed_report = resumed_runtime
+        .run_to_completion()
+        .expect("resume completes");
+
+    assert_eq!(resumed_report.metrics.optimizer_steps_completed, 2);
+    assert_eq!(resumed_report.metrics.micro_batches_completed, 2);
+    assert_eq!(resumed_report.metrics.samples_consumed, 4);
+    assert_eq!(resumed_report.final_cursor.positions[0].next_sample, 4);
+
+    let resumed_export_path = workspace
+        .path()
+        .join("artifacts")
+        .join("exports")
+        .join(&resumed_report.exports[0].artifact_id)
+        .join("export.json");
+    assert!(resumed_export_path.exists());
+}
+
+fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {
+    NativeSftTrainerBackend::new(
+        NativeTrainerAssets {
+            tokenizer: SimpleTokenizer {
+                vocab: vec![
+                    "<pad>".to_string(),
+                    "<bos>".to_string(),
+                    "<eos>".to_string(),
+                    "<unk>".to_string(),
+                    "user".to_string(),
+                    "hi".to_string(),
+                    "assistant".to_string(),
+                    "hello".to_string(),
+                ],
+                pad_token_id: 0,
+                bos_token_id: 1,
+                eos_token_id: 2,
+                unk_token_id: 3,
+            },
+            model: NativeModelAsset {
+                model_version_id: "model-v1".to_string(),
+                tokenizer_revision: "tok-r1".to_string(),
+                sequence_length: 32,
+                base_weights: vec![vec![0.0; 8]; 8],
+            },
+            adapter: Some(NativeAdapterAsset {
+                adapter_version_id: "adapter-v1".to_string(),
+                rank: 2,
+                alpha: 8.0,
+            }),
+        },
+        NativeTrainerConfig {
+            learning_rate: 0.05,
+            weight_decay: 0.0,
+            max_grad_norm: 1.0,
+            warmup_steps: 1,
+            precision: NativePrecisionRecipe::Bf16,
+            artifact_root: root.join("artifacts"),
+        },
+    )
+}
+
+fn write_dataset(root: &Path, samples: &[NativeTrainingSample]) -> String {
+    let dataset_path = root.join("samples.jsonl");
+    let body = samples
+        .iter()
+        .map(|sample| serde_json::to_string(sample).expect("sample json"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&dataset_path, format!("{body}\n")).expect("write dataset");
+    dataset_path.display().to_string()
+}
+
+fn dataset_assignment(dataset_path: &str, sample_count: u64) -> DatasetShardAssignment {
+    DatasetShardAssignment {
+        shard: shared::DatasetShard {
+            dataset_shard_id: "dataset-a".to_string(),
+            dataset_id: "dataset".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count,
+            size_bytes: 1024,
+            content_hash: "hash".to_string(),
+            storage_uri: dataset_path.to_string(),
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        },
+        start_sample: 0,
+        end_sample_exclusive: sample_count,
+    }
+}
+
+fn runtime_identity(
+    workload_kind: WorkloadKind,
+    max_steps: Option<u64>,
+    max_samples: Option<u64>,
+) -> (TrainingJob, RoleAssignment, SftRuntimeConfig) {
+    let job = TrainingJob {
+        job_id: "job-1".to_string(),
+        network_id: "net-1".to_string(),
+        workload_kind,
+        runtime_family: RuntimeFamily::Sft,
+        runtime_mode: RuntimeMode::FitFirst,
+        ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+        trainer_backend: ExternalTrainerBackend::ZipmlNative,
+        status: "queued".to_string(),
+        model_version_id: "model-v1".to_string(),
+        adapter_version_id: Some(
+            AdapterVersion {
+                adapter_version_id: "adapter-v1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_kind: "lora".to_string(),
+                rank: 2,
+                alpha: 8,
+                target_modules: vec!["lm_head".to_string()],
+                parameter_count: 32,
+                created_at: "2026-07-01T00:00:00Z".to_string(),
+            }
+            .adapter_version_id,
+        ),
+        dataset_shard_ids: vec!["dataset-a".to_string()],
+        replay_trace_ids: Vec::new(),
+        required_roles: vec![RoleKind::Learner],
+        target_global_batch_size: 2,
+        target_micro_batch_size: 2,
+        gradient_accumulation_steps: 1,
+        max_steps,
+        max_samples,
+        created_at: "2026-07-01T00:00:00Z".to_string(),
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    };
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    let group = RoleGroup {
+        group_id: "group-1".to_string(),
+        execution_island_id: "island-1".to_string(),
+        workload_kind,
+        role: RoleKind::Learner,
+        model_family: "toy".to_string(),
+        compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+        backend_contract_hash: Some(contract.contract_hash.clone()),
+        fast_path_eligible: true,
+        protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,
+        island_class: ExecutionIslandClass::ProviderHomogeneousFastPod,
+        transport_tier: TransportCapabilityTier::DirectPreferred,
+        total_capacity_units: 1,
+        members: vec![ExecutionGroupMember {
+            device_id: "device-1".to_string(),
+            peer_id: "peer-1".to_string(),
+            ring_position: 0,
+            status: "ready".to_string(),
+            contributed_memory: 1,
+            artifact_shard: ArtifactShard {
+                artifact_family: "model".to_string(),
+                shard_key: "all".to_string(),
+                estimated_memory: 1,
+            },
+            shard_worker_position: 0,
+            shard_total_workers: 1,
+            left_neighbor: "device-1".to_string(),
+            right_neighbor: "device-1".to_string(),
+            connectivity_state: None,
+            listen_addrs: Vec::new(),
+            direct_candidates: Vec::new(),
+            assigned_capacity_units: 1,
+            backend_contract: contract,
+            supported_roles: vec![RoleKind::Learner],
+            throughput_multiplier: Some(1.0),
+            observed_tokens_per_second: None,
+            observed_deferred_ratio: None,
+            observed_fill_ratio: None,
+            instability_score: Some(0),
+        }],
+        peer_punch_plans: Vec::new(),
+    };
+    let plan = ExecutionPlan {
+        plan_id: "plan-1".to_string(),
+        runtime_mode: RuntimeMode::SyncTrain,
+        role_groups: vec![group],
+        auxiliary_groups: Vec::new(),
+        segments: vec![WorkSegment {
+            segment_id: "segment-1".to_string(),
+            session_id: "session-1".to_string(),
+            role_group_id: "group-1".to_string(),
+            execution_island_id: "island-1".to_string(),
+            workload_kind,
+            role: RoleKind::Learner,
+            model_version_id: "model-v1".to_string(),
+            dataset_shard_ids: vec!["dataset-a".to_string()],
+            replay_trace_ids: Vec::new(),
+            participant_device_ids: vec!["device-1".to_string()],
+        }],
+        initial_segment_id: "segment-1".to_string(),
+    };
+    let assignment = RoleAssignment {
+        assignment_id: "assignment-1".to_string(),
+        job_id: "job-1".to_string(),
+        network_id: "net-1".to_string(),
+        device_id: "device-1".to_string(),
+        workload_kind,
+        role: RoleKind::Learner,
+        execution_plan: plan.clone(),
+        active_segment: plan.segments[0].clone(),
+    };
+
+    (
+        job,
+        assignment,
+        SftRuntimeConfig {
+            checkpoint_cadence: CheckpointCadence {
+                save_every_steps: 1,
+            },
+            export_policy: ExportPolicy {
+                publish_final_artifact: true,
+                publish_merged_model: true,
+            },
+        },
+    )
+}
+
+fn runtime_security(workload_kind: WorkloadKind) -> SftRuntimeSecurity {
+    let workload_label = match workload_kind {
+        WorkloadKind::AdapterSft => "adapter_sft",
+        WorkloadKind::Sft => "sft",
+        _ => unreachable!(),
+    };
+    SftRuntimeSecurity {
+        snapshot: RuntimeSecuritySnapshot {
+            worker_trust: Some(WorkerTrustRecord {
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                pool_id: Some("pool-a".to_string()),
+                trust_tier: "privileged".to_string(),
+                attestation_mode: "signed_heartbeat".to_string(),
+                allow_public_peering: false,
+                allow_untrusted_artifact_write: true,
+                allowed_roles: vec!["learner".to_string()],
+                allowed_workloads: vec![workload_label.to_string()],
+                verified_at: "2026-07-01T00:00:00Z".to_string(),
+                expires_at: None,
+            }),
+            role_policies: vec![RolePermissionPolicyRecord {
+                rule_id: "learner-security".to_string(),
+                network_id: "net-1".to_string(),
+                role: "learner".to_string(),
+                allowed_capabilities: vec![
+                    "claim_role".to_string(),
+                    "read_dataset".to_string(),
+                    "read_artifact".to_string(),
+                    "write_artifact".to_string(),
+                ],
+                required_trust_tier: "standard".to_string(),
+                allowed_workloads: vec![workload_label.to_string()],
+                allow_cross_pool_claims: false,
+                updated_at: "2026-07-01T00:00:00Z".to_string(),
+            }],
+            artifact_policies: vec![
+                ArtifactAccessPolicyRecord {
+                    policy_id: "dataset-a-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "dataset_shard".to_string(),
+                    resource_id: "dataset-a".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                ArtifactAccessPolicyRecord {
+                    policy_id: "ckpt-1-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "checkpoint".to_string(),
+                    resource_id: "job-1-ckpt-000001".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+                ArtifactAccessPolicyRecord {
+                    policy_id: "ckpt-2-read".to_string(),
+                    network_id: "net-1".to_string(),
+                    resource_kind: "checkpoint".to_string(),
+                    resource_id: "job-1-ckpt-000002".to_string(),
+                    access_mode: "read".to_string(),
+                    allowed_roles: vec!["learner".to_string()],
+                    allowed_device_ids: vec!["device-1".to_string()],
+                    allowed_job_ids: Vec::new(),
+                    require_same_network: true,
+                    require_trusted_worker: true,
+                    updated_at: "2026-07-01T00:00:00Z".to_string(),
+                },
+            ],
+            peer_policies: Vec::new(),
+        },
+    }
+}
