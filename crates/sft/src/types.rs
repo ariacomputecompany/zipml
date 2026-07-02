@@ -137,6 +137,29 @@ pub enum SftRuntimeError {
     AssignmentWorkloadMismatch,
     AssignmentRoleMismatch,
     AssignmentDatasetMismatch,
+    MissingDatasetLease {
+        dataset_shard_id: String,
+    },
+    DatasetLeaseOwnerMismatch {
+        dataset_shard_id: String,
+        expected_device_id: String,
+        actual_device_id: String,
+    },
+    DatasetLeaseAssignmentMismatch {
+        dataset_shard_id: String,
+        expected_assignment_id: String,
+        actual_assignment_id: String,
+    },
+    DatasetCursorOwnerMismatch {
+        cursor_id: String,
+        expected_device_id: String,
+        actual_device_id: String,
+    },
+    DatasetCursorAssignmentMismatch {
+        cursor_id: String,
+        expected_assignment_id: String,
+        actual_assignment_id: String,
+    },
     EmptyDatasetAssignments,
     InvalidDatasetRange {
         dataset_shard_id: String,
@@ -177,6 +200,41 @@ impl Display for SftRuntimeError {
             Self::AssignmentDatasetMismatch => {
                 write!(f, "assignment segment datasets do not match learner datasets")
             }
+            Self::MissingDatasetLease { dataset_shard_id } => {
+                write!(f, "dataset shard {dataset_shard_id} is missing a durable lease")
+            }
+            Self::DatasetLeaseOwnerMismatch {
+                dataset_shard_id,
+                expected_device_id,
+                actual_device_id,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} lease belongs to {actual_device_id}, expected {expected_device_id}"
+            ),
+            Self::DatasetLeaseAssignmentMismatch {
+                dataset_shard_id,
+                expected_assignment_id,
+                actual_assignment_id,
+            } => write!(
+                f,
+                "dataset shard {dataset_shard_id} lease belongs to assignment {actual_assignment_id}, expected {expected_assignment_id}"
+            ),
+            Self::DatasetCursorOwnerMismatch {
+                cursor_id,
+                expected_device_id,
+                actual_device_id,
+            } => write!(
+                f,
+                "dataset cursor {cursor_id} belongs to {actual_device_id}, expected {expected_device_id}"
+            ),
+            Self::DatasetCursorAssignmentMismatch {
+                cursor_id,
+                expected_assignment_id,
+                actual_assignment_id,
+            } => write!(
+                f,
+                "dataset cursor {cursor_id} belongs to assignment {actual_assignment_id}, expected {expected_assignment_id}"
+            ),
             Self::EmptyDatasetAssignments => write!(f, "dataset assignments cannot be empty"),
             Self::InvalidDatasetRange {
                 dataset_shard_id,

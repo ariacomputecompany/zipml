@@ -4,10 +4,12 @@ use zipml_sft::{
     LocalTrainerBackend, MicroBatchSlice, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeError,
 };
 use zipml_shared::{
-    AdapterVersion, ArtifactShard, BackendContractDescriptor, DatasetShard, ExecutionGroupMember,
-    ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind,
-    ProviderCompatibilityClass, RoleAssignment, RoleGroup, RoleKind, RuntimeMode, TrainingJob,
-    TransportCapabilityTier, WorkSegment, WorkloadKind,
+    AdapterVersion, ArtifactShard, BackendContractDescriptor, DatasetProgressCursorRecord,
+    DatasetShard, DatasetShardLeaseRecord, DatasetShardState, DataCursorKind, DataLeaseState,
+    DataRequeueReason, ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan,
+    ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass, RoleAssignment,
+    RoleGroup, RoleKind, RuntimeMode, TrainingJob, TransportCapabilityTier, WorkSegment,
+    WorkloadKind,
 };
 
 #[derive(Default)]
@@ -191,6 +193,101 @@ fn max_samples_truncates_final_window_but_keeps_accumulation_explicit() {
     assert_eq!(report.final_cursor.positions[0].next_sample, 10);
 }
 
+#[test]
+fn persisted_bindings_resume_from_cursor_offset() {
+    let backend = RecordingBackend::default();
+    let (job, assignment, config) =
+        runtime_identity(WorkloadKind::AdapterSft, None, None);
+
+    let mut runtime = SftLearnerRuntime::from_persisted_state(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![dataset_shard("dataset-a", 12)],
+        vec![DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-a".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Active,
+            lease_epoch: 1,
+            cursor_id: Some("cursor-1".to_string()),
+            lease_expires_at: Some("2026-07-01T00:20:00Z".to_string()),
+            last_heartbeat_at: Some("2026-07-01T00:10:00Z".to_string()),
+            requeue_reason: None,
+            requeue_count: 0,
+            updated_at: "2026-07-01T00:10:00Z".to_string(),
+        }],
+        vec![DatasetProgressCursorRecord {
+            cursor_id: "cursor-1".to_string(),
+            dataset_shard_id: "dataset-a".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-1".to_string(),
+            state: DatasetShardState::Consuming,
+            cursor_kind: DataCursorKind::SampleOffset,
+            next_sample_offset: 4,
+            consumed_samples: 4,
+            consumed_bytes: 512,
+            completed_epochs: 0,
+            last_sample_key: Some("sample-4".to_string()),
+            updated_at: "2026-07-01T00:10:05Z".to_string(),
+            completed_at: None,
+        }],
+    )
+    .expect("persisted runtime");
+
+    let report = runtime.run_to_completion().expect("run completes");
+    assert_eq!(report.metrics.samples_consumed, 8);
+    assert_eq!(report.final_cursor.positions[0].next_sample, 12);
+}
+
+#[test]
+fn persisted_bindings_reject_foreign_lease_owner() {
+    let backend = RecordingBackend::default();
+    let (job, assignment, config) =
+        runtime_identity(WorkloadKind::AdapterSft, None, None);
+
+    let error = match SftLearnerRuntime::from_persisted_state(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![dataset_shard("dataset-a", 12)],
+        vec![DatasetShardLeaseRecord {
+            lease_id: "lease-1".to_string(),
+            dataset_shard_id: "dataset-a".to_string(),
+            job_id: "job-1".to_string(),
+            session_id: "session-1".to_string(),
+            assignment_id: "assignment-1".to_string(),
+            owner_device_id: "device-9".to_string(),
+            owner_role: RoleKind::Learner,
+            state: DataLeaseState::Requeued,
+            lease_epoch: 2,
+            cursor_id: None,
+            lease_expires_at: Some("2026-07-01T00:20:00Z".to_string()),
+            last_heartbeat_at: None,
+            requeue_reason: Some(DataRequeueReason::WorkerLost),
+            requeue_count: 1,
+            updated_at: "2026-07-01T00:10:00Z".to_string(),
+        }],
+        Vec::new(),
+    ) {
+        Ok(_) => panic!("foreign lease should be rejected"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        SftRuntimeError::DatasetLeaseOwnerMismatch { .. }
+    ));
+}
+
 fn build_runtime(
     backend: RecordingBackend,
     workload_kind: WorkloadKind,
@@ -198,6 +295,21 @@ fn build_runtime(
     provider_override: Option<ExecutionProviderKind>,
     max_samples: Option<u64>,
 ) -> Result<SftLearnerRuntime<RecordingBackend>, SftRuntimeError> {
+    let (job, assignment, config) = runtime_identity(workload_kind, provider_override, max_samples);
+    let dataset_assignments = vec![DatasetShardAssignment {
+        shard: dataset_shard("dataset-a", sample_count),
+        start_sample: 0,
+        end_sample_exclusive: sample_count,
+    }];
+
+    SftLearnerRuntime::new(job, assignment, config, backend, dataset_assignments)
+}
+
+fn runtime_identity(
+    workload_kind: WorkloadKind,
+    provider_override: Option<ExecutionProviderKind>,
+    max_samples: Option<u64>,
+) -> (TrainingJob, RoleAssignment, SftRuntimeConfig) {
     let adapter_version_id = if workload_kind == WorkloadKind::AdapterSft {
         Some(
             AdapterVersion {
@@ -313,23 +425,7 @@ fn build_runtime(
         execution_plan: plan.clone(),
         active_segment: plan.segments[0].clone(),
     };
-    let dataset_assignments = vec![DatasetShardAssignment {
-        shard: DatasetShard {
-            dataset_shard_id: "dataset-a".to_string(),
-            dataset_id: "dataset".to_string(),
-            split: "train".to_string(),
-            format: "parquet".to_string(),
-            sample_count,
-            size_bytes: 1024,
-            content_hash: "hash".to_string(),
-            storage_uri: "s3://dataset-a".to_string(),
-            created_at: "2026-07-01T00:00:00Z".to_string(),
-        },
-        start_sample: 0,
-        end_sample_exclusive: sample_count,
-    }];
-
-    SftLearnerRuntime::new(
+    (
         job,
         assignment,
         SftRuntimeConfig {
@@ -341,7 +437,19 @@ fn build_runtime(
                 publish_merged_model: workload_kind == WorkloadKind::AdapterSft,
             },
         },
-        backend,
-        dataset_assignments,
     )
+}
+
+fn dataset_shard(dataset_shard_id: &str, sample_count: u64) -> DatasetShard {
+    DatasetShard {
+        dataset_shard_id: dataset_shard_id.to_string(),
+        dataset_id: "dataset".to_string(),
+        split: "train".to_string(),
+        format: "parquet".to_string(),
+        sample_count,
+        size_bytes: 1024,
+        content_hash: "hash".to_string(),
+        storage_uri: format!("s3://{dataset_shard_id}"),
+        created_at: "2026-07-01T00:00:00Z".to_string(),
+    }
 }

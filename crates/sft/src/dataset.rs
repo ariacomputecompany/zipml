@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use zipml_shared::DatasetShard;
+use zipml_shared::{
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, RoleAssignment,
+};
 
 use crate::types::{BatchWindow, SftRuntimeError};
 
@@ -162,4 +164,94 @@ impl DatasetCursor {
             (entry.next_sample + window.sample_count).min(entry.assignment.end_sample_exclusive);
         Ok(())
     }
+}
+
+pub fn derive_assignments_from_persisted_state(
+    assignment: &RoleAssignment,
+    shards: &[DatasetShard],
+    leases: &[DatasetShardLeaseRecord],
+    cursors: &[DatasetProgressCursorRecord],
+) -> Result<Vec<DatasetShardAssignment>, SftRuntimeError> {
+    let mut assignments = Vec::with_capacity(assignment.active_segment.dataset_shard_ids.len());
+
+    for dataset_shard_id in &assignment.active_segment.dataset_shard_ids {
+        let shard = shards
+            .iter()
+            .find(|shard| &shard.dataset_shard_id == dataset_shard_id)
+            .ok_or_else(|| SftRuntimeError::Backend(format!(
+                "dataset shard {dataset_shard_id} is missing from persisted shard catalog"
+            )))?
+            .clone();
+
+        let lease = leases
+            .iter()
+            .filter(|lease| &lease.dataset_shard_id == dataset_shard_id)
+            .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+            .ok_or_else(|| SftRuntimeError::MissingDatasetLease {
+                dataset_shard_id: dataset_shard_id.clone(),
+            })?;
+
+        if lease.owner_device_id != assignment.device_id {
+            return Err(SftRuntimeError::DatasetLeaseOwnerMismatch {
+                dataset_shard_id: dataset_shard_id.clone(),
+                expected_device_id: assignment.device_id.clone(),
+                actual_device_id: lease.owner_device_id.clone(),
+            });
+        }
+        if lease.assignment_id != assignment.assignment_id {
+            return Err(SftRuntimeError::DatasetLeaseAssignmentMismatch {
+                dataset_shard_id: dataset_shard_id.clone(),
+                expected_assignment_id: assignment.assignment_id.clone(),
+                actual_assignment_id: lease.assignment_id.clone(),
+            });
+        }
+
+        let start_sample = if let Some(cursor_id) = lease.cursor_id.as_deref() {
+            let cursor = cursors
+                .iter()
+                .find(|cursor| cursor.cursor_id == cursor_id)
+                .ok_or_else(|| {
+                    SftRuntimeError::Backend(format!(
+                        "dataset cursor {cursor_id} referenced by shard {dataset_shard_id} is missing"
+                    ))
+                })?;
+
+            if cursor.owner_device_id != assignment.device_id {
+                return Err(SftRuntimeError::DatasetCursorOwnerMismatch {
+                    cursor_id: cursor.cursor_id.clone(),
+                    expected_device_id: assignment.device_id.clone(),
+                    actual_device_id: cursor.owner_device_id.clone(),
+                });
+            }
+            if cursor.assignment_id != assignment.assignment_id {
+                return Err(SftRuntimeError::DatasetCursorAssignmentMismatch {
+                    cursor_id: cursor.cursor_id.clone(),
+                    expected_assignment_id: assignment.assignment_id.clone(),
+                    actual_assignment_id: cursor.assignment_id.clone(),
+                });
+            }
+            if cursor.dataset_shard_id != *dataset_shard_id {
+                return Err(SftRuntimeError::Backend(format!(
+                    "dataset cursor {} points at shard {}, expected {}",
+                    cursor.cursor_id, cursor.dataset_shard_id, dataset_shard_id
+                )));
+            }
+            cursor.next_sample_offset
+        } else {
+            0
+        };
+
+        assignments.push(DatasetShardAssignment {
+            shard,
+            start_sample,
+            end_sample_exclusive: 0,
+        });
+    }
+
+    for assignment in &mut assignments {
+        assignment.end_sample_exclusive = assignment.shard.sample_count;
+        assignment.validate()?;
+    }
+
+    Ok(assignments)
 }

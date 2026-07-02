@@ -1,7 +1,8 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
-    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord, ExecutionProviderKind,
+    ArtifactLineageRecord, CheckpointPublicationRecord, CheckpointRecord,
+    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, ExecutionProviderKind,
     RoleAssignment, RoleKind, TrainingJob, WorkloadKind,
 };
 
@@ -9,7 +10,10 @@ use crate::backend::{
     BackendMicroBatchResult, BackendSession, BackendStartRequest, BackendUpdateResult,
     LocalTrainerBackend,
 };
-use crate::dataset::{DatasetCursor, DatasetCursorSnapshot, DatasetShardAssignment};
+use crate::dataset::{
+    derive_assignments_from_persisted_state, DatasetCursor, DatasetCursorSnapshot,
+    DatasetShardAssignment,
+};
 use crate::types::{
     ExportArtifact, LearnerCheckpoint, LearnerUpdateMode, MicroBatchSlice, RuntimeIdentity,
     RuntimeMetrics, SftRunReport, SftRuntimeConfig, SftRuntimeError,
@@ -66,6 +70,20 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             exports: Vec::new(),
             metrics: RuntimeMetrics::default(),
         })
+    }
+
+    pub fn from_persisted_state(
+        job: TrainingJob,
+        assignment: RoleAssignment,
+        config: SftRuntimeConfig,
+        backend: B,
+        shards: Vec<DatasetShard>,
+        leases: Vec<DatasetShardLeaseRecord>,
+        cursors: Vec<DatasetProgressCursorRecord>,
+    ) -> Result<Self, SftRuntimeError> {
+        let dataset_assignments =
+            derive_assignments_from_persisted_state(&assignment, &shards, &leases, &cursors)?;
+        Self::new(job, assignment, config, backend, dataset_assignments)
     }
 
     pub fn run_to_completion(&mut self) -> Result<SftRunReport, SftRuntimeError> {
