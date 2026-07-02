@@ -108,6 +108,136 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(response["success"])
             self.assertIn("status", response["payload"])
 
+    def test_preference_session_runs_window_and_writes_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = TrainerWorkerRuntime(
+                worker_id="worker-pref",
+                runtime_family="preference",
+                protocol="zipml_trainer_worker_v1",
+                paths=make_paths(root),
+            )
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "pref-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "preference",
+                        "artifact_root": str(root / "artifacts"),
+                        "request": {
+                            "seed": {
+                                "job": {
+                                    "job_id": "job-pref-1",
+                                    "model_version_id": "model-v1",
+                                },
+                                "contract": {
+                                    "method": "dpo",
+                                    "version_binding": {"binding_id": "bind-1"},
+                                },
+                            }
+                        },
+                    },
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+
+            result = runtime.handle_request(
+                {
+                    "request_id": "pref-window",
+                    "session_id": session_id,
+                    "method": "run_preference_window",
+                    "payload": {
+                        "trainer_kind": "preference",
+                        "request": {
+                            "step": {
+                                "window": {
+                                    "window_id": "window-1",
+                                    "accumulation_slot": 0,
+                                }
+                            },
+                            "gradient_accumulation_steps": 1,
+                            "batch": {
+                                "window_id": "window-1",
+                                "examples": [
+                                    {
+                                        "example_id": "ex-1",
+                                        "chosen_logprob_micros": 2200000,
+                                        "rejected_logprob_micros": 1700000,
+                                        "reference_chosen_logprob_micros": 2050000,
+                                        "reference_rejected_logprob_micros": 1820000,
+                                        "chosen_token_count": 32,
+                                        "rejected_token_count": 28,
+                                        "chosen_is_desirable": True,
+                                        "preference_weight_micros": 1000000,
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                }
+            )
+            self.assertTrue(result["success"])
+            self.assertEqual(result["payload"]["window_result"]["pair_count"], 1)
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "pref-ckpt",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "preference",
+                        "checkpoint": {
+                            "checkpoint_record": {"checkpoint_id": "pref-ckpt-1"},
+                            "artifact_manifest": {"manifest_id": "manifest-1"},
+                            "tier_locations": [],
+                            "optimizer_state_shards": [],
+                            "runtime_state": {"windows_committed": 1},
+                            "backend_state_reference": result["payload"][
+                                "backend_state_reference"
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"])
+            self.assertTrue(
+                (root / "artifacts" / "checkpoints" / "pref-ckpt-1" / "state.json").exists()
+            )
+
+            metrics = runtime.handle_request(
+                {
+                    "request_id": "pref-metrics",
+                    "session_id": session_id,
+                    "method": "publish_metrics",
+                    "payload": {
+                        "trainer_kind": "preference",
+                        "publication": {
+                            "publication_id": "metrics-1",
+                            "job_id": "job-pref-1",
+                            "workload_kind": "dpo",
+                            "method": "dpo",
+                            "window_id": "window-1",
+                            "optimizer_steps_completed": 1,
+                            "windows_committed": 1,
+                            "mean_loss_micros": 10,
+                            "mean_reward_margin_micros": 2,
+                            "chosen_rate_micros": 1000000,
+                            "backend_state_reference": result["payload"][
+                                "backend_state_reference"
+                            ],
+                            "created_at": "2026-07-02T00:00:00Z",
+                        },
+                    },
+                }
+            )
+            self.assertTrue(metrics["success"])
+            self.assertTrue(
+                (root / "artifacts" / "metrics" / "metrics-1.json").exists()
+            )
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
     def test_sft_session_runs_micro_batch_and_writes_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

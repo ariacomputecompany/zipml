@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::types::{PreferenceMetricPublication, PreferenceWindowBatch};
 use crate::{
@@ -8,20 +9,21 @@ use crate::{
     PreferenceWindowResult, PreparedPreferenceStep, RuntimeCheckpoint,
 };
 use serde::{Deserialize, Serialize};
+use shared::{TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendSession {
     pub session_id: String,
     pub backend_name: String,
     pub method: PreferenceOptimizationMethod,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendStartRequest {
     pub seed: PreferenceSessionSeed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendWindowRequest {
     pub step: PreparedPreferenceStep,
     pub method: PreferenceOptimizationMethod,
@@ -29,7 +31,7 @@ pub struct BackendWindowRequest {
     pub batch: PreferenceWindowBatch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendWindowResult {
     pub window_result: PreferenceWindowResult,
     pub backend_state_reference: String,
@@ -67,6 +69,68 @@ pub trait PreferenceTrainerBackend {
         session: &BackendSession,
         publication: &PreferenceMetricPublication,
     ) -> Result<(), PreferenceRuntimeError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainerWorkerControlPlane {
+    pub requests_dir: PathBuf,
+    pub responses_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+impl TrainerWorkerControlPlane {
+    pub fn new(requests_dir: PathBuf, responses_dir: PathBuf, timeout: Duration) -> Self {
+        Self {
+            requests_dir,
+            responses_dir,
+            timeout,
+        }
+    }
+
+    pub fn from_env() -> Result<Self, PreferenceRuntimeError> {
+        Ok(Self {
+            requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
+            responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
+            timeout: Duration::from_secs(5),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PytorchPreferenceBackend {
+    artifact_root: PathBuf,
+    control_plane: TrainerWorkerControlPlane,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchPreferenceStartPayload {
+    trainer_kind: String,
+    request: BackendStartRequest,
+    artifact_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchPreferenceRestorePayload {
+    trainer_kind: String,
+    checkpoint: RuntimeCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchPreferenceWindowPayload {
+    trainer_kind: String,
+    request: BackendWindowRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchPreferenceCheckpointPayload {
+    trainer_kind: String,
+    checkpoint: RuntimeCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PytorchPreferenceMetricsPayload {
+    trainer_kind: String,
+    publication: PreferenceMetricPublication,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +237,81 @@ impl NativePreferenceBackend {
             )));
         }
         Ok(bundle)
+    }
+}
+
+impl PytorchPreferenceBackend {
+    pub fn new(
+        artifact_root: PathBuf,
+        control_plane: TrainerWorkerControlPlane,
+    ) -> Result<Self, PreferenceRuntimeError> {
+        fs::create_dir_all(artifact_root.join("checkpoints")).map_err(io_error)?;
+        fs::create_dir_all(artifact_root.join("metrics")).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.requests_dir).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.responses_dir).map_err(io_error)?;
+        Ok(Self {
+            artifact_root,
+            control_plane,
+        })
+    }
+
+    pub fn from_env(artifact_root: PathBuf) -> Result<Self, PreferenceRuntimeError> {
+        Self::new(artifact_root, TrainerWorkerControlPlane::from_env()?)
+    }
+
+    fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: TrainerWorkerRpcMethod,
+        session_id: Option<&str>,
+        payload: &T,
+    ) -> Result<R, PreferenceRuntimeError> {
+        let request_id = next_request_id();
+        let request_path = self
+            .control_plane
+            .requests_dir
+            .join(format!("{request_id}.json"));
+        let response_path = self
+            .control_plane
+            .responses_dir
+            .join(format!("{request_id}.json"));
+        if response_path.exists() {
+            fs::remove_file(&response_path).map_err(io_error)?;
+        }
+        let request = TrainerWorkerRpcRequest {
+            request_id: request_id.clone(),
+            session_id: session_id.map(ToOwned::to_owned),
+            method,
+            payload: serde_json::to_value(payload).map_err(json_error)?,
+        };
+        write_json(request_path, &request)?;
+
+        let deadline = std::time::Instant::now() + self.control_plane.timeout;
+        while std::time::Instant::now() < deadline {
+            if response_path.exists() {
+                let response: TrainerWorkerRpcResponse =
+                    serde_json::from_str(&fs::read_to_string(&response_path).map_err(io_error)?)
+                        .map_err(json_error)?;
+                if !response.success {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "trainer worker request failed".to_string());
+                    return Err(PreferenceRuntimeError::Backend(message));
+                }
+                let payload = response.payload.ok_or_else(|| {
+                    PreferenceRuntimeError::Backend(
+                        "trainer worker response payload missing".to_string(),
+                    )
+                })?;
+                return serde_json::from_value(payload).map_err(json_error);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        Err(PreferenceRuntimeError::Backend(format!(
+            "trainer worker request timed out after {:?}",
+            self.control_plane.timeout
+        )))
     }
 }
 
@@ -403,6 +542,90 @@ impl PreferenceTrainerBackend for NativePreferenceBackend {
     }
 }
 
+impl PreferenceTrainerBackend for PytorchPreferenceBackend {
+    fn backend_name(&self) -> &'static str {
+        "pytorch_preference"
+    }
+
+    fn start_session(
+        &mut self,
+        request: &BackendStartRequest,
+    ) -> Result<BackendSession, PreferenceRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::StartSession,
+            None,
+            &PytorchPreferenceStartPayload {
+                trainer_kind: "preference".to_string(),
+                request: request.clone(),
+                artifact_root: self.artifact_root.clone(),
+            },
+        )
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<(), PreferenceRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::RestoreCheckpoint,
+            Some(&session.session_id),
+            &PytorchPreferenceRestorePayload {
+                trainer_kind: "preference".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn run_window(
+        &mut self,
+        session: &BackendSession,
+        request: &BackendWindowRequest,
+    ) -> Result<BackendWindowResult, PreferenceRuntimeError> {
+        self.rpc(
+            TrainerWorkerRpcMethod::RunPreferenceWindow,
+            Some(&session.session_id),
+            &PytorchPreferenceWindowPayload {
+                trainer_kind: "preference".to_string(),
+                request: request.clone(),
+            },
+        )
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        session: &BackendSession,
+        checkpoint: &RuntimeCheckpoint,
+    ) -> Result<(), PreferenceRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::WriteCheckpoint,
+            Some(&session.session_id),
+            &PytorchPreferenceCheckpointPayload {
+                trainer_kind: "preference".to_string(),
+                checkpoint: checkpoint.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn publish_metrics(
+        &mut self,
+        session: &BackendSession,
+        publication: &PreferenceMetricPublication,
+    ) -> Result<(), PreferenceRuntimeError> {
+        let _: serde_json::Value = self.rpc(
+            TrainerWorkerRpcMethod::PublishMetrics,
+            Some(&session.session_id),
+            &PytorchPreferenceMetricsPayload {
+                trainer_kind: "preference".to_string(),
+                publication: publication.clone(),
+            },
+        )?;
+        Ok(())
+    }
+}
+
 fn beta_for_method(method: PreferenceOptimizationMethod) -> f64 {
     match method {
         PreferenceOptimizationMethod::Dpo => 0.2,
@@ -458,10 +681,13 @@ fn log_sigmoid(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
     use crate::runtime::{demo_window_source, PreferenceWindowSource};
     use crate::{demo_seed, PreferenceSession};
-    use shared::WorkloadKind;
+    use shared::{TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, WorkloadKind};
 
     #[test]
     fn restores_backend_state_from_written_checkpoint() {
@@ -558,6 +784,74 @@ mod tests {
             PreferenceRuntimeError::InvalidCheckpointReference(_)
         ));
     }
+
+    #[test]
+    fn pytorch_backend_client_emits_preference_worker_contract() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let requests_dir = workspace.path().join("requests");
+        let responses_dir = workspace.path().join("responses");
+        fs::create_dir_all(&requests_dir).expect("requests dir");
+        fs::create_dir_all(&responses_dir).expect("responses dir");
+
+        let mut backend = PytorchPreferenceBackend::new(
+            workspace.path().join("artifacts"),
+            TrainerWorkerControlPlane::new(
+                requests_dir.clone(),
+                responses_dir.clone(),
+                Duration::from_secs(2),
+            ),
+        )
+        .expect("backend");
+        let request = BackendStartRequest {
+            seed: demo_seed(WorkloadKind::Dpo),
+        };
+
+        let responder = thread::spawn(move || {
+            let request_path = loop {
+                let mut entries = fs::read_dir(&requests_dir)
+                    .expect("read request dir")
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>();
+                entries.sort_by_key(|entry| entry.file_name());
+                if let Some(entry) = entries.into_iter().next() {
+                    break entry.path();
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            let request: TrainerWorkerRpcRequest =
+                serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
+                    .expect("request json");
+            assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+            assert_eq!(request.payload["trainer_kind"], "preference");
+            assert_eq!(
+                request.payload["request"]["seed"]["job"]["job_id"],
+                "job-pref-demo"
+            );
+
+            let response = TrainerWorkerRpcResponse {
+                request_id: request.request_id.clone(),
+                success: true,
+                payload: Some(
+                    serde_json::to_value(BackendSession {
+                        session_id: "job-pref-demo-binding-demo".to_string(),
+                        backend_name: "pytorch_preference".to_string(),
+                        method: PreferenceOptimizationMethod::Dpo,
+                    })
+                    .expect("payload"),
+                ),
+                error: None,
+            };
+            fs::write(
+                responses_dir.join(format!("{}.json", request.request_id)),
+                serde_json::to_vec_pretty(&response).expect("response bytes"),
+            )
+            .expect("write response");
+        });
+
+        let session = backend.start_session(&request).expect("start session");
+        assert_eq!(session.backend_name, "pytorch_preference");
+        responder.join().expect("responder");
+    }
 }
 
 fn io_error(error: std::io::Error) -> PreferenceRuntimeError {
@@ -573,6 +867,20 @@ fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), PreferenceRu
         fs::create_dir_all(parent).map_err(io_error)?;
     }
     fs::write(path, serde_json::to_vec_pretty(value).map_err(json_error)?).map_err(io_error)
+}
+
+fn env_required(name: &str) -> Result<String, PreferenceRuntimeError> {
+    std::env::var(name).map_err(|_| {
+        PreferenceRuntimeError::Backend(format!("missing required environment variable {name}"))
+    })
+}
+
+fn next_request_id() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!("preference-{nonce}")
 }
 
 #[cfg(test)]

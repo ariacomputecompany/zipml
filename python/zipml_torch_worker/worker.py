@@ -95,6 +95,20 @@ class SftSessionState:
     dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class PreferenceSessionState:
+    session: WorkerSession
+    artifact_root: Path
+    method: str
+    optimizer_steps: int = 0
+    policy_bias: float = 0.0
+    first_moment: float = 0.0
+    second_moment: float = 0.0
+    pending_gradient: float = 0.0
+    windows_processed: int = 0
+    checkpoint_registry: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
 class TrainerWorkerRuntime:
     def __init__(
         self,
@@ -110,6 +124,7 @@ class TrainerWorkerRuntime:
         self.paths = paths
         self.sessions: dict[str, WorkerSession] = {}
         self.sft_sessions: dict[str, SftSessionState] = {}
+        self.preference_sessions: dict[str, PreferenceSessionState] = {}
         self.should_exit = False
 
     def write_heartbeat(self) -> None:
@@ -180,6 +195,8 @@ class TrainerWorkerRuntime:
                 return self._ok(request_id, self._restore_checkpoint(session_id, payload))
             if method == "run_micro_batch":
                 return self._ok(request_id, self._run_micro_batch(session_id, payload))
+            if method == "run_preference_window":
+                return self._ok(request_id, self._run_preference_window(session_id, payload))
             if method == "finish_optimizer_step":
                 return self._ok(request_id, self._finish_optimizer_step(session_id, payload))
             if method == "write_checkpoint":
@@ -211,6 +228,8 @@ class TrainerWorkerRuntime:
         trainer_kind = str(payload.get("trainer_kind") or "").strip()
         if trainer_kind == "sft":
             return self._start_sft_session(payload)
+        if trainer_kind == "preference":
+            return self._start_preference_session(payload)
 
         resolved_session_id = session_id or payload.get("session_id")
         if not resolved_session_id:
@@ -226,6 +245,34 @@ class TrainerWorkerRuntime:
             "session_id": session.session_id,
             "runtime_family": session.runtime_family,
             "model_ref": session.model_ref,
+        }
+
+    def _start_preference_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = payload["request"]
+        seed = request["seed"]
+        method = seed["contract"]["method"]
+        session_id = (
+            f"{seed['job']['job_id']}-{seed['contract']['version_binding']['binding_id']}"
+        )
+        session = WorkerSession(
+            session_id=session_id,
+            runtime_family="preference",
+            model_ref=seed["job"]["model_version_id"],
+            metadata={"method": method},
+        )
+        artifact_root = Path(payload["artifact_root"])
+        (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
+        (artifact_root / "metrics").mkdir(parents=True, exist_ok=True)
+        self.sessions[session.session_id] = session
+        self.preference_sessions[session.session_id] = PreferenceSessionState(
+            session=session,
+            artifact_root=artifact_root,
+            method=method,
+        )
+        return {
+            "session_id": session.session_id,
+            "backend_name": "pytorch_preference",
+            "method": method,
         }
 
     def _start_sft_session(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -281,6 +328,8 @@ class TrainerWorkerRuntime:
         trainer_kind = str(payload.get("trainer_kind") or "").strip()
         if trainer_kind == "sft":
             return self._restore_sft_checkpoint(session_id, payload)
+        if trainer_kind == "preference":
+            return self._restore_preference_checkpoint(session_id, payload)
 
         session = self._require_session(session_id)
         checkpoint_path = Path(str(payload.get("checkpoint_path") or "")).expanduser()
@@ -291,6 +340,50 @@ class TrainerWorkerRuntime:
         return {
             "session_id": session.session_id,
             "checkpoint_path": session.checkpoint_path,
+        }
+
+    def _restore_preference_checkpoint(
+        self, session_id: str | None, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        state = self._require_preference_session(session_id)
+        checkpoint = payload["checkpoint"]
+        state_ref = checkpoint.get("backend_state_reference")
+        if not state_ref:
+            raise ValueError(
+                "preference checkpoint is missing backend_state_reference"
+            )
+        if state_ref in state.checkpoint_registry:
+            restored = copy.deepcopy(state.checkpoint_registry[state_ref])
+        else:
+            bundle_path = (
+                state.artifact_root
+                / "checkpoints"
+                / checkpoint["checkpoint_record"]["checkpoint_id"]
+                / "state.json"
+            )
+            bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+            if bundle["backend_state_reference"] != state_ref:
+                raise ValueError(
+                    f"backend state reference {state_ref} does not match persisted {bundle['backend_state_reference']}"
+                )
+            restored = bundle["state"]
+        state.method = restored["method"]
+        state.optimizer_steps = int(restored["optimizer_steps"])
+        state.policy_bias = float(restored["policy_bias"])
+        state.first_moment = float(restored["first_moment"])
+        state.second_moment = float(restored["second_moment"])
+        state.pending_gradient = float(restored["pending_gradient"])
+        state.windows_processed = int(restored["windows_processed"])
+        state.checkpoint_registry[state_ref] = copy.deepcopy(restored)
+        state.session.checkpoint_path = str(
+            state.artifact_root
+            / "checkpoints"
+            / checkpoint["checkpoint_record"]["checkpoint_id"]
+            / "state.json"
+        )
+        return {
+            "session_id": state.session.session_id,
+            "checkpoint_path": state.session.checkpoint_path,
         }
 
     def _restore_sft_checkpoint(
@@ -340,6 +433,102 @@ class TrainerWorkerRuntime:
         )
         return {"samples_processed": count}
 
+    def _run_preference_window(
+        self, session_id: str | None, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "preference":
+            raise ValueError(
+                "run_preference_window currently requires trainer_kind=preference"
+            )
+        state = self._require_preference_session(session_id)
+        request = payload["request"]
+        batch = request["batch"]
+        step = request["step"]
+        total_loss = 0.0
+        total_margin = 0.0
+        total_gradient = 0.0
+        chosen_wins = 0
+        beta = self._preference_beta_for_method(state.method)
+
+        for example in batch["examples"]:
+            weight = max(int(example["preference_weight_micros"]), 1) / 1_000_000.0
+            policy_gap = (
+                self._micros_to_float(example["chosen_logprob_micros"])
+                - self._micros_to_float(example["rejected_logprob_micros"])
+                + state.policy_bias
+            )
+            reference_gap = self._micros_to_float(
+                example["reference_chosen_logprob_micros"]
+            ) - self._micros_to_float(example["reference_rejected_logprob_micros"])
+            reward_margin = policy_gap - reference_gap
+            target = 1.0 if example["chosen_is_desirable"] else -1.0
+            aligned_margin = reward_margin * target
+
+            if state.method in ("dpo", "online_dpo"):
+                scaled = beta * aligned_margin
+                sigma = self._sigmoid(-scaled)
+                loss = self._softplus(-scaled) * weight
+                gradient = -beta * sigma * target * weight
+            elif state.method == "orpo":
+                loss = (
+                    -self._log_sigmoid(policy_gap)
+                    + 0.25 * self._softplus(reference_gap)
+                ) * weight
+                gradient = -(1.0 - self._sigmoid(policy_gap)) * weight
+            elif state.method == "kto":
+                scaled = beta * aligned_margin
+                tanh = math.tanh(scaled)
+                loss = (1.0 - tanh) * 0.5 * weight
+                gradient = -0.5 * beta * (1.0 - tanh * tanh) * target * weight
+            else:
+                raise ValueError(f"unsupported preference method {state.method}")
+
+            if aligned_margin >= 0.0:
+                chosen_wins += 1
+            total_loss += loss
+            total_margin += reward_margin
+            total_gradient += gradient
+
+        state.pending_gradient += total_gradient
+        state.windows_processed += 1
+        accumulation_slot = int(step["window"]["accumulation_slot"])
+        grad_accum_steps = int(request["gradient_accumulation_steps"])
+        if accumulation_slot + 1 == grad_accum_steps:
+            pair_count = max(len(batch["examples"]), 1)
+            grad = state.pending_gradient / pair_count
+            state.first_moment = 0.9 * state.first_moment + 0.1 * grad
+            state.second_moment = 0.999 * state.second_moment + 0.001 * grad * grad
+            bias_step = state.optimizer_steps + 1
+            m_hat = state.first_moment / (1.0 - 0.9**bias_step)
+            v_hat = state.second_moment / (1.0 - 0.999**bias_step)
+            lr = self._preference_learning_rate_for_method(state.method)
+            state.policy_bias -= lr * m_hat / (math.sqrt(v_hat) + 1e-8)
+            state.pending_gradient = 0.0
+            state.optimizer_steps += 1
+
+        pair_count = max(len(batch["examples"]), 1)
+        mean_loss_micros = self._float_to_micros(total_loss / pair_count)
+        mean_margin_micros = self._float_to_signed_micros(total_margin / pair_count)
+        backend_state_reference = (
+            f"{state.session.session_id}:{step['window']['window_id']}:"
+            f"{state.optimizer_steps}:{state.policy_bias:.6f}"
+        )
+        state.checkpoint_registry[backend_state_reference] = self._preference_state_to_json(
+            state
+        )
+        return {
+            "window_result": {
+                "window_id": step["window"]["window_id"],
+                "pair_count": len(batch["examples"]),
+                "chosen_wins": chosen_wins,
+                "loss_micros": mean_loss_micros,
+                "reward_margin_micros": mean_margin_micros,
+            },
+            "backend_state_reference": backend_state_reference,
+            "optimizer_steps_completed": state.optimizer_steps,
+        }
+
     def _finish_optimizer_step(
         self, session_id: str | None, payload: dict[str, Any]
     ) -> dict[str, Any]:
@@ -383,6 +572,8 @@ class TrainerWorkerRuntime:
         trainer_kind = str(payload.get("trainer_kind") or "").strip()
         if trainer_kind == "sft":
             return self._write_sft_checkpoint(session_id, payload)
+        if trainer_kind == "preference":
+            return self._write_preference_checkpoint(session_id, payload)
 
         session = self._require_session(session_id)
         checkpoint_id = str(payload.get("checkpoint_id") or "").strip()
@@ -404,6 +595,45 @@ class TrainerWorkerRuntime:
             "session_id": session.session_id,
             "checkpoint_id": checkpoint_id,
             "checkpoint_path": str(checkpoint_path),
+        }
+
+    def _write_preference_checkpoint(
+        self, session_id: str | None, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        state = self._require_preference_session(session_id)
+        checkpoint = payload["checkpoint"]
+        state_ref = checkpoint.get("backend_state_reference")
+        if not state_ref:
+            raise ValueError(
+                "preference checkpoint is missing backend_state_reference"
+            )
+        directory = (
+            state.artifact_root
+            / "checkpoints"
+            / checkpoint["checkpoint_record"]["checkpoint_id"]
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        bundle = {
+            "checkpoint_id": checkpoint["checkpoint_record"]["checkpoint_id"],
+            "session_id": state.session.session_id,
+            "backend_state_reference": state_ref,
+            "state": self._preference_state_to_json(state),
+        }
+        state.checkpoint_registry[state_ref] = copy.deepcopy(bundle["state"])
+        for name, content in [
+            ("state.json", bundle),
+            ("checkpoint.json", checkpoint["checkpoint_record"]),
+            ("manifest.json", checkpoint["artifact_manifest"]),
+            ("tier_locations.json", checkpoint["tier_locations"]),
+            ("optimizer_shards.json", checkpoint["optimizer_state_shards"]),
+            ("runtime_state.json", checkpoint["runtime_state"]),
+        ]:
+            atomic_json_write(directory / name, content)
+        state.session.checkpoint_path = str(directory / "state.json")
+        return {
+            "session_id": state.session.session_id,
+            "checkpoint_id": checkpoint["checkpoint_record"]["checkpoint_id"],
+            "checkpoint_path": state.session.checkpoint_path,
         }
 
     def _write_sft_checkpoint(
@@ -500,6 +730,9 @@ class TrainerWorkerRuntime:
     def _publish_metrics(
         self, session_id: str | None, payload: dict[str, Any]
     ) -> dict[str, Any]:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "preference":
+            return self._publish_preference_metrics(session_id, payload)
         session = self._require_session(session_id)
         metrics_payload = {
             "session_id": session.session_id,
@@ -508,6 +741,20 @@ class TrainerWorkerRuntime:
         }
         atomic_json_write(self.paths.metrics_path, metrics_payload)
         return metrics_payload
+
+    def _publish_preference_metrics(
+        self, session_id: str | None, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        state = self._require_preference_session(session_id)
+        publication = payload["publication"]
+        path = state.artifact_root / "metrics" / f"{publication['publication_id']}.json"
+        bundle = {
+            "publication": publication,
+            "session_id": state.session.session_id,
+            "backend_name": "pytorch_preference",
+        }
+        atomic_json_write(path, bundle)
+        return publication
 
     def _require_session(self, session_id: str | None) -> WorkerSession:
         if not session_id:
@@ -523,6 +770,15 @@ class TrainerWorkerRuntime:
             return self.sft_sessions[session.session_id]
         except KeyError as exc:
             raise ValueError(f"unknown sft session_id {session.session_id}") from exc
+
+    def _require_preference_session(
+        self, session_id: str | None
+    ) -> PreferenceSessionState:
+        session = self._require_session(session_id)
+        try:
+            return self.preference_sessions[session.session_id]
+        except KeyError as exc:
+            raise ValueError(f"unknown preference session_id {session.session_id}") from exc
 
     def _sft_load_dataset(
         self, state: SftSessionState, storage_uri: str
@@ -876,6 +1132,73 @@ class TrainerWorkerRuntime:
     def _tensor_zeros(self, shape: tuple[int, int]) -> Any:
         torch = require_torch()
         return torch.zeros(shape, dtype=torch.float32)
+
+    @staticmethod
+    def _preference_state_to_json(state: PreferenceSessionState) -> dict[str, Any]:
+        return {
+            "method": state.method,
+            "optimizer_steps": state.optimizer_steps,
+            "policy_bias": state.policy_bias,
+            "first_moment": state.first_moment,
+            "second_moment": state.second_moment,
+            "pending_gradient": state.pending_gradient,
+            "windows_processed": state.windows_processed,
+        }
+
+    @staticmethod
+    def _preference_beta_for_method(method: str) -> float:
+        if method == "dpo":
+            return 0.2
+        if method == "orpo":
+            return 0.15
+        if method == "kto":
+            return 0.25
+        if method == "online_dpo":
+            return 0.1
+        raise ValueError(f"unsupported preference method {method}")
+
+    @staticmethod
+    def _preference_learning_rate_for_method(method: str) -> float:
+        if method == "dpo":
+            return 0.025
+        if method == "orpo":
+            return 0.02
+        if method == "kto":
+            return 0.03
+        if method == "online_dpo":
+            return 0.015
+        raise ValueError(f"unsupported preference method {method}")
+
+    @staticmethod
+    def _micros_to_float(value: int) -> float:
+        return value / 1_000_000.0
+
+    @staticmethod
+    def _float_to_micros(value: float) -> int:
+        return int(round(max(value, 0.0) * 1_000_000.0))
+
+    @staticmethod
+    def _float_to_signed_micros(value: float) -> int:
+        return int(round(value * 1_000_000.0))
+
+    @staticmethod
+    def _sigmoid(value: float) -> float:
+        if value >= 0.0:
+            return 1.0 / (1.0 + math.exp(-value))
+        exp_value = math.exp(value)
+        return exp_value / (1.0 + exp_value)
+
+    @classmethod
+    def _softplus(cls, value: float) -> float:
+        if value > 20.0:
+            return value
+        if value < -20.0:
+            return math.exp(value)
+        return math.log1p(math.exp(value))
+
+    @classmethod
+    def _log_sigmoid(cls, value: float) -> float:
+        return -cls._softplus(-value)
 
     @staticmethod
     def _ok(request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
