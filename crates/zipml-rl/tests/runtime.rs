@@ -5,10 +5,14 @@ use zipml_rl::{
 use zipml_shared::{
     ArtifactShard, BackendContractDescriptor, ExecutionGroupMember, ExecutionIslandClass,
     ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass,
-    ReplayTrace, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
-    RlLearnerPolicyMode, RlPolicyPublicationRecord, RlPolicyVersion, RlProvenanceBinding,
-    RoleAssignment, RoleGroup, RoleKind, RuntimeMode, TrainingJob, TransportCapabilityTier,
-    WorkSegment, WorkloadKind,
+    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
+    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
+    ReplayTrace, ResumeMode, ResumePlan, RlActorStatus, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerPolicyMode, RlPolicyPublicationRecord, RlPolicyVersion,
+    RlProvenanceBinding, RoleAssignment, RoleGroup, RoleKind, RuntimeMode,
+    StaleWorkAction, StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier,
+    WorkSegment, WorkloadKind, CheckpointFallbackPlan, CheckpointFallbackReason,
+    DeviceStatusUpdate, FailoverDecision, PausePlan,
 };
 
 #[derive(Default)]
@@ -17,6 +21,7 @@ struct RecordingBackend {
     restored: u32,
     run_calls: u32,
     publish_calls: u32,
+    started_device_ids: Vec<String>,
     fail_run_once: bool,
     fail_checkpoint_once: bool,
     fail_publish_once: bool,
@@ -32,6 +37,8 @@ impl RlTrainerBackend for RecordingBackend {
         request: &BackendStartRequest,
     ) -> Result<BackendSession, RlRuntimeError> {
         self.started += 1;
+        self.started_device_ids
+            .push(request.identity.assignment.device_id.clone());
         Ok(BackendSession {
             session_id: format!("rl-session-{}", request.identity.job.job_id),
             backend_name: self.backend_name().to_string(),
@@ -264,6 +271,71 @@ fn rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure() {
     assert_eq!(runtime.backend_mut().restored, 0);
     assert_eq!(report.metrics.restarts, 1);
     assert_eq!(report.metrics.updates_committed, 1);
+}
+
+#[test]
+fn rl_runtime_failover_reassigns_learner_and_restores_checkpoint() {
+    let backend = RecordingBackend {
+        fail_publish_once: true,
+        ..Default::default()
+    };
+    let mut runtime = build_runtime(
+        backend,
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+        false,
+    )
+    .expect("runtime should build");
+
+    let failure = runtime
+        .run_update_cycle()
+        .expect_err("first publish should fail and leave a checkpoint");
+    assert!(failure.to_string().contains("forced policy publication failure"));
+
+    runtime
+        .apply_failover_decision(&learner_failover_decision(
+            "device-1",
+            "device-2",
+            "job-rl-1-rl-ckpt-000513",
+        ))
+        .expect("failover should reassign learner");
+    let report = runtime.run_update_cycle().expect("reassigned learner resumes");
+
+    assert_eq!(runtime.backend_mut().started_device_ids.len(), 2);
+    assert_eq!(runtime.backend_mut().started_device_ids[0], "device-1");
+    assert_eq!(runtime.backend_mut().started_device_ids[1], "device-2");
+    assert_eq!(runtime.backend_mut().restored, 1);
+    assert_eq!(report.metrics.restarts, 1);
+    assert_eq!(report.metrics.updates_published, 1);
+}
+
+#[test]
+fn rl_runtime_failover_requires_checkpoint_for_transfer_resume() {
+    let backend = RecordingBackend {
+        fail_run_once: true,
+        ..Default::default()
+    };
+    let mut runtime = build_runtime(
+        backend,
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+        false,
+    )
+    .expect("runtime should build");
+
+    let failure = runtime
+        .run_update_cycle()
+        .expect_err("run failure should interrupt before checkpoint");
+    assert!(failure.to_string().contains("forced run failure"));
+
+    let error = runtime
+        .apply_failover_decision(&learner_failover_decision(
+            "device-1",
+            "device-2",
+            "job-rl-1-rl-ckpt-000513",
+        ))
+        .expect_err("checkpoint transfer without durable checkpoint must fail");
+    assert!(matches!(error, RlRuntimeError::MissingRecoveryCheckpoint));
 }
 
 #[test]
@@ -513,5 +585,88 @@ fn learner_assignment(
             initial_segment_id: segment.segment_id.clone(),
         },
         active_segment: segment,
+    }
+}
+
+fn learner_failover_decision(
+    lost_device_id: &str,
+    replacement_device_id: &str,
+    checkpoint_id: &str,
+) -> FailoverDecision {
+    FailoverDecision {
+        workload_kind: WorkloadKind::RlLearn,
+        role: RoleKind::Learner,
+        failure_kind: RecoveryFailureKind::RuntimeRestart,
+        recovery_state: RecoveryState::Paused,
+        role_state: RecoveryRoleState::AwaitingCheckpoint,
+        strategy: RegroupStrategy::Replace {
+            lost_device_ids: vec![lost_device_id.to_string()],
+            replacement_device_ids: vec![replacement_device_id.to_string()],
+        },
+        recovery: RecoveryStateMachineStatus {
+            role: RoleKind::Learner,
+            state: RecoveryRoleState::AwaitingCheckpoint,
+            failure_kind: RecoveryFailureKind::RuntimeRestart,
+            lost_device_id: Some(lost_device_id.to_string()),
+            checkpoint_id: Some(checkpoint_id.to_string()),
+        },
+        pause: PausePlan {
+            required: true,
+            session_status: Some("paused".to_string()),
+            work_queue_status: Some("recovery_blocked".to_string()),
+            clear_lease: true,
+            reason: Some("learner restarted during policy publish".to_string()),
+        },
+        resume: ResumePlan {
+            mode: ResumeMode::RequiresCheckpointTransfer,
+            session_status: Some("resume_ready".to_string()),
+            work_queue_status: Some("awaiting_checkpoint_restore".to_string()),
+            next_state_owner_device_id: Some(replacement_device_id.to_string()),
+        },
+        stale_work: StaleWorkReclamationPlan {
+            actions: vec![StaleWorkAction::ReleaseLease, StaleWorkAction::ResetBatchWindow],
+            lease_ids_to_clear: vec!["lease:session-1".to_string()],
+            segment_ids_to_requeue: vec!["segment-1".to_string()],
+            transfer_ids_to_abort: vec!["transfer:session-1".to_string()],
+        },
+        checkpoint_fallback: CheckpointFallbackPlan {
+            required: true,
+            checkpoint_id: Some(checkpoint_id.to_string()),
+            source_device_id: Some(lost_device_id.to_string()),
+            target_device_id: Some(replacement_device_id.to_string()),
+            reason: Some(CheckpointFallbackReason::LiveStateUnavailable),
+        },
+        telemetry: RecoveryTelemetry {
+            degraded: true,
+            operator_visible_reason: "learner failover to replacement owner".to_string(),
+            retry: RecoveryRetryStatus {
+                attempt: 1,
+                max_attempts: 3,
+                next_retry_after_seconds: 30,
+                cooldown_until: Some("2026-07-01T02:00:00Z".to_string()),
+            },
+            timeline: vec![RecoveryTimelineEvent {
+                sequence: 1,
+                state: RecoveryRoleState::AwaitingCheckpoint,
+                observed_at: "2026-07-01T01:30:00Z".to_string(),
+                detail: "checkpoint transfer required for learner replacement".to_string(),
+            }],
+        },
+        updated_plan: None,
+        target_group_id: Some("group-1".to_string()),
+        target_segment_id: Some("segment-1".to_string()),
+        target_participant_device_ids: vec![replacement_device_id.to_string()],
+        transfer_source_device_id: Some(lost_device_id.to_string()),
+        replica_updates: vec![DeviceStatusUpdate {
+            device_id: lost_device_id.to_string(),
+            status: "failed".to_string(),
+            last_error: Some("runtime restart".to_string()),
+        }],
+        role_group_updates: vec![DeviceStatusUpdate {
+            device_id: replacement_device_id.to_string(),
+            status: "joining".to_string(),
+            last_error: None,
+        }],
+        reason: "learner runtime failover".to_string(),
     }
 }

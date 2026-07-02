@@ -126,11 +126,10 @@ Own runtime recovery and failover semantics across all workload families. Define
 
 Checklist:
 
-- wire learner loss handling into the live trainer/runtime control path
 - wire environment worker loss handling into the live environment/runtime control path
 - wire checkpoint writer loss handling into the live artifact/runtime control path
 - wire stale work reclamation and reassignment into scheduler execution paths
-- add role-loss end-to-end tests for learner, environment worker, and checkpoint writer loss across live runtime paths
+- add role-loss end-to-end tests for environment worker and checkpoint writer loss across live runtime paths
 
 Boundary:
 

@@ -2,10 +2,10 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 use zipml_shared::{
-    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, RlActorVersionState,
-    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
-    RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
-    TrainingJob, WorkloadKind,
+    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, ResumeMode,
+    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
+    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdateState,
+    RlPolicyPublicationRecord, RoleAssignment, RoleKind, TrainingJob, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,10 @@ pub enum RlRuntimeError {
     UnsupportedProvider { provider: String },
     NoActiveRecoveryState,
     RecoveryAborted(String),
+    UnsupportedFailoverRole { role: RoleKind },
+    MissingReplacementDevice { role: RoleKind },
+    MissingRecoveryCheckpoint,
+    UnsupportedResumeMode { role: RoleKind, resume_mode: ResumeMode },
     Backend(String),
 }
 
@@ -137,6 +141,19 @@ impl Display for RlRuntimeError {
             }
             Self::NoActiveRecoveryState => write!(f, "no interrupted RL update is available"),
             Self::RecoveryAborted(message) => write!(f, "{message}"),
+            Self::UnsupportedFailoverRole { role } => {
+                write!(f, "rl runtime does not support failover role {role:?}")
+            }
+            Self::MissingReplacementDevice { role } => {
+                write!(f, "missing replacement device for failover role {role:?}")
+            }
+            Self::MissingRecoveryCheckpoint => {
+                write!(f, "checkpoint transfer was requested but no durable checkpoint is available")
+            }
+            Self::UnsupportedResumeMode { role, resume_mode } => write!(
+                f,
+                "unsupported resume mode {resume_mode:?} for rl failover role {role:?}"
+            ),
             Self::Backend(message) => write!(f, "{message}"),
         }
     }

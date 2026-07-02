@@ -4,10 +4,11 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
     evaluate_rl_replay_candidate, recover_rl_learner_update, summarize_rl_actor_version_skew,
-    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, RlActorStatus,
-    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
-    RlLearnerStatusSnapshot, RlLearnerUpdatePhase, RlLearnerUpdateState,
-    RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind, WorkloadKind,
+    CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord, ReplayTrace,
+    ResumeMode, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
+    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot,
+    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
+    RoleAssignment, RoleKind, WorkloadKind,
 };
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
@@ -164,6 +165,87 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    pub fn apply_failover_decision(
+        &mut self,
+        decision: &FailoverDecision,
+    ) -> Result<(), RlRuntimeError> {
+        match decision.role {
+            RoleKind::Learner | RoleKind::CheckpointStore => {}
+            role => return Err(RlRuntimeError::UnsupportedFailoverRole { role }),
+        }
+
+        let replacement_device_id = decision
+            .resume
+            .next_state_owner_device_id
+            .clone()
+            .or_else(|| decision.target_participant_device_ids.first().cloned())
+            .ok_or(RlRuntimeError::MissingReplacementDevice {
+                role: decision.role,
+            })?;
+
+        let next_phase = match (decision.role, decision.resume.mode) {
+            (RoleKind::Learner, ResumeMode::RequiresCheckpointTransfer)
+            | (RoleKind::CheckpointStore, ResumeMode::RequiresCheckpointTransfer) => {
+                let checkpoint = self
+                    .checkpoint
+                    .as_mut()
+                    .ok_or(RlRuntimeError::MissingRecoveryCheckpoint)?;
+                if let Some(checkpoint_id) = decision.checkpoint_fallback.checkpoint_id.as_ref() {
+                    checkpoint.record.checkpoint_id = checkpoint_id.clone();
+                    checkpoint.publication.checkpoint_id = checkpoint_id.clone();
+                }
+                if let Some(target_device_id) = decision.checkpoint_fallback.target_device_id.as_ref()
+                {
+                    checkpoint.publication.device_id = target_device_id.clone();
+                }
+
+                self.active_update
+                    .as_ref()
+                    .and_then(|state| state.committed_step)
+                    .map(|_| RlLearnerUpdatePhase::PublishPending)
+                    .unwrap_or(RlLearnerUpdatePhase::Running)
+            }
+            (RoleKind::Learner, ResumeMode::Immediate) => RlLearnerUpdatePhase::Ready,
+            (RoleKind::Learner, ResumeMode::RequiresLiveStateTransfer)
+            | (RoleKind::Learner, ResumeMode::RequiresPartialReplay)
+            | (RoleKind::Learner, ResumeMode::ManualIntervention)
+            | (RoleKind::Learner, ResumeMode::None)
+            | (RoleKind::CheckpointStore, ResumeMode::Immediate)
+            | (RoleKind::CheckpointStore, ResumeMode::RequiresLiveStateTransfer)
+            | (RoleKind::CheckpointStore, ResumeMode::RequiresPartialReplay)
+            | (RoleKind::CheckpointStore, ResumeMode::ManualIntervention)
+            | (RoleKind::CheckpointStore, ResumeMode::None) => {
+                return Err(RlRuntimeError::UnsupportedResumeMode {
+                    role: decision.role,
+                    resume_mode: decision.resume.mode,
+                })
+            }
+            (role, resume_mode) => {
+                return Err(RlRuntimeError::UnsupportedResumeMode { role, resume_mode })
+            }
+        };
+
+        let previous_device_id = self.identity.assignment.device_id.clone();
+        self.identity.assignment.device_id = replacement_device_id.clone();
+        replace_device_in_assignment(
+            &mut self.identity.assignment,
+            &previous_device_id,
+            &replacement_device_id,
+        );
+
+        self.session = None;
+        self.blocked_reason = None;
+        if let Some(active) = self.active_update.as_mut() {
+            active.phase = next_phase;
+            active.interruption_reason = Some(decision.reason.clone());
+            if active.durable_checkpoint_id.is_none() {
+                active.durable_checkpoint_id = decision.checkpoint_fallback.checkpoint_id.clone();
+            }
+        }
+        self.metrics.restarts += 1;
+        Ok(())
     }
 
     fn plan_update(&mut self) -> Result<(), RlRuntimeError> {
@@ -572,6 +654,38 @@ fn validate_provider_support(assignment: &RoleAssignment) -> Result<(), RlRuntim
         });
     }
     Ok(())
+}
+
+fn replace_device_in_assignment(
+    assignment: &mut RoleAssignment,
+    previous_device_id: &str,
+    replacement_device_id: &str,
+) {
+    if assignment.device_id == previous_device_id {
+        assignment.device_id = replacement_device_id.to_string();
+    }
+
+    for device_id in &mut assignment.active_segment.participant_device_ids {
+        if device_id == previous_device_id {
+            *device_id = replacement_device_id.to_string();
+        }
+    }
+
+    for segment in &mut assignment.execution_plan.segments {
+        for device_id in &mut segment.participant_device_ids {
+            if device_id == previous_device_id {
+                *device_id = replacement_device_id.to_string();
+            }
+        }
+    }
+
+    for group in &mut assignment.execution_plan.role_groups {
+        for member in &mut group.members {
+            if member.device_id == previous_device_id {
+                member.device_id = replacement_device_id.to_string();
+            }
+        }
+    }
 }
 
 fn resolve_blocked_reason(
