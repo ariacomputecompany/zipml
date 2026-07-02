@@ -112,6 +112,11 @@ impl RuntimeHome {
             .join("metrics.json")
     }
 
+    pub fn worker_terminal_state_path(&self, node_id: &str, worker_id: &str) -> PathBuf {
+        self.worker_control_dir(node_id, worker_id)
+            .join("terminal-state.json")
+    }
+
     pub fn worker_checkpoints_dir(&self, node_id: &str, worker_id: &str) -> PathBuf {
         self.worker_control_dir(node_id, worker_id)
             .join("checkpoints")

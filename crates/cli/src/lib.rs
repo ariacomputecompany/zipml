@@ -9,9 +9,12 @@ use shared::{
     EvaluationResult, FailoverDecision, ListNetworksResponse, NetworkSchedulerStatusResponse,
     ObservabilityCoverageManifest, PendingStateTransferStatus, PlannerWorkloadResponse,
     ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus, SubmitWorkRequest,
-    TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
-    WorkSessionMetadata, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
+    TopologyResponse, TrainerWorkerHealth, TrainerWorkerMetricsRecord, TrainerWorkerTerminalState,
+    TrainerWorkerTerminalStatus, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
+    WorkSessionMetadata, WorkerHeartbeat, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
 };
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 use worker::{
     default_training_artifact_root, TrainingAssignmentLaunchOutcome,
     TrainingAssignmentLaunchRequest, WorkerRuntimeHost,
@@ -127,6 +130,22 @@ pub struct TrainingAssignmentLaunchReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingAssignmentRuntimeReconcileReport {
+    pub assignment_id: String,
+    pub lease_id: String,
+    pub worker_id: String,
+    pub worker_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<WorkerHeartbeat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<TrainerWorkerHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<TrainerWorkerMetricsRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_state: Option<TrainerWorkerTerminalState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemList<T> {
     Items(Vec<T>),
@@ -219,6 +238,159 @@ pub fn launch_training_assignment(
             Err(error).context("failed to start training assignment")
         }
     }
+}
+
+pub fn reconcile_training_assignment_runtime(
+    control_plane: &control_plane::ControlPlane,
+    host: &mut WorkerRuntimeHost,
+    assignment_id: &str,
+    lease_id: &str,
+    worker_id: &str,
+) -> Result<TrainingAssignmentRuntimeReconcileReport> {
+    let worker_record = host
+        .worker_record(worker_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("unknown worker {worker_id}"))?;
+    let worker_spec = host
+        .worker_spec(worker_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing worker spec for {worker_id}"))?;
+    let node_id = host.node_identity().node_id.clone();
+    let heartbeat = read_optional_json::<WorkerHeartbeat>(
+        host.home()
+            .worker_heartbeat_path(&node_id, worker_id)
+            .as_path(),
+    )?;
+    let health = read_optional_json::<TrainerWorkerHealth>(
+        host.home()
+            .worker_health_path(&node_id, worker_id)
+            .as_path(),
+    )?;
+    let metrics = read_optional_json::<TrainerWorkerMetricsRecord>(
+        host.home()
+            .worker_metrics_path(&node_id, worker_id)
+            .as_path(),
+    )?;
+    let terminal_state = host
+        .trainer_terminal_state(worker_id)
+        .context("failed to read trainer terminal state")?;
+
+    if let Some(heartbeat) = &heartbeat {
+        let lease_expires_at =
+            extend_timestamp(&heartbeat.observed_at, worker_spec.heartbeat_ttl_ms)
+                .context("failed to compute lease expiration from heartbeat")?;
+        control_plane
+            .record_training_assignment_runtime_heartbeat(
+                assignment_id,
+                lease_id,
+                &heartbeat.observed_at,
+                &lease_expires_at,
+            )
+            .context("failed to persist training runtime heartbeat")?;
+    }
+
+    if let Some(metrics) = &metrics {
+        control_plane
+            .record_training_assignment_runtime_progress(
+                assignment_id,
+                lease_id,
+                &metrics.published_at,
+                metric_u32(&metrics.metrics, "processed_items"),
+                metric_u64(&metrics.metrics, "execution_time_ms"),
+                metric_output(&metrics.metrics).as_deref(),
+            )
+            .context("failed to persist training runtime progress")?;
+    }
+
+    if let Some(terminal_state) = &terminal_state {
+        match terminal_state.status {
+            TrainerWorkerTerminalStatus::Completed => control_plane
+                .record_training_assignment_runtime_completed(
+                    assignment_id,
+                    lease_id,
+                    &terminal_state.observed_at,
+                    terminal_state.message.as_deref(),
+                )
+                .context("failed to persist training runtime completion")?,
+            TrainerWorkerTerminalStatus::Failed => control_plane
+                .record_training_assignment_runtime_failed(
+                    assignment_id,
+                    lease_id,
+                    &terminal_state.observed_at,
+                    terminal_state
+                        .error
+                        .as_deref()
+                        .or(terminal_state.message.as_deref())
+                        .unwrap_or("trainer worker failed"),
+                )
+                .context("failed to persist training runtime failure")?,
+        }
+    } else if matches!(
+        worker_record.status,
+        shared::WorkerProcessStatus::Exited | shared::WorkerProcessStatus::Failed
+    ) {
+        control_plane
+            .record_training_assignment_runtime_failed(
+                assignment_id,
+                lease_id,
+                worker_record
+                    .last_exit_at
+                    .as_deref()
+                    .or(worker_record.last_started_at.as_deref())
+                    .unwrap_or("1970-01-01T00:00:00Z"),
+                worker_record
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("trainer worker exited without terminal state"),
+            )
+            .context("failed to persist unexpected worker exit")?;
+    }
+
+    Ok(TrainingAssignmentRuntimeReconcileReport {
+        assignment_id: assignment_id.to_string(),
+        lease_id: lease_id.to_string(),
+        worker_id: worker_id.to_string(),
+        worker_status: format!("{:?}", worker_record.status),
+        heartbeat,
+        health,
+        metrics,
+        terminal_state,
+    })
+}
+
+fn extend_timestamp(timestamp: &str, ttl_ms: u64) -> Result<String> {
+    let observed = OffsetDateTime::parse(timestamp, &Rfc3339)
+        .with_context(|| format!("failed to parse RFC3339 timestamp {timestamp}"))?;
+    observed
+        .checked_add(Duration::milliseconds(ttl_ms as i64))
+        .ok_or_else(|| anyhow!("failed to add heartbeat ttl to {timestamp}"))?
+        .format(&Rfc3339)
+        .context("failed to format extended RFC3339 timestamp")
+}
+
+fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    load_json(path).map(Some)
+}
+
+fn metric_u32(metrics: &serde_json::Value, key: &str) -> Option<u32> {
+    metrics
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+}
+
+fn metric_u64(metrics: &serde_json::Value, key: &str) -> Option<u64> {
+    metrics.get(key).and_then(serde_json::Value::as_u64)
+}
+
+fn metric_output(metrics: &serde_json::Value) -> Option<String> {
+    metrics.get("output").map(|value| match value {
+        serde_json::Value::String(text) => text.clone(),
+        _ => value.to_string(),
+    })
 }
 
 pub fn render_networks(response: &ListNetworksResponse, format: OutputFormat) -> Result<String> {

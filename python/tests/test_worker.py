@@ -19,6 +19,7 @@ def make_paths(root: Path) -> WorkerPaths:
         heartbeat_path=control_dir / "heartbeat.json",
         health_path=control_dir / "health.json",
         metrics_path=control_dir / "metrics.json",
+        terminal_state_path=control_dir / "terminal-state.json",
         checkpoints_dir=control_dir / "checkpoints",
     )
 

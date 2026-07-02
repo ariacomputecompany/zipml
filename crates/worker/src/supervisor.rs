@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shared::{
     NodeIdentity, TrainerWorkerHealth, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord,
-    WorkerProcessSpec, WorkerProcessStatus,
+    TrainerWorkerRpcResponse, TrainerWorkerTerminalState, WorkerHeartbeat, WorkerLogChunk,
+    WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -172,6 +172,10 @@ impl WorkerSupervisor {
         self.workers.get(worker_id).map(|managed| &managed.record)
     }
 
+    pub fn worker_spec(&self, worker_id: &str) -> Option<&WorkerProcessSpec> {
+        self.workers.get(worker_id).map(|managed| &managed.spec)
+    }
+
     pub fn worker_records(&self) -> Vec<WorkerProcessRecord> {
         self.workers
             .values()
@@ -281,6 +285,11 @@ impl WorkerSupervisor {
                     .worker_metrics_path(&self.node.node_id, &spec.worker_id),
             );
             command.env(
+                "ZIPML_WORKER_TERMINAL_STATE_PATH",
+                self.home
+                    .worker_terminal_state_path(&self.node.node_id, &spec.worker_id),
+            );
+            command.env(
                 "ZIPML_WORKER_CHECKPOINTS_DIR",
                 self.home
                     .worker_checkpoints_dir(&self.node.node_id, &spec.worker_id),
@@ -338,6 +347,8 @@ impl WorkerSupervisor {
                 .worker_heartbeat_path(&self.node.node_id, worker_id),
             self.home.worker_health_path(&self.node.node_id, worker_id),
             self.home.worker_metrics_path(&self.node.node_id, worker_id),
+            self.home
+                .worker_terminal_state_path(&self.node.node_id, worker_id),
         ] {
             if path.exists() {
                 fs::remove_file(path)?;
@@ -397,6 +408,18 @@ impl WorkerSupervisor {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+pub fn read_trainer_terminal_state(
+    home: &RuntimeHome,
+    node_id: &str,
+    worker_id: &str,
+) -> Result<Option<TrainerWorkerTerminalState>, WorkerRuntimeError> {
+    let path = home.worker_terminal_state_path(node_id, worker_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    home.read_json(&path).map(Some)
 }
 
 fn validate_worker_process_spec(spec: &WorkerProcessSpec) -> Result<(), WorkerRuntimeError> {

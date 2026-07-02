@@ -1,7 +1,7 @@
 use shared::{
     DrainCoordinatorConfig, NodeIdentity, SampleEnvelope, SampleTransportConfig,
-    TrainerWorkerHealth, WorkerHeartbeat, WorkerLogStatusResponse, WorkerProcessRecord,
-    WorkerProcessSpec, WorkerRuntimeStatusResponse,
+    TrainerWorkerHealth, TrainerWorkerTerminalState, WorkerHeartbeat, WorkerLogStatusResponse,
+    WorkerProcessRecord, WorkerProcessSpec, WorkerRuntimeStatusResponse,
 };
 
 use crate::{
@@ -163,6 +163,25 @@ impl WorkerRuntimeHost {
         timeout: std::time::Duration,
     ) -> Result<TrainerWorkerHealth, WorkerRuntimeError> {
         self.supervisor.trainer_health(worker_id, timeout)
+    }
+
+    pub fn worker_record(&self, worker_id: &str) -> Option<&WorkerProcessRecord> {
+        self.supervisor.worker_record(worker_id)
+    }
+
+    pub fn worker_spec(&self, worker_id: &str) -> Option<&WorkerProcessSpec> {
+        self.supervisor.worker_spec(worker_id)
+    }
+
+    pub fn trainer_terminal_state(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<TrainerWorkerTerminalState>, WorkerRuntimeError> {
+        crate::read_trainer_terminal_state(
+            &self.home,
+            &self.supervisor.node_identity().node_id,
+            worker_id,
+        )
     }
 
     pub fn start_training_assignment(

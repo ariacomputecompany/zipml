@@ -53,6 +53,7 @@ class WorkerPaths:
     heartbeat_path: Path
     health_path: Path
     metrics_path: Path
+    terminal_state_path: Path
     checkpoints_dir: Path
 
     @classmethod
@@ -65,6 +66,7 @@ class WorkerPaths:
             heartbeat_path=Path(required_env("ZIPML_WORKER_HEARTBEAT_PATH")),
             health_path=Path(required_env("ZIPML_WORKER_HEALTH_PATH")),
             metrics_path=Path(required_env("ZIPML_WORKER_METRICS_PATH")),
+            terminal_state_path=Path(required_env("ZIPML_WORKER_TERMINAL_STATE_PATH")),
             checkpoints_dir=Path(required_env("ZIPML_WORKER_CHECKPOINTS_DIR")),
         )
 
@@ -173,13 +175,44 @@ class TrainerWorkerRuntime:
 
     def run(self, poll_interval_ms: int) -> int:
         self.paths.ensure()
-        self.health_payload()
-        self.write_heartbeat()
-        while not self.should_exit:
-            self.process_pending_requests()
+        try:
+            self.health_payload()
             self.write_heartbeat()
-            time.sleep(max(poll_interval_ms, 10) / 1000.0)
-        return 0
+            while not self.should_exit:
+                self.process_pending_requests()
+                self.write_heartbeat()
+                time.sleep(max(poll_interval_ms, 10) / 1000.0)
+            self.write_terminal_state(
+                status="completed",
+                message="trainer worker shutdown acknowledged",
+            )
+            return 0
+        except Exception as exc:
+            self.write_terminal_state(status="failed", error=str(exc))
+            raise
+
+    def current_session_id(self) -> str | None:
+        if not self.sessions:
+            return None
+        return next(iter(self.sessions))
+
+    def write_terminal_state(
+        self,
+        *,
+        status: str,
+        message: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        atomic_json_write(
+            self.paths.terminal_state_path,
+            {
+                "status": status,
+                "observed_at": utc_now(),
+                "session_id": self.current_session_id(),
+                "message": message,
+                "error": error,
+            },
+        )
 
     def process_pending_requests(self) -> None:
         for request_path in sorted(self.paths.requests_dir.glob("*.json")):

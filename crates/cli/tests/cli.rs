@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use cli::{
-    launch_training_assignment, TrainingAssignmentLaunchConfig, TrainingAssignmentLaunchReport,
+    launch_training_assignment, reconcile_training_assignment_runtime,
+    TrainingAssignmentLaunchConfig, TrainingAssignmentLaunchReport,
 };
 use control_plane::ControlPlane;
 use predicates::prelude::*;
@@ -19,8 +20,9 @@ use shared::{
     ModelVersion, NetworkConnectivity, PersistedWorkSessionRecord, ProviderCompatibilityClass,
     RegisterDeviceRequest, RoleAssignment, RoleGroup, RoleKind, RolePermissionPolicyRecord,
     RuntimeFamily, RuntimeMode, RuntimeOwnershipMode, SchedulerEventRecord, Tier,
+    TrainerWorkerMetricsRecord, TrainerWorkerTerminalState, TrainerWorkerTerminalStatus,
     TransportCapabilityTier, TransportPolicy, WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord,
-    WorkSchedulingPolicy, WorkSegment, WorkerTrustRecord, WorkloadKind,
+    WorkSchedulingPolicy, WorkSegment, WorkerHeartbeat, WorkerTrustRecord, WorkloadKind,
 };
 use tempfile::TempDir;
 use worker::{
@@ -1324,4 +1326,117 @@ fn launch_training_assignment_reconstructs_bundle_launches_worker_and_persists_r
             panic!("expected pytorch worker launch")
         }
     }
+}
+
+#[test]
+fn reconcile_training_assignment_runtime_persists_heartbeat_progress_and_completion() {
+    let temp = TempDir::new().unwrap();
+    let db = seed_live_training_assignment_control_plane(&temp);
+    let control_plane = ControlPlane::open(&db).expect("open control plane");
+    let home = RuntimeHome::new(temp.path().join("zipml-home"));
+    let mut host = WorkerRuntimeHost::new(
+        "net-1",
+        home.clone(),
+        shared::SampleTransportConfig::default(),
+        shared::DrainCoordinatorConfig::default(),
+    )
+    .expect("worker host");
+    let report = launch_training_assignment(
+        &control_plane,
+        &mut host,
+        TrainingAssignmentLaunchConfig {
+            assignment_id: "assignment-1".to_string(),
+            lease_id: "lease-1".to_string(),
+            worker_id: "trainer-1".to_string(),
+            project_root: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            artifact_root: None,
+            python_module: "zipml.pytorch.worker".to_string(),
+            python_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python")),
+            poll_interval_ms: 250,
+            heartbeat_ttl_ms: 5_000,
+            restart_policy: shared::RestartPolicy {
+                max_restarts: 1,
+                restart_backoff_ms: 100,
+                restart_on_clean_exit: false,
+            },
+            capacity_units: 4,
+            frozen_lockfile: true,
+        },
+    )
+    .expect("launch training assignment");
+    let node_id = host.node_identity().node_id.clone();
+
+    home.write_json(
+        &home.worker_heartbeat_path(&node_id, "trainer-1"),
+        &WorkerHeartbeat {
+            observed_at: "2026-07-02T15:00:00Z".to_string(),
+            queue_depth: 0,
+            inflight_samples: 1,
+            drained: false,
+        },
+    )
+    .expect("write heartbeat");
+    home.write_json(
+        &home.worker_metrics_path(&node_id, "trainer-1"),
+        &TrainerWorkerMetricsRecord {
+            session_id: "session-1".to_string(),
+            published_at: "2026-07-02T15:00:02Z".to_string(),
+            metrics: json!({
+                "processed_items": 64,
+                "execution_time_ms": 3200,
+                "output": "learner warm"
+            }),
+        },
+    )
+    .expect("write metrics");
+    home.write_json(
+        &home.worker_terminal_state_path(&node_id, "trainer-1"),
+        &TrainerWorkerTerminalState {
+            status: TrainerWorkerTerminalStatus::Completed,
+            observed_at: "2026-07-02T15:00:03Z".to_string(),
+            session_id: Some("session-1".to_string()),
+            message: Some("trainer completed".to_string()),
+            error: None,
+        },
+    )
+    .expect("write terminal state");
+
+    let reconcile = reconcile_training_assignment_runtime(
+        &control_plane,
+        &mut host,
+        "assignment-1",
+        "lease-1",
+        "trainer-1",
+    )
+    .expect("reconcile runtime");
+
+    assert_eq!(reconcile.assignment_id, "assignment-1");
+    assert_eq!(reconcile.lease_id, "lease-1");
+    assert_eq!(reconcile.worker_id, "trainer-1");
+    assert!(matches!(
+        reconcile.terminal_state.as_ref().map(|value| value.status),
+        Some(TrainerWorkerTerminalStatus::Completed)
+    ));
+
+    let status = control_plane
+        .job_status(&report.job_id)
+        .expect("job status");
+    assert_eq!(status.status, "completed");
+    assert_eq!(status.processed_items, 64);
+    assert_eq!(status.execution_time_ms, 3200);
+    assert_eq!(status.output.as_deref(), Some("trainer completed"));
+    assert_eq!(
+        status.session.as_ref().expect("session status").status,
+        "completed"
+    );
+
+    let bundle = control_plane
+        .training_assignment_bundle("assignment-1", "lease-1")
+        .expect("bundle");
+    assert_eq!(bundle.lease.session.status, "completed");
+    let events = control_plane.event_history("net-1").expect("event history");
+    assert!(events.iter().any(|event| {
+        event.event_kind == "training_assignment_runtime_completed"
+            && event.detail.contains("trainer completed")
+    }));
 }
