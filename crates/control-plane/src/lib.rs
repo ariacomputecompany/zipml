@@ -1132,6 +1132,158 @@ impl ControlPlane {
         })
     }
 
+    pub fn record_training_assignment_launch_started(
+        &self,
+        assignment_id: &str,
+        lease_id: &str,
+        worker_id: &str,
+    ) -> Result<()> {
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let Some((assignment, _)) = self.work_assignment_locked(&conn, assignment_id)? else {
+            return Err(ControlPlaneError::not_found(
+                "work_assignment_missing",
+                format!("assignment {assignment_id} not found"),
+            ));
+        };
+        let Some(lease) = self.work_lease_locked(&conn, lease_id)? else {
+            return Err(ControlPlaneError::not_found(
+                "work_lease_missing",
+                format!("lease {lease_id} not found"),
+            ));
+        };
+        if lease.assignment_id != assignment_id {
+            return Err(ControlPlaneError::invalid(
+                "work_lease_assignment_mismatch",
+                format!(
+                    "lease {} belongs to assignment {}, expected {}",
+                    lease.lease_id, lease.assignment_id, assignment_id
+                ),
+            ));
+        }
+
+        conn.execute(
+            "UPDATE training_jobs
+             SET status = 'running',
+                 error = NULL,
+                 updated_at = ?2
+             WHERE job_id = ?1",
+            params![assignment.job_id, now],
+        )?;
+        conn.execute(
+            "UPDATE work_sessions
+             SET status = 'running',
+                 last_error = NULL,
+                 updated_at = ?2
+             WHERE session_id = ?1",
+            params![assignment.session_id, now],
+        )?;
+        conn.execute(
+            "UPDATE work_assignments
+             SET status = 'running',
+                 assigned_at = ?2
+             WHERE assignment_id = ?1",
+            params![assignment.assignment_id, now],
+        )?;
+        conn.execute(
+            "UPDATE work_leases
+             SET status = 'active',
+                 updated_at = ?2
+             WHERE lease_id = ?1",
+            params![lease.lease_id, now],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &assignment.network_id,
+                job_id: Some(&assignment.job_id),
+                session_id: Some(&assignment.session_id),
+                device_id: Some(&assignment.device_id),
+                role: Some(assignment.role),
+                event_kind: "training_assignment_launch_started",
+                detail: &format!(
+                    "assignment {} launched via worker {} lease {}",
+                    assignment.assignment_id, worker_id, lease.lease_id
+                ),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn record_training_assignment_launch_failed(
+        &self,
+        assignment_id: &str,
+        lease_id: &str,
+        error_message: &str,
+    ) -> Result<()> {
+        let now = now()?;
+        let conn = self.conn.lock().expect("control plane mutex poisoned");
+        let Some((assignment, _)) = self.work_assignment_locked(&conn, assignment_id)? else {
+            return Err(ControlPlaneError::not_found(
+                "work_assignment_missing",
+                format!("assignment {assignment_id} not found"),
+            ));
+        };
+        let Some(lease) = self.work_lease_locked(&conn, lease_id)? else {
+            return Err(ControlPlaneError::not_found(
+                "work_lease_missing",
+                format!("lease {lease_id} not found"),
+            ));
+        };
+        if lease.assignment_id != assignment_id {
+            return Err(ControlPlaneError::invalid(
+                "work_lease_assignment_mismatch",
+                format!(
+                    "lease {} belongs to assignment {}, expected {}",
+                    lease.lease_id, lease.assignment_id, assignment_id
+                ),
+            ));
+        }
+
+        conn.execute(
+            "UPDATE training_jobs
+             SET status = 'failed',
+                 error = ?2,
+                 updated_at = ?3
+             WHERE job_id = ?1",
+            params![assignment.job_id, error_message, now],
+        )?;
+        conn.execute(
+            "UPDATE work_sessions
+             SET status = 'launch_failed',
+                 last_error = ?2,
+                 updated_at = ?3
+             WHERE session_id = ?1",
+            params![assignment.session_id, error_message, now],
+        )?;
+        conn.execute(
+            "UPDATE work_assignments
+             SET status = 'failed'
+             WHERE assignment_id = ?1",
+            params![assignment.assignment_id],
+        )?;
+        conn.execute(
+            "UPDATE work_leases
+             SET status = 'failed',
+                 updated_at = ?2
+             WHERE lease_id = ?1",
+            params![lease.lease_id, now],
+        )?;
+        self.record_control_plane_event_locked(
+            &conn,
+            EventSeed {
+                network_id: &assignment.network_id,
+                job_id: Some(&assignment.job_id),
+                session_id: Some(&assignment.session_id),
+                device_id: Some(&assignment.device_id),
+                role: Some(assignment.role),
+                event_kind: "training_assignment_launch_failed",
+                detail: error_message,
+            },
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_rollout_engine_status(
         &self,
         status: PersistedRolloutEngineStatusRecord,

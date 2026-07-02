@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -11,6 +11,10 @@ use shared::{
     ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus, SubmitWorkRequest,
     TopologyResponse, TrainingJob, VerificationRunRecord, WorkJobStatusResponse,
     WorkSessionMetadata, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
+};
+use worker::{
+    default_training_artifact_root, TrainingAssignmentLaunchOutcome,
+    TrainingAssignmentLaunchRequest, WorkerRuntimeHost,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +98,35 @@ pub struct ReleaseLeaseMutation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingAssignmentLaunchConfig {
+    pub assignment_id: String,
+    pub lease_id: String,
+    pub worker_id: String,
+    pub project_root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_root: Option<PathBuf>,
+    pub python_module: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_path: Option<PathBuf>,
+    pub poll_interval_ms: u64,
+    pub heartbeat_ttl_ms: u64,
+    pub restart_policy: shared::RestartPolicy,
+    pub capacity_units: u32,
+    pub frozen_lockfile: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingAssignmentLaunchReport {
+    pub assignment_id: String,
+    pub lease_id: String,
+    pub worker_id: String,
+    pub job_id: String,
+    pub session_id: String,
+    pub network_id: String,
+    pub outcome: TrainingAssignmentLaunchOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemList<T> {
     Items(Vec<T>),
@@ -118,6 +151,74 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub fn emit_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string_pretty(value).context("failed to serialize JSON")
+}
+
+pub fn launch_training_assignment(
+    control_plane: &control_plane::ControlPlane,
+    host: &mut WorkerRuntimeHost,
+    config: TrainingAssignmentLaunchConfig,
+) -> Result<TrainingAssignmentLaunchReport> {
+    let bundle = control_plane
+        .training_assignment_bundle(&config.assignment_id, &config.lease_id)
+        .with_context(|| {
+            format!(
+                "failed to load training assignment bundle for assignment {} lease {}",
+                config.assignment_id, config.lease_id
+            )
+        })?;
+    let artifact_root = config.artifact_root.clone().unwrap_or_else(|| {
+        default_training_artifact_root(host.home(), &bundle.job, &config.worker_id)
+    });
+    let request = TrainingAssignmentLaunchRequest::from_bundle(
+        bundle,
+        config.worker_id.clone(),
+        config.project_root,
+        artifact_root,
+        config.python_module,
+        config.python_path,
+        config.poll_interval_ms,
+        config.heartbeat_ttl_ms,
+        config.restart_policy,
+        config.capacity_units,
+        config.frozen_lockfile,
+    );
+
+    match host.start_training_assignment(request) {
+        Ok(outcome) => {
+            control_plane
+                .record_training_assignment_launch_started(
+                    &config.assignment_id,
+                    &config.lease_id,
+                    &config.worker_id,
+                )
+                .context("failed to persist training assignment launch start")?;
+            let bundle = control_plane
+                .training_assignment_bundle(&config.assignment_id, &config.lease_id)?;
+            if let TrainingAssignmentLaunchOutcome::ExternalWorker { record, .. } = &outcome {
+                debug_assert_eq!(record.network_id, bundle.job.network_id);
+            }
+            Ok(TrainingAssignmentLaunchReport {
+                assignment_id: config.assignment_id,
+                lease_id: config.lease_id,
+                worker_id: config.worker_id,
+                job_id: bundle.job.job_id.clone(),
+                session_id: bundle.lease.session.session_id,
+                network_id: bundle.job.network_id,
+                outcome,
+            })
+        }
+        Err(error) => {
+            let error_message = error.to_string();
+            control_plane
+                .record_training_assignment_launch_failed(
+                    &config.assignment_id,
+                    &config.lease_id,
+                    &error_message,
+                )
+                .context("failed to persist training assignment launch failure")?;
+            Err(error).context("failed to start training assignment")
+        }
+    }
 }
 
 pub fn render_networks(response: &ListNetworksResponse, format: OutputFormat) -> Result<String> {

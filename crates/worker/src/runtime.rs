@@ -52,6 +52,10 @@ impl WorkerRuntimeHost {
         self.supervisor.node_identity()
     }
 
+    pub fn home(&self) -> &RuntimeHome {
+        &self.home
+    }
+
     pub fn record_heartbeat(
         &mut self,
         worker_id: &str,
