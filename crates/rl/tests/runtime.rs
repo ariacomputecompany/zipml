@@ -1,18 +1,22 @@
+use std::collections::BTreeMap;
+
 use zipml_rl::{
     BackendSession, BackendStartRequest, BackendUpdateRequest, BackendUpdateResult,
-    RlLearnerRuntime, RlRuntimeConfig, RlRuntimeError, RlRuntimeSeed, RlTrainerBackend,
+    RlLearnerRuntime, RlPersistedReplaySeed, RlRuntimeConfig, RlRuntimeError, RlRuntimeSeed,
+    RlTrainerBackend,
 };
 use zipml_shared::{
     ArtifactShard, BackendContractDescriptor, ExecutionGroupMember, ExecutionIslandClass,
     ExecutionPlan, ExecutionProtocolClass, ExecutionProviderKind, ProviderCompatibilityClass,
     RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
     RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent, RegroupStrategy,
-    ReplayTrace, ResumeMode, ResumePlan, RlActorStatus, RlActorVersionState,
+    ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    ReplayTraceState, ResumeMode, ResumePlan, RlActorStatus, RlActorVersionState,
     RlLearnWorkloadContract, RlLearnerPolicyMode, RlPolicyPublicationRecord, RlPolicyVersion,
-    RlProvenanceBinding, RoleAssignment, RoleGroup, RoleKind, RuntimeMode,
-    StaleWorkAction, StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier,
-    WorkSegment, WorkloadKind, CheckpointFallbackPlan, CheckpointFallbackReason,
-    DeviceStatusUpdate, FailoverDecision, PausePlan,
+    RlProvenanceBinding, RoleAssignment, RoleGroup, RoleKind, RuntimeMode, StaleWorkAction,
+    StaleWorkReclamationPlan, TrainingJob, TransportCapabilityTier, WorkSegment, WorkloadKind,
+    CheckpointFallbackPlan, CheckpointFallbackReason, DeviceStatusUpdate, FailoverDecision,
+    PausePlan,
 };
 
 #[derive(Default)]
@@ -358,6 +362,75 @@ fn rl_runtime_rejects_unsupported_cpu_provider() {
     ));
 }
 
+#[test]
+fn rl_runtime_builds_from_persisted_replay_state() {
+    let backend = RecordingBackend::default();
+    let runtime = build_runtime_from_persisted_state(
+        backend,
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+    )
+    .expect("runtime should build from persisted replay state");
+    let mut runtime = runtime;
+
+    let report = runtime.run_update_cycle().expect("persisted update cycle succeeds");
+
+    assert_eq!(report.metrics.updates_committed, 1);
+    assert_eq!(
+        report.admitted_replay_trace_ids,
+        vec!["replay-a".to_string(), "replay-b".to_string()]
+    );
+}
+
+#[test]
+fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
+    let backend = RecordingBackend::default();
+    let (job, contract, assignment) = persisted_identity(
+        ExecutionProviderKind::Metal,
+        RlLearnerPolicyMode::Async,
+    );
+    let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
+    let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+
+    let error = match RlLearnerRuntime::from_persisted_replay_state(
+        RlPersistedReplaySeed {
+            job,
+            assignment,
+            contract,
+            replay_traces: vec![replay_a.clone(), replay_b.clone()],
+            replay_ingestions: vec![
+                sample_replay_ingestion(&replay_a),
+                sample_replay_ingestion(&replay_b),
+            ],
+            replay_indexes: vec![sample_replay_index(&replay_a), sample_replay_index(&replay_b)],
+            replay_actor_bindings: BTreeMap::from([(
+                "replay-a".to_string(),
+                RlActorVersionState {
+                    device_id: "device-actor-1".to_string(),
+                    status: RlActorStatus::Healthy,
+                    policy: sample_policy_version(11),
+                },
+            )]),
+            actor_states: vec![RlActorVersionState {
+                device_id: "device-actor-1".to_string(),
+                status: RlActorStatus::Healthy,
+                policy: sample_policy_version(11),
+            }],
+            observed_at: "2026-07-01T00:04:00Z".to_string(),
+        },
+        RlRuntimeConfig::default(),
+        backend,
+    ) {
+        Ok(_) => panic!("missing replay actor binding should fail"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        RlRuntimeError::MissingReplayActorBinding { .. }
+    ));
+}
+
 fn build_runtime(
     backend: RecordingBackend,
     provider: ExecutionProviderKind,
@@ -475,6 +548,104 @@ fn build_runtime_with_replay_sequences(
     )
 }
 
+fn build_runtime_from_persisted_state(
+    backend: RecordingBackend,
+    provider: ExecutionProviderKind,
+    policy_mode: RlLearnerPolicyMode,
+) -> Result<RlLearnerRuntime<RecordingBackend>, RlRuntimeError> {
+    let (job, contract, assignment) = persisted_identity(provider, policy_mode);
+    let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
+    let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
+    let binding = RlActorVersionState {
+        device_id: "device-actor-1".to_string(),
+        status: RlActorStatus::Healthy,
+        policy: sample_policy_version(11),
+    };
+
+    RlLearnerRuntime::from_persisted_replay_state(
+        RlPersistedReplaySeed {
+            job,
+            assignment,
+            contract,
+            replay_traces: vec![replay_a.clone(), replay_b.clone()],
+            replay_ingestions: vec![
+                sample_replay_ingestion(&replay_a),
+                sample_replay_ingestion(&replay_b),
+            ],
+            replay_indexes: vec![sample_replay_index(&replay_a), sample_replay_index(&replay_b)],
+            replay_actor_bindings: BTreeMap::from([
+                ("replay-a".to_string(), binding.clone()),
+                ("replay-b".to_string(), binding),
+            ]),
+            actor_states: vec![RlActorVersionState {
+                device_id: "device-actor-1".to_string(),
+                status: RlActorStatus::Healthy,
+                policy: sample_policy_version(11),
+            }],
+            observed_at: "2026-07-01T00:04:00Z".to_string(),
+        },
+        RlRuntimeConfig::default(),
+        backend,
+    )
+}
+
+fn persisted_identity(
+    provider: ExecutionProviderKind,
+    policy_mode: RlLearnerPolicyMode,
+) -> (TrainingJob, RlLearnWorkloadContract, RoleAssignment) {
+    let learner_policy = sample_policy_version(11);
+    let replay_trace_ids = vec!["replay-a".to_string(), "replay-b".to_string()];
+    let job = TrainingJob {
+        job_id: "job-rl-1".to_string(),
+        network_id: "net-1".to_string(),
+        workload_kind: WorkloadKind::RlLearn,
+        status: "queued".to_string(),
+        model_version_id: "model-v1".to_string(),
+        adapter_version_id: Some("adapter-v1".to_string()),
+        dataset_shard_ids: Vec::new(),
+        replay_trace_ids: replay_trace_ids.clone(),
+        required_roles: vec![RoleKind::Learner],
+        target_global_batch_size: 16,
+        target_micro_batch_size: 4,
+        gradient_accumulation_steps: 4,
+        max_steps: None,
+        max_samples: None,
+        created_at: "2026-07-01T00:00:00Z".to_string(),
+        updated_at: "2026-07-01T00:00:00Z".to_string(),
+    };
+    let contract = RlLearnWorkloadContract {
+        job_id: job.job_id.clone(),
+        workload_kind: WorkloadKind::RlLearn,
+        policy_mode,
+        learner_policy,
+        target_policy_sequence: 12,
+        replay_filter: zipml_shared::RlReplayFilterPolicy {
+            max_policy_lag: 2,
+            max_trace_age_seconds: Some(300),
+            reject_future_policy: true,
+            require_reference_model_match: true,
+            require_reward_model_match: true,
+            require_verifier_model_match: true,
+            reject_unhealthy_actors: true,
+        },
+        provenance: RlProvenanceBinding {
+            expected_reference_model_version_id: Some("reference-v1".to_string()),
+            expected_reward_model_version_id: Some("reward-v1".to_string()),
+            expected_verifier_model_version_id: Some("verifier-v1".to_string()),
+        },
+        publication: zipml_shared::RlPublicationPolicy::default(),
+        recovery: zipml_shared::RlRecoveryPolicy::default(),
+    };
+    let assignment = learner_assignment(
+        provider,
+        replay_trace_ids,
+        job.workload_kind,
+        job.job_id.clone(),
+        job.network_id.clone(),
+    );
+    (job, contract, assignment)
+}
+
 fn sample_replay_trace(replay_trace_id: &str, actor_model_version_id: &str) -> ReplayTrace {
     ReplayTrace {
         replay_trace_id: replay_trace_id.to_string(),
@@ -489,6 +660,44 @@ fn sample_replay_trace(replay_trace_id: &str, actor_model_version_id: &str) -> R
         storage_uri: format!("s3://zipml/replay/{replay_trace_id}.jsonl"),
         content_hash: format!("sha256:{replay_trace_id}"),
         created_at: "2026-07-01T00:00:00Z".to_string(),
+    }
+}
+
+fn sample_replay_ingestion(trace: &ReplayTrace) -> ReplayTraceIngestionRecord {
+    ReplayTraceIngestionRecord {
+        ingestion_id: format!("ingest-{}", trace.replay_trace_id),
+        replay_trace_id: trace.replay_trace_id.clone(),
+        job_id: trace.job_id.clone(),
+        state: ReplayTraceState::Ready,
+        integrity_status: ReplayIntegrityStatus::Verified,
+        sample_count: trace.sample_count,
+        token_count: trace.token_count,
+        actor_model_version_id: trace.actor_model_version_id.clone(),
+        reference_model_version_id: trace.reference_model_version_id.clone(),
+        reward_model_version_id: trace.reward_model_version_id.clone(),
+        content_hash: trace.content_hash.clone(),
+        storage_uri: trace.storage_uri.clone(),
+        indexed_at: Some("2026-07-01T00:03:00Z".to_string()),
+        created_at: "2026-07-01T00:02:00Z".to_string(),
+        updated_at: "2026-07-01T00:03:00Z".to_string(),
+    }
+}
+
+fn sample_replay_index(trace: &ReplayTrace) -> ReplayTraceIndexRecord {
+    ReplayTraceIndexRecord {
+        index_id: format!("index-{}", trace.replay_trace_id),
+        replay_trace_id: trace.replay_trace_id.clone(),
+        job_id: trace.job_id.clone(),
+        state: ReplayTraceState::Ready,
+        integrity_status: ReplayIntegrityStatus::Verified,
+        actor_model_version_id: trace.actor_model_version_id.clone(),
+        reference_model_version_id: trace.reference_model_version_id.clone(),
+        reward_model_version_id: trace.reward_model_version_id.clone(),
+        sample_count: trace.sample_count,
+        token_count: trace.token_count,
+        content_hash: trace.content_hash.clone(),
+        dedup_key: format!("{}:{}", trace.job_id, trace.content_hash),
+        created_at: "2026-07-01T00:03:00Z".to_string(),
     }
 }
 

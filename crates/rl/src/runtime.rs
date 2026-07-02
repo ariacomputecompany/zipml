@@ -4,17 +4,18 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zipml_shared::{
     evaluate_rl_replay_candidate, recover_rl_learner_update, summarize_rl_actor_version_skew,
-    CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord, ReplayTrace,
-    ResumeMode, RlActorStatus, RlActorVersionState, RlLearnWorkloadContract,
-    RlLearnerBlockedReason, RlLearnerCommitRecord, RlLearnerStatusSnapshot,
-    RlLearnerUpdatePhase, RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion,
-    RoleAssignment, RoleKind, WorkloadKind,
+    CheckpointPublicationRecord, FailoverDecision, PersistedCheckpointRecord, ReplayIntegrityStatus,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, ResumeMode,
+    RlActorStatus, RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
+    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdatePhase,
+    RlLearnerUpdateState, RlPolicyPublicationRecord, RlPolicyVersion, RoleAssignment, RoleKind,
+    WorkloadKind,
 };
 
 use crate::backend::{BackendSession, BackendStartRequest, BackendUpdateRequest, RlTrainerBackend};
 use crate::types::{
-    RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity, RlRuntimeMetrics,
-    RlRuntimeSeed, RlUpdateReport,
+    RlLearnerCheckpoint, RlPersistedReplaySeed, RlRuntimeConfig, RlRuntimeError,
+    RlRuntimeIdentity, RlRuntimeMetrics, RlRuntimeSeed, RlUpdateReport,
 };
 
 pub struct RlLearnerRuntime<B> {
@@ -71,6 +72,15 @@ impl<B: RlTrainerBackend> RlLearnerRuntime<B> {
             blocked_reason: None,
             metrics: RlRuntimeMetrics::default(),
         })
+    }
+
+    pub fn from_persisted_replay_state(
+        seed: RlPersistedReplaySeed,
+        config: RlRuntimeConfig,
+        backend: B,
+    ) -> Result<Self, RlRuntimeError> {
+        let runtime_seed = derive_runtime_seed_from_persisted_replay_state(seed)?;
+        Self::new(runtime_seed, config, backend)
     }
 
     pub fn run_update_cycle(&mut self) -> Result<RlUpdateReport, RlRuntimeError> {
@@ -604,6 +614,90 @@ fn validate_runtime_inputs(seed: &RlRuntimeSeed, config: RlRuntimeConfig) -> Res
     Ok(())
 }
 
+fn derive_runtime_seed_from_persisted_replay_state(
+    seed: RlPersistedReplaySeed,
+) -> Result<RlRuntimeSeed, RlRuntimeError> {
+    let observed_at = OffsetDateTime::parse(&seed.observed_at, &Rfc3339)
+        .map_err(|error| RlRuntimeError::InvalidReplayTimestamp(format!(
+            "failed to parse replay observation timestamp {}: {error}",
+            seed.observed_at
+        )))?;
+    let traces_by_id = seed
+        .replay_traces
+        .iter()
+        .map(|trace| (trace.replay_trace_id.as_str(), trace))
+        .collect::<BTreeMap<_, _>>();
+
+    let mut replay_catalog = Vec::new();
+    let mut replay_candidates = Vec::new();
+
+    for replay_trace_id in &seed.assignment.active_segment.replay_trace_ids {
+        let trace = traces_by_id
+            .get(replay_trace_id.as_str())
+            .ok_or_else(|| RlRuntimeError::UnknownReplayTrace(replay_trace_id.clone()))?;
+        let ingestion = latest_replay_ingestion(&seed.replay_ingestions, replay_trace_id)
+            .ok_or_else(|| RlRuntimeError::MissingReplayIngestion {
+                replay_trace_id: replay_trace_id.clone(),
+            })?;
+        let index = latest_replay_index(&seed.replay_indexes, replay_trace_id)
+            .ok_or_else(|| RlRuntimeError::MissingReplayIndex {
+                replay_trace_id: replay_trace_id.clone(),
+            })?;
+
+        if ingestion.state != ReplayTraceState::Ready
+            || ingestion.integrity_status != ReplayIntegrityStatus::Verified
+        {
+            return Err(RlRuntimeError::ReplayIngestionNotReady {
+                replay_trace_id: replay_trace_id.clone(),
+                state: format!("{:?}/{:?}", ingestion.state, ingestion.integrity_status),
+            });
+        }
+        if index.state != ReplayTraceState::Ready
+            || index.integrity_status != ReplayIntegrityStatus::Verified
+        {
+            return Err(RlRuntimeError::ReplayIndexNotReady {
+                replay_trace_id: replay_trace_id.clone(),
+                state: format!("{:?}/{:?}", index.state, index.integrity_status),
+            });
+        }
+        validate_persisted_replay_alignment(trace, ingestion, index)?;
+
+        let actor_binding = seed
+            .replay_actor_bindings
+            .get(replay_trace_id)
+            .cloned()
+            .ok_or_else(|| RlRuntimeError::MissingReplayActorBinding {
+                replay_trace_id: replay_trace_id.clone(),
+            })?;
+        let created_at = OffsetDateTime::parse(&trace.created_at, &Rfc3339)
+            .map_err(|error| RlRuntimeError::InvalidReplayTimestamp(format!(
+                "failed to parse replay trace timestamp {} for {}: {error}",
+                trace.created_at, replay_trace_id
+            )))?;
+        let trace_age_seconds = observed_at
+            .unix_timestamp()
+            .saturating_sub(created_at.unix_timestamp())
+            .max(0) as u64;
+
+        replay_catalog.push((*trace).clone());
+        replay_candidates.push(zipml_shared::RlReplayCandidate {
+            replay_trace: (*trace).clone(),
+            actor_policy: actor_binding.policy.clone(),
+            actor_status: actor_binding.status,
+            trace_age_seconds: Some(trace_age_seconds),
+        });
+    }
+
+    Ok(RlRuntimeSeed {
+        job: seed.job,
+        assignment: seed.assignment,
+        contract: seed.contract,
+        replay_catalog,
+        replay_candidates,
+        actor_states: seed.actor_states,
+    })
+}
+
 fn validate_replay_bindings(seed: &RlRuntimeSeed) -> Result<(), RlRuntimeError> {
     let job_replays: BTreeSet<_> = seed.job.replay_trace_ids.iter().cloned().collect();
     let segment_replays: BTreeSet<_> = seed
@@ -633,6 +727,60 @@ fn validate_replay_bindings(seed: &RlRuntimeSeed) -> Result<(), RlRuntimeError> 
     if catalog_replays != candidate_replays {
         return Err(RlRuntimeError::AssignmentReplayMismatch);
     }
+    Ok(())
+}
+
+fn latest_replay_ingestion<'a>(
+    ingestions: &'a [ReplayTraceIngestionRecord],
+    replay_trace_id: &str,
+) -> Option<&'a ReplayTraceIngestionRecord> {
+    ingestions
+        .iter()
+        .filter(|record| record.replay_trace_id == replay_trace_id)
+        .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+}
+
+fn latest_replay_index<'a>(
+    indexes: &'a [ReplayTraceIndexRecord],
+    replay_trace_id: &str,
+) -> Option<&'a ReplayTraceIndexRecord> {
+    indexes
+        .iter()
+        .filter(|record| record.replay_trace_id == replay_trace_id)
+        .max_by(|left, right| left.created_at.cmp(&right.created_at))
+}
+
+fn validate_persisted_replay_alignment(
+    trace: &ReplayTrace,
+    ingestion: &ReplayTraceIngestionRecord,
+    index: &ReplayTraceIndexRecord,
+) -> Result<(), RlRuntimeError> {
+    if ingestion.content_hash != trace.content_hash
+        || ingestion.sample_count != trace.sample_count
+        || ingestion.token_count != trace.token_count
+        || ingestion.actor_model_version_id != trace.actor_model_version_id
+        || ingestion.reference_model_version_id != trace.reference_model_version_id
+        || ingestion.reward_model_version_id != trace.reward_model_version_id
+    {
+        return Err(RlRuntimeError::Backend(format!(
+            "persisted replay ingestion drift detected for {}",
+            trace.replay_trace_id
+        )));
+    }
+
+    if index.content_hash != trace.content_hash
+        || index.sample_count != trace.sample_count
+        || index.token_count != trace.token_count
+        || index.actor_model_version_id != trace.actor_model_version_id
+        || index.reference_model_version_id != trace.reference_model_version_id
+        || index.reward_model_version_id != trace.reward_model_version_id
+    {
+        return Err(RlRuntimeError::Backend(format!(
+            "persisted replay index drift detected for {}",
+            trace.replay_trace_id
+        )));
+    }
+
     Ok(())
 }
 

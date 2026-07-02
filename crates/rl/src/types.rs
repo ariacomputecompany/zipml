@@ -1,11 +1,13 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::collections::BTreeMap;
 
 use zipml_shared::{
-    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace, ResumeMode,
-    RlActorVersionState, RlLearnWorkloadContract, RlLearnerBlockedReason,
-    RlLearnerCommitRecord, RlLearnerStatusSnapshot, RlLearnerUpdateState,
-    RlPolicyPublicationRecord, RoleAssignment, RoleKind, TrainingJob, WorkloadKind,
+    CheckpointPublicationRecord, PersistedCheckpointRecord, ReplayTrace,
+    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ResumeMode, RlActorVersionState,
+    RlLearnWorkloadContract, RlLearnerBlockedReason, RlLearnerCommitRecord,
+    RlLearnerStatusSnapshot, RlLearnerUpdateState, RlPolicyPublicationRecord, RoleAssignment,
+    RoleKind, TrainingJob, WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,19 @@ pub struct RlRuntimeSeed {
     pub replay_catalog: Vec<ReplayTrace>,
     pub replay_candidates: Vec<zipml_shared::RlReplayCandidate>,
     pub actor_states: Vec<RlActorVersionState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RlPersistedReplaySeed {
+    pub job: TrainingJob,
+    pub assignment: RoleAssignment,
+    pub contract: RlLearnWorkloadContract,
+    pub replay_traces: Vec<ReplayTrace>,
+    pub replay_ingestions: Vec<ReplayTraceIngestionRecord>,
+    pub replay_indexes: Vec<ReplayTraceIndexRecord>,
+    pub replay_actor_bindings: BTreeMap<String, RlActorVersionState>,
+    pub actor_states: Vec<RlActorVersionState>,
+    pub observed_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +119,12 @@ pub enum RlRuntimeError {
     AssignmentRoleMismatch,
     AssignmentReplayMismatch,
     ContractJobMismatch,
+    MissingReplayIngestion { replay_trace_id: String },
+    ReplayIngestionNotReady { replay_trace_id: String, state: String },
+    MissingReplayIndex { replay_trace_id: String },
+    ReplayIndexNotReady { replay_trace_id: String, state: String },
+    MissingReplayActorBinding { replay_trace_id: String },
+    InvalidReplayTimestamp(String),
     InvalidReplayWindow(String),
     UnknownReplayTrace(String),
     UnsupportedProvider { provider: String },
@@ -132,6 +153,25 @@ impl Display for RlRuntimeError {
                 write!(f, "assignment replay bindings do not match the RL workload")
             }
             Self::ContractJobMismatch => write!(f, "rl learner contract does not match the job"),
+            Self::MissingReplayIngestion { replay_trace_id } => {
+                write!(f, "replay trace {replay_trace_id} is missing a persisted ingestion record")
+            }
+            Self::ReplayIngestionNotReady { replay_trace_id, state } => write!(
+                f,
+                "replay trace {replay_trace_id} ingestion is not ready for admission: {state}"
+            ),
+            Self::MissingReplayIndex { replay_trace_id } => {
+                write!(f, "replay trace {replay_trace_id} is missing a persisted index record")
+            }
+            Self::ReplayIndexNotReady { replay_trace_id, state } => write!(
+                f,
+                "replay trace {replay_trace_id} index is not ready for admission: {state}"
+            ),
+            Self::MissingReplayActorBinding { replay_trace_id } => write!(
+                f,
+                "replay trace {replay_trace_id} is missing an explicit actor policy/status binding"
+            ),
+            Self::InvalidReplayTimestamp(message) => write!(f, "{message}"),
             Self::InvalidReplayWindow(message) => write!(f, "{message}"),
             Self::UnknownReplayTrace(replay_trace_id) => {
                 write!(f, "unknown replay trace {replay_trace_id}")
