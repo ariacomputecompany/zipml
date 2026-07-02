@@ -7,6 +7,7 @@ use shared::{
     ModelVersion, OptimizerStateShardRecord, ParallelismLayout, RestoreOperationRecord,
     RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleKind, WorkloadKind,
 };
+use std::collections::BTreeSet;
 
 use crate::types::ArtifactRuntimeError;
 
@@ -139,6 +140,20 @@ pub enum ModelIoError {
     MissingRequiredAsset(HuggingFaceAssetKind),
     EmptyComponentSet,
     InvalidChunkSize,
+    InvalidRepoRef,
+    InvalidAssetPath {
+        relative_path: String,
+    },
+    DuplicateAssetPath {
+        relative_path: String,
+    },
+    DuplicateComponentId {
+        component_id: String,
+    },
+    InvalidComponentStorageUri {
+        component_id: String,
+    },
+    InvalidTierFlow,
     UnsupportedCheckpointKind(ArtifactKind),
     MissingOptimizerShardRole {
         component_id: String,
@@ -163,6 +178,8 @@ impl From<ModelIoError> for ArtifactRuntimeError {
 pub fn validate_hugging_face_import_bundle(
     bundle: &HuggingFaceImportBundle,
 ) -> Result<(), ModelIoError> {
+    validate_repo_ref(&bundle.source)?;
+    validate_asset_paths(&bundle.assets)?;
     require_asset(&bundle.assets, HuggingFaceAssetKind::Config)?;
     require_asset(&bundle.assets, HuggingFaceAssetKind::TokenizerConfig)?;
     require_asset(&bundle.assets, HuggingFaceAssetKind::Tokenizer)?;
@@ -186,6 +203,10 @@ pub fn materialize_checkpoint(
     if request.chunk_size_bytes == 0 {
         return Err(ModelIoError::InvalidChunkSize);
     }
+    if request.source_tier == request.target_tier {
+        return Err(ModelIoError::InvalidTierFlow);
+    }
+    validate_components(&request.components)?;
     if !matches!(
         request.checkpoint.workload_kind,
         WorkloadKind::AdapterSft
@@ -433,6 +454,7 @@ pub fn plan_restore(request: &RestorePlanRequest) -> Result<CheckpointRestorePla
 pub fn plan_hugging_face_publication(
     request: &HuggingFacePublicationRequest,
 ) -> Result<HuggingFacePublicationPlan, ModelIoError> {
+    validate_repo_ref(&request.repo)?;
     if request.include_adapter && request.adapter_version.is_none() {
         return Err(ModelIoError::MissingAdapterVersion);
     }
@@ -532,6 +554,7 @@ pub fn plan_hugging_face_publication(
             ),
         ]);
     }
+    validate_asset_paths(&assets)?;
 
     let lineage = ArtifactLineageRecord {
         lineage_id: format!("{}-hf-lineage", merged_export_version_id),
@@ -550,6 +573,59 @@ pub fn plan_hugging_face_publication(
         assets,
         lineage,
     })
+}
+
+fn validate_repo_ref(repo: &HuggingFaceRepoRef) -> Result<(), ModelIoError> {
+    if repo.repo_id.trim().is_empty()
+        || repo.revision.trim().is_empty()
+        || !repo.repo_id.contains('/')
+        || repo.repo_id.starts_with('/')
+        || repo.repo_id.ends_with('/')
+        || repo.repo_id.contains(' ')
+    {
+        return Err(ModelIoError::InvalidRepoRef);
+    }
+    Ok(())
+}
+
+fn validate_asset_paths(assets: &[HuggingFaceAsset]) -> Result<(), ModelIoError> {
+    let mut seen = BTreeSet::new();
+    for asset in assets {
+        let path = asset.relative_path.trim();
+        if path.is_empty() || path.starts_with('/') || path.contains("..") || path.contains('\\') {
+            return Err(ModelIoError::InvalidAssetPath {
+                relative_path: asset.relative_path.clone(),
+            });
+        }
+        if !seen.insert(path.to_string()) {
+            return Err(ModelIoError::DuplicateAssetPath {
+                relative_path: asset.relative_path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_components(components: &[TrainerStateComponent]) -> Result<(), ModelIoError> {
+    let mut seen = BTreeSet::new();
+    for component in components {
+        if !seen.insert(component.component_id.clone()) {
+            return Err(ModelIoError::DuplicateComponentId {
+                component_id: component.component_id.clone(),
+            });
+        }
+        let storage_uri = component.storage_uri.trim();
+        let valid_uri = storage_uri.starts_with("s3://")
+            || storage_uri.starts_with("file://")
+            || storage_uri.starts_with("hf://")
+            || storage_uri.starts_with('/');
+        if !valid_uri {
+            return Err(ModelIoError::InvalidComponentStorageUri {
+                component_id: component.component_id.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn artifact_tier_location(

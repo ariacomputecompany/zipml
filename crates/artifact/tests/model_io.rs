@@ -39,6 +39,62 @@ fn import_bundle_requires_core_hugging_face_assets() {
 }
 
 #[test]
+fn import_bundle_rejects_invalid_repo_and_duplicate_asset_paths() {
+    let repo_error = validate_hugging_face_import_bundle(&HuggingFaceImportBundle {
+        model_version: model_version(),
+        source: HuggingFaceRepoRef {
+            repo_id: "bad repo".to_string(),
+            revision: "main".to_string(),
+        },
+        tokenizer_revision: "tok-v1".to_string(),
+        assets: vec![
+            asset("config.json", HuggingFaceAssetKind::Config, 1_024),
+            asset(
+                "tokenizer_config.json",
+                HuggingFaceAssetKind::TokenizerConfig,
+                1_024,
+            ),
+            asset("tokenizer.json", HuggingFaceAssetKind::Tokenizer, 8_192),
+            asset(
+                "model-00001-of-00002.safetensors",
+                HuggingFaceAssetKind::ModelWeights,
+                1_000_000,
+            ),
+        ],
+    })
+    .expect_err("invalid repo should fail");
+    assert_eq!(repo_error, ModelIoError::InvalidRepoRef);
+
+    let duplicate_error = validate_hugging_face_import_bundle(&HuggingFaceImportBundle {
+        model_version: model_version(),
+        source: HuggingFaceRepoRef {
+            repo_id: "org/model".to_string(),
+            revision: "main".to_string(),
+        },
+        tokenizer_revision: "tok-v1".to_string(),
+        assets: vec![
+            asset("config.json", HuggingFaceAssetKind::Config, 1_024),
+            asset(
+                "tokenizer_config.json",
+                HuggingFaceAssetKind::TokenizerConfig,
+                1_024,
+            ),
+            asset("tokenizer.json", HuggingFaceAssetKind::Tokenizer, 8_192),
+            asset(
+                "tokenizer.json",
+                HuggingFaceAssetKind::ModelWeights,
+                1_000_000,
+            ),
+        ],
+    })
+    .expect_err("duplicate asset path should fail");
+    assert!(matches!(
+        duplicate_error,
+        ModelIoError::DuplicateAssetPath { .. }
+    ));
+}
+
+#[test]
 fn checkpoint_materialization_emits_manifest_transfer_and_optimizer_shards() {
     let request = CheckpointMaterializationRequest {
         checkpoint: checkpoint_record(),
@@ -91,6 +147,70 @@ fn checkpoint_materialization_emits_manifest_transfer_and_optimizer_shards() {
     assert_eq!(plan.retention_policy.retention_class, RetentionClass::Job);
     assert_eq!(plan.optimizer_shards.len(), 1);
     assert_eq!(plan.optimizer_shards[0].role_group_id, "learner");
+}
+
+#[test]
+fn checkpoint_materialization_rejects_duplicate_components_and_invalid_tier_flow() {
+    let tier_error = materialize_checkpoint(&CheckpointMaterializationRequest {
+        checkpoint: checkpoint_record(),
+        created_by_device_id: "device-1".to_string(),
+        role: RoleKind::Learner,
+        source_tier: ArtifactTier::Hot,
+        target_tier: ArtifactTier::Hot,
+        chunk_size_bytes: 4_096,
+        resumable: true,
+        retention_class: RetentionClass::Job,
+        keep_hot_until: Some("2026-07-03T00:00:00Z".to_string()),
+        keep_warm_until: Some("2026-07-10T00:00:00Z".to_string()),
+        delete_after: "2026-08-01T00:00:00Z".to_string(),
+        components: vec![trainer_component(
+            "model",
+            ArtifactKind::AdapterCheckpoint,
+            ArtifactFormat::Safetensors,
+            None,
+            None,
+            8_192,
+        )],
+    })
+    .expect_err("same-tier flow should fail");
+    assert_eq!(tier_error, ModelIoError::InvalidTierFlow);
+
+    let duplicate_error = materialize_checkpoint(&CheckpointMaterializationRequest {
+        checkpoint: checkpoint_record(),
+        created_by_device_id: "device-1".to_string(),
+        role: RoleKind::Learner,
+        source_tier: ArtifactTier::Hot,
+        target_tier: ArtifactTier::Warm,
+        chunk_size_bytes: 4_096,
+        resumable: true,
+        retention_class: RetentionClass::Job,
+        keep_hot_until: Some("2026-07-03T00:00:00Z".to_string()),
+        keep_warm_until: Some("2026-07-10T00:00:00Z".to_string()),
+        delete_after: "2026-08-01T00:00:00Z".to_string(),
+        components: vec![
+            trainer_component(
+                "model",
+                ArtifactKind::AdapterCheckpoint,
+                ArtifactFormat::Safetensors,
+                None,
+                None,
+                8_192,
+            ),
+            trainer_component(
+                "model",
+                ArtifactKind::OptimizerStateShard,
+                ArtifactFormat::Npz,
+                Some(RoleKind::Learner),
+                Some("rank-0".to_string()),
+                4_096,
+            ),
+        ],
+    })
+    .expect_err("duplicate component id should fail");
+    assert!(matches!(
+        duplicate_error,
+        ModelIoError::DuplicateComponentId { .. }
+    ));
 }
 
 #[test]
@@ -262,6 +382,50 @@ fn hugging_face_publication_requires_adapter_when_requested() {
     .expect_err("adapter publication should require adapter metadata");
 
     assert_eq!(error, ModelIoError::MissingAdapterVersion);
+}
+
+#[test]
+fn hugging_face_publication_rejects_invalid_repo_ref() {
+    let error = plan_hugging_face_publication(&HuggingFacePublicationRequest {
+        repo: HuggingFaceRepoRef {
+            repo_id: "invalid".to_string(),
+            revision: "main".to_string(),
+        },
+        model_version: model_version(),
+        checkpoint: checkpoint_record(),
+        checkpoint_manifest: materialize_checkpoint(&CheckpointMaterializationRequest {
+            checkpoint: checkpoint_record(),
+            created_by_device_id: "device-1".to_string(),
+            role: RoleKind::Learner,
+            source_tier: ArtifactTier::Hot,
+            target_tier: ArtifactTier::Warm,
+            chunk_size_bytes: 8_192,
+            resumable: true,
+            retention_class: RetentionClass::PublishedVersion,
+            keep_hot_until: None,
+            keep_warm_until: None,
+            delete_after: "2027-01-01T00:00:00Z".to_string(),
+            components: vec![trainer_component(
+                "tokenizer",
+                ArtifactKind::ReplayTraceBundle,
+                ArtifactFormat::Jsonl,
+                None,
+                None,
+                2_048,
+            )],
+        })
+        .expect("materialization")
+        .manifest,
+        adapter_version: None,
+        export_precision: "bf16".to_string(),
+        export_quantization: None,
+        include_tokenizer: true,
+        include_adapter: false,
+        created_at: "2026-07-02T11:00:00Z".to_string(),
+    })
+    .expect_err("invalid repo should fail");
+
+    assert_eq!(error, ModelIoError::InvalidRepoRef);
 }
 
 fn model_version() -> ModelVersion {

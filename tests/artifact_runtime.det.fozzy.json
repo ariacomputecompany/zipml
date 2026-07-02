@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "name": "artifact-runtime-deterministic",
+  "steps": [
+    { "type": "trace_event", "name": "artifact-runtime" },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "artifact",
+        "--",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "artifact",
+        "--",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup",
+        "crates/artifact/src/model_io.rs",
+        "crates/artifact/src/runtime.rs"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "rg",
+      "args": [
+        "--line-number",
+        "validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup",
+        "crates/artifact/src/model_io.rs",
+        "crates/artifact/src/runtime.rs"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

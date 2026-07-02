@@ -69,6 +69,8 @@ fozzy doctor --deep --scenario tests/cli_operator.det.fozzy.json --runs 5 --seed
 fozzy test tests/cli_operator.det.fozzy.json --det --strict-verify --seed 17 --host-backends --json
 fozzy doctor --deep --scenario tests/sft_runtime.pass.fozzy.json --runs 5 --seed 18 --strict --host-backends --json
 fozzy test tests/sft_runtime.pass.fozzy.json --det --strict-verify --seed 18 --host-backends --json
+fozzy doctor --deep --scenario tests/artifact_runtime.det.fozzy.json --runs 5 --seed 23 --strict --json
+fozzy test tests/artifact_runtime.det.fozzy.json --det --strict-verify --seed 23 --json
 fozzy doctor --deep --scenario tests/rl_contracts.det.fozzy.json --runs 5 --seed 9 --strict --json
 fozzy test tests/rl_contracts.det.fozzy.json --det --strict-verify --seed 9 --json
 ```
@@ -104,6 +106,10 @@ fozzy replay artifacts/fozzy/cli-operator.trace.fozzy --json
 fozzy run tests/host_runtime.pass.fozzy.json --det --record artifacts/fozzy/host.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/host.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/host.trace.fozzy --json
+fozzy run tests/artifact_runtime.det.fozzy.json --det --record artifacts/fozzy/artifact-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
+fozzy trace verify artifacts/fozzy/artifact-runtime.trace.fozzy --strict --json
+fozzy replay artifacts/fozzy/artifact-runtime.trace.fozzy --json
+fozzy ci artifacts/fozzy/artifact-runtime.trace.fozzy --json
 fozzy run tests/sft_runtime.pass.fozzy.json --det --record artifacts/fozzy/sft-runtime.trace.fozzy --proc-backend host --fs-backend host --http-backend host --json
 fozzy trace verify artifacts/fozzy/sft-runtime.trace.fozzy --strict --json
 fozzy replay artifacts/fozzy/sft-runtime.trace.fozzy --json
