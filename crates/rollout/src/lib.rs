@@ -9,12 +9,13 @@ use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, DistributedRolloutWeightRefitOutcome,
     FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode, RewardAttachment, RoleKind,
-    RolloutEngineMemoryRegionStatus, RolloutEngineStatus, RolloutMemoryRegion, RolloutPrompt,
-    RolloutRecoveryPoint, RolloutRefitStepKind, RolloutRefitStepPublication,
-    RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry, RolloutTraceEnvelope,
-    RolloutWeightRefitMethod, RolloutWeightRefitOutcome, RolloutWeightRefitRequest,
-    RolloutWeightRefitSource, RuntimeSecuritySnapshot, SecuredResourceKind,
-    SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment, WorkloadKind,
+    RolloutEngineMemoryRegionStatus, RolloutEngineStatus, RolloutMemoryRegion,
+    RolloutParityMeasurement, RolloutPrompt, RolloutRecoveryPoint, RolloutRefitStepKind,
+    RolloutRefitStepPublication, RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry,
+    RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
+    RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot,
+    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment,
+    WorkloadKind,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,6 +109,16 @@ pub enum RolloutError {
     },
     DistributedRefitRequiresMultipleActors {
         refit_id: String,
+    },
+    MissingParityMeasurement {
+        rollout_shard_id: String,
+        prompt_id: String,
+    },
+    ParityDriftExceeded {
+        actor_device_id: String,
+        prompt_id: String,
+        observed_logprob_drift_micros: u64,
+        max_logprob_drift_micros: u64,
     },
 }
 
@@ -259,6 +270,27 @@ impl fmt::Display for RolloutError {
                 "distributed refit {} requires multiple actors",
                 refit_id
             ),
+            Self::MissingParityMeasurement {
+                rollout_shard_id,
+                prompt_id,
+            } => write!(
+                f,
+                "rollout shard {} missing parity measurement for prompt {}",
+                rollout_shard_id, prompt_id
+            ),
+            Self::ParityDriftExceeded {
+                actor_device_id,
+                prompt_id,
+                observed_logprob_drift_micros,
+                max_logprob_drift_micros,
+            } => write!(
+                f,
+                "actor {} observed parity drift {} micros for prompt {} above {}",
+                actor_device_id,
+                observed_logprob_drift_micros,
+                prompt_id,
+                max_logprob_drift_micros
+            ),
         }
     }
 }
@@ -314,6 +346,14 @@ pub trait VerifierClient {
         shard: &RolloutShardSpec,
         prompts: &[RolloutPrompt],
     ) -> Result<(Vec<VerifierResult>, u64), RolloutError>;
+}
+
+pub trait ParityProbeClient {
+    fn measure_batch(
+        &self,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<RolloutParityMeasurement>, u64), RolloutError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -438,6 +478,7 @@ impl ActorRuntime {
         shard: &RolloutShardSpec,
         reward_model: Option<&dyn RewardModelClient>,
         verifier: Option<&dyn VerifierClient>,
+        parity_probe: Option<&dyn ParityProbeClient>,
         recovery_point: Option<&RolloutRecoveryPoint>,
         batch_policy: &BatchExecutionPolicy,
     ) -> Result<RolloutExecutionOutcome, RolloutError> {
@@ -451,6 +492,7 @@ impl ActorRuntime {
             shard,
             reward_model,
             verifier,
+            parity_probe,
             recovery_point,
             batch_policy,
             &ExecutionControl {
@@ -464,6 +506,7 @@ impl ActorRuntime {
         shard: &RolloutShardSpec,
         reward_model: Option<&dyn RewardModelClient>,
         verifier: Option<&dyn VerifierClient>,
+        parity_probe: Option<&dyn ParityProbeClient>,
         batch_policy: &BatchExecutionPolicy,
     ) -> Result<RolloutExecutionOutcome, RolloutError> {
         if !shard.engine_control.continue_generation_supported {
@@ -483,6 +526,7 @@ impl ActorRuntime {
             shard,
             reward_model,
             verifier,
+            parity_probe,
             Some(&recovery_point),
             batch_policy,
             &ExecutionControl { max_batches: None },
@@ -795,6 +839,7 @@ impl ActorRuntime {
         shard: &RolloutShardSpec,
         reward_model: Option<&dyn RewardModelClient>,
         verifier: Option<&dyn VerifierClient>,
+        parity_probe: Option<&dyn ParityProbeClient>,
         recovery_point: Option<&RolloutRecoveryPoint>,
         batch_policy: &BatchExecutionPolicy,
         execution_control: &ExecutionControl,
@@ -827,7 +872,10 @@ impl ActorRuntime {
         let mut actor_compute_ms = 0_u64;
         let mut reward_latency_ms = 0_u64;
         let mut verifier_latency_ms = 0_u64;
+        let mut parity_check_latency_ms = 0_u64;
         let mut slow_verifier_batches = 0_u32;
+        let mut parity_drift_rejections = 0_u32;
+        let mut max_observed_logprob_drift_micros = 0_u64;
         let mut samples = recovery_point
             .map(|point| point.completed_samples.clone())
             .unwrap_or_default();
@@ -837,7 +885,9 @@ impl ActorRuntime {
         let recycled_trajectories = recovery_point
             .map(|point| point.recycled_sample_count as u32)
             .unwrap_or(0);
+        let mut recycled_trajectories = recycled_trajectories;
         let resumed_requests = u32::from(recovery_point.is_some());
+        let mut parity_recycled_prompts = Vec::new();
 
         let max_batches = execution_control.max_batches.unwrap_or(usize::MAX);
 
@@ -888,7 +938,77 @@ impl ActorRuntime {
                 self.lifecycle_state = ActorLifecycleState::ExecutingRollout;
             }
 
+            let parity_measurements = if let Some(parity_probe) = parity_probe {
+                let (measurements, latency_ms) = parity_probe.measure_batch(shard, &batch)?;
+                parity_check_latency_ms += latency_ms;
+                measurements
+            } else {
+                batch.iter()
+                    .map(|prompt| RolloutParityMeasurement {
+                        prompt_id: prompt.prompt_id.clone(),
+                        observed_logprob_drift_micros: 0,
+                    })
+                    .collect()
+            };
+            let parity_by_prompt: BTreeMap<_, _> = parity_measurements
+                .into_iter()
+                .map(|measurement| (measurement.prompt_id.clone(), measurement))
+                .collect();
+
             for prompt in batch {
+                let observed_logprob_drift_micros = parity_by_prompt
+                    .get(&prompt.prompt_id)
+                    .ok_or_else(|| RolloutError::MissingParityMeasurement {
+                        rollout_shard_id: shard.rollout_shard_id.clone(),
+                        prompt_id: prompt.prompt_id.clone(),
+                    })?
+                    .observed_logprob_drift_micros;
+                max_observed_logprob_drift_micros = max_observed_logprob_drift_micros
+                    .max(observed_logprob_drift_micros);
+                if observed_logprob_drift_micros > shard.parity_policy.max_logprob_drift_micros {
+                    match shard.parity_policy.mitigation {
+                        shared::RolloutParityMitigation::Reject
+                        | shared::RolloutParityMitigation::RequireDeterministicReplay => {
+                            self.lifecycle_state = ActorLifecycleState::Ready;
+                            self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+                            self.set_memory_region_resident(
+                                RolloutMemoryRegion::Activations,
+                                false,
+                            );
+                            return Err(RolloutError::ParityDriftExceeded {
+                                actor_device_id: self.config.actor_device_id.clone(),
+                                prompt_id: prompt.prompt_id.clone(),
+                                observed_logprob_drift_micros,
+                                max_logprob_drift_micros: shard
+                                    .parity_policy
+                                    .max_logprob_drift_micros,
+                            });
+                        }
+                        shared::RolloutParityMitigation::TruncatedImportanceSampling
+                        | shared::RolloutParityMitigation::MaskedImportanceSampling => {
+                            parity_drift_rejections += 1;
+                            if shard.long_tail.recycle_partial_rollouts {
+                                recycled_trajectories += 1;
+                                parity_recycled_prompts.push(prompt.prompt_id.clone());
+                                continue;
+                            }
+                            self.lifecycle_state = ActorLifecycleState::Ready;
+                            self.set_memory_region_resident(RolloutMemoryRegion::KvCache, false);
+                            self.set_memory_region_resident(
+                                RolloutMemoryRegion::Activations,
+                                false,
+                            );
+                            return Err(RolloutError::ParityDriftExceeded {
+                                actor_device_id: self.config.actor_device_id.clone(),
+                                prompt_id: prompt.prompt_id.clone(),
+                                observed_logprob_drift_micros,
+                                max_logprob_drift_micros: shard
+                                    .parity_policy
+                                    .max_logprob_drift_micros,
+                            });
+                        }
+                    }
+                }
                 let reward = if reward_model.is_some() {
                     let result = reward_by_prompt
                         .get(&prompt.prompt_id)
@@ -938,13 +1058,15 @@ impl ActorRuntime {
                     reference_model_version_id: shard.reference_model_version_id.clone(),
                     reward,
                     verifier,
+                    observed_logprob_drift_micros: Some(observed_logprob_drift_micros),
                 });
                 completed_prompt_ids.push(prompt.prompt_id);
                 sample_count += 1;
             }
         }
 
-        let wall_time_ms = actor_compute_ms + reward_latency_ms + verifier_latency_ms;
+        let wall_time_ms =
+            actor_compute_ms + reward_latency_ms + verifier_latency_ms + parity_check_latency_ms;
         let telemetry = RolloutTelemetry {
             actor_device_id: self.config.actor_device_id.clone(),
             rollout_shard_id: shard.rollout_shard_id.clone(),
@@ -960,18 +1082,24 @@ impl ActorRuntime {
             stale_policy_events: 0,
             version_skew_events: 0,
             slow_verifier_batches,
+            parity_drift_rejections,
             paused_requests: u32::from((batch_count as usize) >= max_batches && !prompts.is_empty()),
             resumed_requests,
             recycled_trajectories,
             route_instability_events: 0,
             refit_propagation_lag_ms: 0,
+            max_observed_logprob_drift_micros,
         };
+
+        let mut pending_prompt_ids: Vec<String> =
+            prompts.iter().map(|prompt| prompt.prompt_id.clone()).collect();
+        pending_prompt_ids.extend(parity_recycled_prompts);
 
         let recovery_point = RolloutRecoveryPoint {
             rollout_shard_id: shard.rollout_shard_id.clone(),
             policy_sequence: shard.policy.policy_sequence,
             completed_prompt_ids,
-            pending_prompt_ids: prompts.iter().map(|prompt| prompt.prompt_id.clone()).collect(),
+            pending_prompt_ids,
             completed_samples: samples.clone(),
             emitted_sample_count: u64::from(sample_count),
             paused_sample_count: prompts.len() as u64,
@@ -1236,6 +1364,7 @@ impl DistributedRolloutCoordinator {
         assignments: &[ActorAssignment<'_>],
         reward_model: Option<&dyn RewardModelClient>,
         verifier: Option<&dyn VerifierClient>,
+        parity_probe: Option<&dyn ParityProbeClient>,
         batch_policy: &BatchExecutionPolicy,
     ) -> Result<CoordinatorTelemetry, RolloutError> {
         let mut total_samples = 0_u64;
@@ -1257,6 +1386,7 @@ impl DistributedRolloutCoordinator {
                 assignment.shard,
                 reward_model,
                 verifier,
+                parity_probe,
                 assignment.recovery_point,
                 batch_policy,
                 &ExecutionControl { max_batches: None },
@@ -1314,6 +1444,7 @@ impl DistributedRolloutCoordinator {
         assignment: FailoverAssignment<'_>,
         reward_model: Option<&dyn RewardModelClient>,
         verifier: Option<&dyn VerifierClient>,
+        parity_probe: Option<&dyn ParityProbeClient>,
         batch_policy: &BatchExecutionPolicy,
     ) -> Result<RolloutExecutionOutcome, RolloutError> {
         match assignment.decision.role {
@@ -1368,6 +1499,7 @@ impl DistributedRolloutCoordinator {
                 &resumed_shard,
                 reward_model,
                 verifier,
+                parity_probe,
                 Some(assignment.recovery_point),
                 batch_policy,
                 &ExecutionControl { max_batches: None },
@@ -1543,11 +1675,13 @@ fn skew_rollout_telemetry(
         stale_policy_events,
         version_skew_events,
         slow_verifier_batches: 0,
+        parity_drift_rejections: 0,
         paused_requests: 0,
         resumed_requests: 0,
         recycled_trajectories: 0,
         route_instability_events: 0,
         refit_propagation_lag_ms: 0,
+        max_observed_logprob_drift_micros: 0,
     }
 }
 

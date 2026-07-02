@@ -1,8 +1,8 @@
 use rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
-    RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
-    VerifierClient, VerifierResult,
+    ParityProbeClient, RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity,
+    RolloutRuntimeSecurity, VerifierClient, VerifierResult,
 };
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
@@ -11,8 +11,8 @@ use shared::{
     PolicyPublication, RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState,
     RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTimelineEvent,
     RegroupStrategy, ResumeMode, ResumePlan, RoleKind, RolePermissionPolicyRecord,
-    RolloutLongTailPolicy, RolloutMemoryRegion, RolloutParityPolicy, RolloutPrompt,
-    RolloutRefitStepKind, RolloutRoutingProvenance, RolloutShardSpec,
+    RolloutLongTailPolicy, RolloutMemoryRegion, RolloutParityMeasurement, RolloutParityPolicy,
+    RolloutPrompt, RolloutRefitStepKind, RolloutRoutingProvenance, RolloutShardSpec,
     RolloutWeightRefitMethod, RolloutWeightRefitPolicy, RolloutWeightRefitRequest,
     RolloutWeightRefitSource, RuntimeSecuritySnapshot, StaleWorkAction,
     StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
@@ -45,6 +45,29 @@ impl RewardModelClient for FixedRewardModel {
 struct FixedVerifier {
     latency_ms: u64,
     verdict: &'static str,
+}
+
+struct FixedParityProbe {
+    drift_micros: u64,
+}
+
+impl ParityProbeClient for FixedParityProbe {
+    fn measure_batch(
+        &self,
+        _shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<RolloutParityMeasurement>, u64), RolloutError> {
+        Ok((
+            prompts
+                .iter()
+                .map(|prompt| RolloutParityMeasurement {
+                    prompt_id: prompt.prompt_id.clone(),
+                    observed_logprob_drift_micros: self.drift_micros,
+                })
+                .collect(),
+            7,
+        ))
+    }
 }
 
 impl VerifierClient for FixedVerifier {
@@ -198,6 +221,7 @@ fn rollout_throughput_batches_across_actors() {
             ],
             Some(&reward),
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 3,
                 slow_verifier_threshold_ms: 100,
@@ -259,6 +283,7 @@ fn rollout_coordinator_scales_large_fanout_throughput() {
             &assignments,
             Some(&reward),
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 4,
                 slow_verifier_threshold_ms: 100,
@@ -314,6 +339,7 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
             Some(&reward),
             None,
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -336,6 +362,7 @@ fn actor_loss_recovery_continues_unfinished_rollout() {
         .execute_shard(
             &recovered_shard,
             Some(&reward),
+            None,
             None,
             Some(&interrupted.recovery_point),
             &BatchExecutionPolicy {
@@ -376,6 +403,7 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
         .pause_generation(
             &shard,
             Some(&reward),
+            None,
             None,
             None,
             &BatchExecutionPolicy {
@@ -426,6 +454,7 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
             &shard,
             Some(&reward),
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -453,6 +482,7 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
         actor.continue_generation(
             &shard,
             Some(&reward),
+            None,
             None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
@@ -487,6 +517,7 @@ fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
             Some(&reward),
             None,
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -518,6 +549,112 @@ fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
     assert_eq!(status.refit_method, Some(RolloutWeightRefitMethod::FromTensor));
     assert_eq!(status.refit_propagation_lag_ms, Some(9));
     assert!(!status.refit_in_progress);
+}
+
+#[test]
+fn parity_drift_rejects_rollout_when_policy_requires_strict_match() {
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-parity-reject".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-parity-reject"),
+        runtime_security("actor-parity-reject"),
+    );
+    actor.activate_policy(publication(41));
+    let mut shard = rollout_shard("actor-parity-reject", 2, 41);
+    shard.parity_policy.max_logprob_drift_micros = 10;
+
+    let error = actor
+        .execute_shard(
+            &shard,
+            None,
+            None,
+            Some(&FixedParityProbe { drift_micros: 25 }),
+            None,
+            &BatchExecutionPolicy::default(),
+            &ExecutionControl { max_batches: None },
+        )
+        .expect_err("strict parity drift should fail");
+
+    assert!(matches!(error, RolloutError::ParityDriftExceeded { .. }));
+}
+
+#[test]
+fn parity_drift_recycles_prompts_when_policy_allows_mitigation() {
+    let mut actor = ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-parity-recycle".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-parity-recycle"),
+        runtime_security("actor-parity-recycle"),
+    );
+    actor.activate_policy(publication(42));
+    let mut shard = rollout_shard("actor-parity-recycle", 3, 42);
+    shard.parity_policy.max_logprob_drift_micros = 10;
+    shard.parity_policy.mitigation = shared::RolloutParityMitigation::MaskedImportanceSampling;
+
+    let outcome = actor
+        .execute_shard(
+            &shard,
+            None,
+            None,
+            Some(&FixedParityProbe { drift_micros: 25 }),
+            None,
+            &BatchExecutionPolicy::default(),
+            &ExecutionControl { max_batches: None },
+        )
+        .expect("mitigated parity drift should recycle");
+
+    assert_eq!(
+        outcome.disposition,
+        ExecutionDisposition::InterruptedForRecovery
+    );
+    assert_eq!(outcome.telemetry.parity_drift_rejections, 3);
+    assert_eq!(outcome.telemetry.recycled_trajectories, 3);
+    assert_eq!(outcome.telemetry.max_observed_logprob_drift_micros, 25);
+    assert_eq!(outcome.recovery_point.pending_prompt_ids.len(), 3);
+}
+
+#[test]
+fn distributed_rollout_pipeline_applies_parity_probe_across_assignments() {
+    let mut coordinator = DistributedRolloutCoordinator::new(vec![ActorRuntime::new(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-parity-coord".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_000,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-parity-coord"),
+        runtime_security("actor-parity-coord"),
+    )]);
+    coordinator.activate_policy_all(publication(43));
+    let mut shard = rollout_shard("actor-parity-coord", 2, 43);
+    shard.parity_policy.max_logprob_drift_micros = 10;
+    shard.parity_policy.mitigation = shared::RolloutParityMitigation::TruncatedImportanceSampling;
+
+    let telemetry = coordinator
+        .execute_assignments(
+            &[ActorAssignment {
+                actor_device_id: "actor-parity-coord",
+                shard: &shard,
+                recovery_point: None,
+            }],
+            None,
+            None,
+            Some(&FixedParityProbe { drift_micros: 25 }),
+            &BatchExecutionPolicy::default(),
+        )
+        .expect("coordinator parity probe should recycle");
+
+    assert_eq!(telemetry.total_samples, 0);
+    assert_eq!(telemetry.per_actor[0].parity_drift_rejections, 2);
+    assert_eq!(telemetry.per_actor[0].recycled_trajectories, 2);
 }
 
 #[test]
@@ -629,6 +766,7 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
             Some(&reward),
             None,
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -648,6 +786,7 @@ fn actor_failover_decision_reassigns_shard_through_coordinator() {
                 decision: &decision,
             },
             Some(&reward),
+            None,
             None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
@@ -715,6 +854,7 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
             Some(&reward),
             Some(&verifier),
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -735,6 +875,7 @@ fn verifier_failover_decision_resumes_without_reassigning_policy_state() {
             },
             Some(&reward),
             Some(&verifier),
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -773,6 +914,7 @@ fn verifier_slowness_is_visible_in_rollout_telemetry() {
             None,
             Some(&verifier),
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 250,
@@ -806,6 +948,7 @@ fn stale_policy_and_version_skew_are_rejected_explicitly() {
             None,
             None,
             None,
+            None,
             &BatchExecutionPolicy::default(),
             &ExecutionControl { max_batches: None },
         )
@@ -816,6 +959,7 @@ fn stale_policy_and_version_skew_are_rejected_explicitly() {
     let skew_error = actor
         .execute_shard(
             &skew,
+            None,
             None,
             None,
             None,
@@ -889,6 +1033,7 @@ fn coordinator_accounts_skew_events_without_aborting_healthy_assignments() {
             ],
             None,
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -943,6 +1088,7 @@ fn evaluation_only_actor_rejects_training_shards() {
             None,
             None,
             None,
+            None,
             &BatchExecutionPolicy::default(),
             &ExecutionControl { max_batches: None },
         )
@@ -969,6 +1115,7 @@ fn actor_runtime_rejects_shards_assigned_to_another_device() {
     let error = actor
         .execute_shard(
             &shard,
+            None,
             None,
             None,
             None,
@@ -1008,6 +1155,7 @@ fn rollout_runtime_rejects_replay_write_without_security_grant() {
     let error = actor
         .execute_shard(
             &rollout_shard("actor-a", 2, 21),
+            None,
             None,
             None,
             None,
@@ -1069,6 +1217,7 @@ fn rollout_failover_rejects_blocked_peer_recovery_path() {
             None,
             None,
             None,
+            None,
             &BatchExecutionPolicy {
                 max_batch_size: 2,
                 slow_verifier_threshold_ms: 100,
@@ -1086,6 +1235,7 @@ fn rollout_failover_rejects_blocked_peer_recovery_path() {
                 recovery_point: &interrupted.recovery_point,
                 decision: &actor_failover_decision("actor-a", "actor-b", "segment-1"),
             },
+            None,
             None,
             None,
             &BatchExecutionPolicy::default(),

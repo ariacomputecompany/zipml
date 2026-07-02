@@ -63,6 +63,7 @@ fn rollout_contracts_round_trip() {
             verdict: "pass".to_string(),
             latency_ms: 20,
         }),
+        observed_logprob_drift_micros: Some(0),
     };
     let trace = RolloutTraceEnvelope {
         replay_trace_id: "trace-1".to_string(),
@@ -117,11 +118,13 @@ fn rollout_contracts_round_trip() {
         stale_policy_events: 0,
         version_skew_events: 0,
         slow_verifier_batches: 0,
+        parity_drift_rejections: 0,
         paused_requests: 0,
         resumed_requests: 0,
         recycled_trajectories: 0,
         route_instability_events: 0,
         refit_propagation_lag_ms: 0,
+        max_observed_logprob_drift_micros: 0,
     };
 
     let encoded = serde_json::to_value((

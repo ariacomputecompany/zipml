@@ -267,6 +267,12 @@ pub struct RolloutPrompt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutParityMeasurement {
+    pub prompt_id: String,
+    pub observed_logprob_drift_micros: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutShardSpec {
     pub rollout_shard_id: String,
     pub job_id: String,
@@ -324,6 +330,8 @@ pub struct RolloutSampleTrace {
     pub reward: Option<RewardAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<VerifierAttachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_logprob_drift_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,9 +401,11 @@ pub struct RolloutTelemetry {
     pub stale_policy_events: u32,
     pub version_skew_events: u32,
     pub slow_verifier_batches: u32,
+    pub parity_drift_rejections: u32,
     pub paused_requests: u32,
     pub resumed_requests: u32,
     pub recycled_trajectories: u32,
     pub route_instability_events: u32,
     pub refit_propagation_lag_ms: u64,
+    pub max_observed_logprob_drift_micros: u64,
 }
