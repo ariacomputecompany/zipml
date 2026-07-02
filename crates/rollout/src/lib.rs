@@ -1,8 +1,12 @@
 use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, DistributedRolloutWeightRefitOutcome,
@@ -12,8 +16,10 @@ use shared::{
     RolloutRefitStepPublication, RolloutRoutingProvenance, RolloutSampleTrace, RolloutShardSpec,
     RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
     RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot,
-    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, VerifierAttachment,
-    WorkloadKind,
+    SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainerWorkerKind,
+    TrainerWorkerPayload, TrainerWorkerProtocol, TrainerWorkerRequestPayload,
+    TrainerWorkerRpcMethod, TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    TrainerWorkerStartPayload, VerifierAttachment, WorkloadKind,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -126,6 +132,7 @@ pub enum RolloutError {
         observed_logprob_drift_micros: u64,
         max_logprob_drift_micros: u64,
     },
+    Backend(String),
 }
 
 impl fmt::Display for RolloutError {
@@ -305,6 +312,7 @@ impl fmt::Display for RolloutError {
                 "actor {} observed parity drift {} micros for prompt {} above {}",
                 actor_device_id, observed_logprob_drift_micros, prompt_id, max_logprob_drift_micros
             ),
+            Self::Backend(message) => f.write_str(message),
         }
     }
 }
@@ -346,13 +354,13 @@ pub struct VerifierResult {
     pub verdict: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendRewardResult {
     pub prompt_id: String,
     pub score_micros: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendVerifierResult {
     pub prompt_id: String,
     pub verdict: String,
@@ -382,14 +390,14 @@ pub trait ParityProbeClient {
     ) -> Result<(Vec<RolloutParityMeasurement>, u64), RolloutError>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenerationBackendBinding {
     pub binding_id: String,
     pub tokenizer_id: String,
     pub runtime_family: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeneratedPrompt {
     pub prompt_id: String,
     pub completion_text: String,
@@ -399,13 +407,13 @@ pub struct GeneratedPrompt {
     pub route_instability_event: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeneratedBatch {
     pub prompts: Vec<GeneratedPrompt>,
     pub actor_compute_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeightRefreshResult {
     pub backend_version: String,
     pub refreshed_weight_label: String,
@@ -648,6 +656,460 @@ impl RolloutGenerationBackend for NativeRolloutBackend {
             .collect();
         Ok((results, 11))
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PytorchRolloutAssets {
+    pub framework: String,
+}
+
+impl Default for PytorchRolloutAssets {
+    fn default() -> Self {
+        Self {
+            framework: "pytorch".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PytorchRolloutConfig {
+    pub artifact_root: PathBuf,
+}
+
+impl Default for PytorchRolloutConfig {
+    fn default() -> Self {
+        Self {
+            artifact_root: std::env::temp_dir().join("zipml-pytorch-rollout"),
+        }
+    }
+}
+
+impl PytorchRolloutConfig {
+    pub fn validate(self) -> Result<Self, RolloutError> {
+        fs::create_dir_all(self.artifact_root.join("sessions")).map_err(|error| {
+            RolloutError::Backend(format!("failed to prepare rollout artifacts: {error}"))
+        })?;
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainerWorkerControlPlane {
+    pub requests_dir: PathBuf,
+    pub responses_dir: PathBuf,
+    pub timeout: Duration,
+    pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
+}
+
+impl TrainerWorkerControlPlane {
+    pub fn new(
+        requests_dir: PathBuf,
+        responses_dir: PathBuf,
+        timeout: Duration,
+        protocol: TrainerWorkerProtocol,
+        runtime_generation: impl Into<String>,
+    ) -> Self {
+        Self {
+            requests_dir,
+            responses_dir,
+            timeout,
+            protocol,
+            runtime_generation: runtime_generation.into(),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, RolloutError> {
+        Ok(Self {
+            requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
+            responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
+            timeout: Duration::from_secs(5),
+            protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation: env_required("ZIPML_RUNTIME_GENERATION")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutBackendStartRequest {
+    pub identity: RolloutRuntimeIdentity,
+    pub config: ActorRuntimeConfig,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutPolicyActivationRequest {
+    pub publication: PolicyPublication,
+    pub routing: RolloutRoutingProvenance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutBatchRequest {
+    pub shard: RolloutShardSpec,
+    pub prompts: Vec<RolloutPrompt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutRewardBatchResponse {
+    pub results: Vec<BackendRewardResult>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutVerifyBatchResponse {
+    pub results: Vec<BackendVerifierResult>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerGeneratedBatch {
+    pub prompts: Vec<GeneratedPrompt>,
+    pub actor_compute_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PytorchRolloutBackend {
+    assets: PytorchRolloutAssets,
+    config: PytorchRolloutConfig,
+    control_plane: TrainerWorkerControlPlane,
+    session_id: Option<String>,
+    active_weight_version_label: Option<String>,
+}
+
+impl PytorchRolloutBackend {
+    pub fn new(
+        assets: PytorchRolloutAssets,
+        config: PytorchRolloutConfig,
+        control_plane: TrainerWorkerControlPlane,
+    ) -> Result<Self, RolloutError> {
+        let config = config.validate()?;
+        fs::create_dir_all(&control_plane.requests_dir).map_err(io_error)?;
+        fs::create_dir_all(&control_plane.responses_dir).map_err(io_error)?;
+        Ok(Self {
+            assets,
+            config,
+            control_plane,
+            session_id: None,
+            active_weight_version_label: None,
+        })
+    }
+
+    pub fn from_env(
+        assets: PytorchRolloutAssets,
+        config: PytorchRolloutConfig,
+    ) -> Result<Self, RolloutError> {
+        Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
+    }
+
+    fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: TrainerWorkerRpcMethod,
+        session_id: Option<&str>,
+        payload: &T,
+    ) -> Result<R, RolloutError> {
+        let request_id = next_request_id();
+        let request_path = self
+            .control_plane
+            .requests_dir
+            .join(format!("{request_id}.json"));
+        let response_path = self
+            .control_plane
+            .responses_dir
+            .join(format!("{request_id}.json"));
+        if response_path.exists() {
+            fs::remove_file(&response_path).map_err(io_error)?;
+        }
+        let request = TrainerWorkerRpcRequest {
+            request_id: request_id.clone(),
+            protocol: self.control_plane.protocol,
+            runtime_generation: self.control_plane.runtime_generation.clone(),
+            session_id: session_id.map(ToOwned::to_owned),
+            method,
+            payload: serde_json::to_value(payload).map_err(json_error)?,
+        };
+        fs::write(
+            &request_path,
+            serde_json::to_vec_pretty(&request).map_err(json_error)?,
+        )
+        .map_err(io_error)?;
+
+        let deadline = std::time::Instant::now() + self.control_plane.timeout;
+        while std::time::Instant::now() < deadline {
+            if response_path.exists() {
+                let response_body = fs::read_to_string(&response_path).map_err(io_error)?;
+                cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
+                let response: TrainerWorkerRpcResponse =
+                    serde_json::from_str(&response_body).map_err(json_error)?;
+                if response.protocol != self.control_plane.protocol {
+                    return Err(RolloutError::Backend(format!(
+                        "trainer worker protocol mismatch: expected {:?}, got {:?}",
+                        self.control_plane.protocol, response.protocol
+                    )));
+                }
+                if response.runtime_generation != self.control_plane.runtime_generation {
+                    return Err(RolloutError::Backend(format!(
+                        "trainer worker runtime generation mismatch: expected {}, got {}",
+                        self.control_plane.runtime_generation, response.runtime_generation
+                    )));
+                }
+                if response.worker_version.trim().is_empty() {
+                    return Err(RolloutError::Backend(
+                        "trainer worker response missing worker_version".to_string(),
+                    ));
+                }
+                if !response.success {
+                    let message = response
+                        .error
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "trainer worker request failed".to_string());
+                    return Err(RolloutError::Backend(message));
+                }
+                let payload = response.payload.ok_or_else(|| {
+                    RolloutError::Backend("trainer worker response payload missing".to_string())
+                })?;
+                return serde_json::from_value(payload).map_err(json_error);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
+        Err(RolloutError::Backend(format!(
+            "trainer worker request timed out after {:?}",
+            self.control_plane.timeout
+        )))
+    }
+
+    fn require_session_id(&self) -> Result<&str, RolloutError> {
+        self.session_id.as_deref().ok_or_else(|| {
+            RolloutError::Backend("rollout worker session has not been started".to_string())
+        })
+    }
+}
+
+impl RolloutGenerationBackend for PytorchRolloutBackend {
+    fn backend_name(&self) -> &'static str {
+        "pytorch_rollout"
+    }
+
+    fn backend_version(&self) -> &'static str {
+        "0.2.0"
+    }
+
+    fn bind_runtime(
+        &mut self,
+        identity: &RolloutRuntimeIdentity,
+        config: &ActorRuntimeConfig,
+    ) -> GenerationBackendBinding {
+        let response: Value = self
+            .rpc(
+                TrainerWorkerRpcMethod::StartSession,
+                None,
+                &TrainerWorkerPayload::new(
+                    TrainerWorkerKind::Rollout,
+                    TrainerWorkerStartPayload {
+                        request: RolloutBackendStartRequest {
+                            identity: identity.clone(),
+                            config: config.clone(),
+                            started_at: now_rfc3339(),
+                        },
+                        assets: self.assets.clone(),
+                        config: self.config.clone(),
+                    },
+                ),
+            )
+            .expect("rollout worker start_session should succeed");
+        let session_id = response
+            .get("session_id")
+            .and_then(Value::as_str)
+            .expect("rollout worker session_id should be present")
+            .to_string();
+        let binding = response
+            .get("binding")
+            .cloned()
+            .expect("rollout worker binding should be present");
+        let binding: GenerationBackendBinding =
+            serde_json::from_value(binding).expect("rollout worker binding should decode");
+        self.session_id = Some(session_id);
+        binding
+    }
+
+    fn activate_policy(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        publication: &PolicyPublication,
+        routing: &RolloutRoutingProvenance,
+    ) {
+        let _: Value = self
+            .rpc(
+                TrainerWorkerRpcMethod::ActivateRolloutPolicy,
+                Some(
+                    self.require_session_id()
+                        .expect("rollout worker session must be active"),
+                ),
+                &TrainerWorkerPayload::new(
+                    TrainerWorkerKind::Rollout,
+                    RolloutPolicyActivationRequest {
+                        publication: publication.clone(),
+                        routing: routing.clone(),
+                    },
+                ),
+            )
+            .expect("rollout worker activate_policy should succeed");
+        self.active_weight_version_label = publication.weight_version_label.clone();
+    }
+
+    fn refresh_weights(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        request: &RolloutWeightRefitRequest,
+    ) -> WeightRefreshResult {
+        let result: WeightRefreshResult = self
+            .rpc(
+                TrainerWorkerRpcMethod::RefreshRolloutWeights,
+                Some(
+                    self.require_session_id()
+                        .expect("rollout worker session must be active"),
+                ),
+                &TrainerWorkerPayload::new(
+                    TrainerWorkerKind::Rollout,
+                    TrainerWorkerRequestPayload {
+                        request: request.clone(),
+                    },
+                ),
+            )
+            .expect("rollout worker refresh_weights should succeed");
+        self.active_weight_version_label = Some(result.refreshed_weight_label.clone());
+        result
+    }
+
+    fn plan_batch_size(
+        &self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+        batch_policy: &BatchExecutionPolicy,
+    ) -> usize {
+        match shard.routing_provenance.expert_count {
+            Some(expert_count) if expert_count > 1 => {
+                let routing_width = expert_count as usize;
+                let target = if prompts.len() >= routing_width * 2 {
+                    batch_policy.max_batch_size.min(routing_width * 2)
+                } else {
+                    prompts.len().min(batch_policy.max_batch_size)
+                };
+                target.max(1)
+            }
+            _ => prompts.len().min(batch_policy.max_batch_size).max(1),
+        }
+    }
+
+    fn generate_batch(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<GeneratedBatch, RolloutError> {
+        let response: WorkerGeneratedBatch = self.rpc(
+            TrainerWorkerRpcMethod::GenerateRolloutBatch,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                RolloutBatchRequest {
+                    shard: shard.clone(),
+                    prompts: prompts.to_vec(),
+                },
+            ),
+        )?;
+        Ok(GeneratedBatch {
+            prompts: response.prompts,
+            actor_compute_ms: response.actor_compute_ms,
+        })
+    }
+
+    fn score_reward_batch(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendRewardResult>, u64), RolloutError> {
+        let response: RolloutRewardBatchResponse = self.rpc(
+            TrainerWorkerRpcMethod::ScoreRolloutRewards,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                RolloutBatchRequest {
+                    shard: shard.clone(),
+                    prompts: prompts.to_vec(),
+                },
+            ),
+        )?;
+        Ok((response.results, response.latency_ms))
+    }
+
+    fn verify_batch(
+        &mut self,
+        _binding: &GenerationBackendBinding,
+        shard: &RolloutShardSpec,
+        prompts: &[RolloutPrompt],
+    ) -> Result<(Vec<BackendVerifierResult>, u64), RolloutError> {
+        let response: RolloutVerifyBatchResponse = self.rpc(
+            TrainerWorkerRpcMethod::VerifyRolloutBatch,
+            Some(self.require_session_id()?),
+            &TrainerWorkerPayload::new(
+                TrainerWorkerKind::Rollout,
+                RolloutBatchRequest {
+                    shard: shard.clone(),
+                    prompts: prompts.to_vec(),
+                },
+            ),
+        )?;
+        Ok((response.results, response.latency_ms))
+    }
+}
+
+fn cleanup_rpc_transport_files(request_path: &Path, response_path: &Path) -> std::io::Result<()> {
+    remove_file_if_exists(request_path)?;
+    remove_file_if_exists(response_path)?;
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn io_error(error: std::io::Error) -> RolloutError {
+    RolloutError::Backend(error.to_string())
+}
+
+fn json_error(error: serde_json::Error) -> RolloutError {
+    RolloutError::Backend(error.to_string())
+}
+
+fn env_required(name: &str) -> Result<String, RolloutError> {
+    std::env::var(name)
+        .map_err(|_| RolloutError::Backend(format!("missing required environment variable {name}")))
+        .map(|value| value.trim().to_string())
+        .and_then(|value| {
+            if value.is_empty() {
+                Err(RolloutError::Backend(format!(
+                    "missing required environment variable {name}"
+                )))
+            } else {
+                Ok(value)
+            }
+        })
+}
+
+fn next_request_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("rollout-rpc-{nanos}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

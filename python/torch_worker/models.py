@@ -10,7 +10,7 @@ from .common import optional_env, required_env
 
 JsonDict: TypeAlias = dict[str, Any]
 TensorizeFn: TypeAlias = Callable[[Any], Any]
-TrainerWorkerKind: TypeAlias = Literal["sft", "preference", "rl"]
+TrainerWorkerKind: TypeAlias = Literal["sft", "preference", "rl", "rollout"]
 
 
 def _empty_json_dict() -> JsonDict:
@@ -26,6 +26,10 @@ def _empty_checkpoint_registry() -> dict[str, JsonDict]:
 
 
 def _empty_string_list() -> list[str]:
+    return []
+
+
+def _empty_json_dict_list() -> list[JsonDict]:
     return []
 
 
@@ -194,7 +198,7 @@ class TrainerWorkerEnvelope:
     @classmethod
     def from_json(cls, payload: JsonDict) -> TrainerWorkerEnvelope:
         trainer_kind = str(payload.get("trainer_kind") or "").strip()
-        if trainer_kind not in {"sft", "preference", "rl"}:
+        if trainer_kind not in {"sft", "preference", "rl", "rollout"}:
             raise ValueError(f"unsupported trainer_kind {trainer_kind!r}")
         body = dict(payload)
         body.pop("trainer_kind", None)
@@ -370,6 +374,97 @@ class RlPublishPolicyPayload:
     @classmethod
     def from_json(cls, payload: JsonDict) -> RlPublishPolicyPayload:
         return cls(publication=dict(payload["publication"]))
+
+
+@dataclass(slots=True)
+class RolloutStartSessionPayload:
+    request: JsonDict
+    assets: JsonDict
+    config: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutStartSessionPayload:
+        return cls(
+            request=dict(payload["request"]),
+            assets=dict(payload["assets"]),
+            config=dict(payload["config"]),
+        )
+
+
+@dataclass(slots=True)
+class RolloutActivatePolicyPayload:
+    publication: JsonDict
+    routing: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutActivatePolicyPayload:
+        return cls(
+            publication=dict(payload["publication"]),
+            routing=dict(payload["routing"]),
+        )
+
+
+@dataclass(slots=True)
+class RolloutRefreshWeightsPayload:
+    request: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutRefreshWeightsPayload:
+        return cls(request=dict(payload["request"]))
+
+
+@dataclass(slots=True)
+class RolloutGenerateBatchPayload:
+    shard: JsonDict
+    prompts: list[JsonDict]
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutGenerateBatchPayload:
+        prompts = cast(list[JsonDict], payload.get("prompts") or [])
+        return cls(
+            shard=dict(payload["shard"]),
+            prompts=[dict(prompt) for prompt in prompts],
+        )
+
+
+@dataclass(slots=True)
+class RolloutRewardBatchPayload:
+    shard: JsonDict
+    prompts: list[JsonDict]
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutRewardBatchPayload:
+        prompts = cast(list[JsonDict], payload.get("prompts") or [])
+        return cls(
+            shard=dict(payload["shard"]),
+            prompts=[dict(prompt) for prompt in prompts],
+        )
+
+
+@dataclass(slots=True)
+class RolloutVerifyBatchPayload:
+    shard: JsonDict
+    prompts: list[JsonDict]
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutVerifyBatchPayload:
+        prompts = cast(list[JsonDict], payload.get("prompts") or [])
+        return cls(
+            shard=dict(payload["shard"]),
+            prompts=[dict(prompt) for prompt in prompts],
+        )
+
+
+@dataclass(slots=True)
+class RolloutSessionState:
+    session: WorkerSession
+    assets: JsonDict
+    config: JsonDict
+    binding: JsonDict
+    active_policy: JsonDict | None = None
+    active_routing: JsonDict = field(default_factory=_empty_json_dict)
+    active_weight_version_label: str | None = None
+    refresh_history: list[JsonDict] = field(default_factory=_empty_json_dict_list)
 
 
 @dataclass(slots=True)

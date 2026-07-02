@@ -22,6 +22,13 @@ from .models import (
     RlSessionState,
     RlStartSessionPayload,
     RlWriteCheckpointPayload,
+    RolloutActivatePolicyPayload,
+    RolloutGenerateBatchPayload,
+    RolloutRefreshWeightsPayload,
+    RolloutRewardBatchPayload,
+    RolloutSessionState,
+    RolloutStartSessionPayload,
+    RolloutVerifyBatchPayload,
     SftFinishOptimizerStepPayload,
     SftPublishExportPayload,
     SftRestoreCheckpointPayload,
@@ -40,6 +47,7 @@ from .models import (
 )
 from .preference import PreferenceBackend
 from .rl import RlBackend
+from .rollout import RolloutBackend
 from .sft import SftBackend
 from .torch_ops import cuda_available, torch_version
 
@@ -65,11 +73,13 @@ class TrainerWorkerRuntime:
         self.sft_sessions: dict[str, SftSessionState] = {}
         self.preference_sessions: dict[str, PreferenceSessionState] = {}
         self.rl_sessions: dict[str, RlSessionState] = {}
+        self.rollout_sessions: dict[str, RolloutSessionState] = {}
         self.should_exit = False
         self.bootstrap = TrainingAssignmentBootstrap.from_env()
         self.sft = SftBackend(self)
         self.preference = PreferenceBackend(self)
         self.rl = RlBackend(self)
+        self.rollout = RolloutBackend(self)
 
     def write_heartbeat(self) -> None:
         atomic_json_write(
@@ -243,7 +253,10 @@ class TrainerWorkerRuntime:
             return self._error(
                 request.request_id,
                 code="protocol_mismatch",
-                message=f"request protocol {request.protocol} does not match worker protocol {self.protocol}",
+                message=(
+                    f"request protocol {request.protocol} does not match worker protocol "
+                    f"{self.protocol}"
+                ),
                 retriable=False,
             )
         if request.runtime_generation != self.runtime_generation:
@@ -287,8 +300,13 @@ class TrainerWorkerRuntime:
         return {
             "health_check": self._health_request,
             "start_session": self._start_session,
+            "activate_rollout_policy": self._activate_rollout_policy,
             "restore_checkpoint": self._restore_checkpoint,
+            "refresh_rollout_weights": self._refresh_rollout_weights,
             "run_micro_batch": self._run_micro_batch,
+            "generate_rollout_batch": self._generate_rollout_batch,
+            "score_rollout_rewards": self._score_rollout_rewards,
+            "verify_rollout_batch": self._verify_rollout_batch,
             "run_preference_window": self._run_preference_window,
             "run_rl_update": self._run_rl_update,
             "finish_optimizer_step": self._finish_optimizer_step,
@@ -321,6 +339,12 @@ class TrainerWorkerRuntime:
                 return self.preference.start_session(
                     PreferenceStartSessionPayload.from_json(
                         trainer_payload.require_kind("preference")
+                    )
+                )
+            if trainer_payload.trainer_kind == "rollout":
+                return self.rollout.start_session(
+                    RolloutStartSessionPayload.from_json(
+                        trainer_payload.require_kind("rollout")
                     )
                 )
             return self.rl.start_session(
@@ -374,6 +398,41 @@ class TrainerWorkerRuntime:
             "session_id": session.session_id,
             "checkpoint_path": session.checkpoint_path,
         }
+
+    def _activate_rollout_policy(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.activate_policy(
+            session_id,
+            RolloutActivatePolicyPayload.from_json(trainer_payload),
+        )
+
+    def _refresh_rollout_weights(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.refresh_weights(
+            session_id,
+            RolloutRefreshWeightsPayload.from_json(trainer_payload),
+        )
+
+    def _generate_rollout_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.generate_batch(
+            session_id,
+            RolloutGenerateBatchPayload.from_json(trainer_payload),
+        )
+
+    def _score_rollout_rewards(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.score_reward_batch(
+            session_id,
+            RolloutRewardBatchPayload.from_json(trainer_payload),
+        )
+
+    def _verify_rollout_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.verify_batch(
+            session_id,
+            RolloutVerifyBatchPayload.from_json(trainer_payload),
+        )
 
     def _run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._require_trainer_payload(payload, "sft")

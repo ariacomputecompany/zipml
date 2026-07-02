@@ -306,8 +306,13 @@ impl TrainerWorkerLaunchSpec {
 pub enum TrainerWorkerRpcMethod {
     HealthCheck,
     StartSession,
+    ActivateRolloutPolicy,
     RestoreCheckpoint,
+    RefreshRolloutWeights,
     RunMicroBatch,
+    GenerateRolloutBatch,
+    ScoreRolloutRewards,
+    VerifyRolloutBatch,
     FinishOptimizerStep,
     WriteCheckpoint,
     PublishExport,
@@ -324,6 +329,7 @@ pub enum TrainerWorkerKind {
     Sft,
     Preference,
     Rl,
+    Rollout,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

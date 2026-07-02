@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "name": "rollout-worker-det",
+  "steps": [
+    {
+      "type": "trace_event",
+      "name": "rollout-worker-start",
+      "fields": {}
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rollout",
+        "--test",
+        "e2e",
+        "pytorch_rollout_backend_runs_against_live_torch_worker",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "rollout",
+        "--test",
+        "e2e",
+        "pytorch_rollout_backend_runs_against_live_torch_worker",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "env",
+      "args": [
+        "PYTHONPATH=python",
+        "python3",
+        "-m",
+        "unittest",
+        "python.tests.test_worker",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "env",
+      "args": [
+        "PYTHONPATH=python",
+        "python3",
+        "-m",
+        "unittest",
+        "python.tests.test_worker",
+        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

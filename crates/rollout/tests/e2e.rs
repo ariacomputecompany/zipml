@@ -1,8 +1,15 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
 use rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
-    ParityProbeClient, RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity,
-    RolloutRuntimeSecurity, VerifierClient, VerifierResult,
+    ParityProbeClient, PytorchRolloutAssets, PytorchRolloutBackend, PytorchRolloutConfig,
+    RewardModelClient, RewardResult, RolloutError, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
+    TrainerWorkerControlPlane, VerifierClient, VerifierResult,
 };
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
@@ -14,8 +21,9 @@ use shared::{
     RolloutParityMeasurement, RolloutParityPolicy, RolloutPrompt, RolloutRefitStepKind,
     RolloutRoutingProvenance, RolloutShardSpec, RolloutWeightRefitMethod, RolloutWeightRefitPolicy,
     RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot, StaleWorkAction,
-    StaleWorkReclamationPlan, WorkerTrustRecord, WorkloadKind,
+    StaleWorkReclamationPlan, TrainerWorkerProtocol, WorkerTrustRecord, WorkloadKind,
 };
+use time::OffsetDateTime;
 
 struct FixedRewardModel {
     latency_ms: u64,
@@ -1999,6 +2007,127 @@ fn rollout_runtime_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRe
     .collect()
 }
 
+#[test]
+fn pytorch_rollout_backend_runs_against_live_torch_worker() {
+    let root = artifact_root("pytorch-live");
+    let requests_dir = root.join("requests");
+    let responses_dir = root.join("responses");
+    let control_dir = root.join("control");
+    let checkpoints_dir = control_dir.join("checkpoints");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+    fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+
+    let worker_log = fs::File::create(root.join("torch-worker.log")).expect("log");
+    let worker_err = worker_log.try_clone().expect("log clone");
+    let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python")
+        .canonicalize()
+        .expect("python root");
+    let runtime_generation = "runtime-gen-rollout-live-test";
+    let mut child = Command::new("python3")
+        .arg("-m")
+        .arg("torch_worker")
+        .arg("--poll-interval-ms")
+        .arg("20")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env("PYTHONPATH", &python_root)
+        .env("ZIPML_HOME", &root)
+        .env("ZIPML_NODE_ID", "node-test")
+        .env("ZIPML_INSTALL_ID", "install-test")
+        .env("ZIPML_WORKER_ID", "worker-rollout-live")
+        .env("ZIPML_RUNTIME_FAMILY", "rollout")
+        .env("ZIPML_TRAINER_PROTOCOL", "zipml_trainer_worker_v1")
+        .env("ZIPML_RUNTIME_GENERATION", runtime_generation)
+        .env("ZIPML_RUNTIME_VERSION", "0.1.0")
+        .env("ZIPML_WORKER_CONTROL_DIR", &control_dir)
+        .env("ZIPML_WORKER_REQUESTS_DIR", &requests_dir)
+        .env("ZIPML_WORKER_RESPONSES_DIR", &responses_dir)
+        .env(
+            "ZIPML_WORKER_HEARTBEAT_PATH",
+            control_dir.join("heartbeat.json"),
+        )
+        .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
+        .env(
+            "ZIPML_WORKER_METRICS_PATH",
+            control_dir.join("metrics.json"),
+        )
+        .env(
+            "ZIPML_WORKER_TERMINAL_STATE_PATH",
+            control_dir.join("terminal-state.json"),
+        )
+        .env("ZIPML_WORKER_CHECKPOINTS_DIR", &checkpoints_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(worker_log))
+        .stderr(Stdio::from(worker_err))
+        .spawn()
+        .expect("spawn torch worker");
+
+    let backend = PytorchRolloutBackend::new(
+        PytorchRolloutAssets::default(),
+        PytorchRolloutConfig {
+            artifact_root: root.clone(),
+        },
+        TrainerWorkerControlPlane::new(
+            requests_dir,
+            responses_dir,
+            Duration::from_secs(5),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation,
+        ),
+    )
+    .expect("backend");
+    let mut actor = ActorRuntime::with_backend(
+        ActorRuntimeConfig {
+            actor_device_id: "actor-live".to_string(),
+            actor_mode: ActorMode::Training,
+            tokens_per_second: 1_500,
+            fixed_overhead_ms_per_batch: 15,
+        },
+        actor_identity("actor-live"),
+        fanout_runtime_security("actor-live", &[rollout_trace_id("actor-live", 17)]),
+        Box::new(backend),
+    );
+    actor.activate_policy(publication(17));
+
+    let shard = rollout_shard("actor-live", 4, 17);
+    let outcome = actor
+        .execute_shard(
+            &shard,
+            None,
+            None,
+            None,
+            None,
+            &BatchExecutionPolicy {
+                max_batch_size: 2,
+                slow_verifier_threshold_ms: 100,
+            },
+            &ExecutionControl { max_batches: None },
+        )
+        .expect("execute shard");
+
+    assert_eq!(outcome.telemetry.sample_count, 4);
+    assert_eq!(outcome.recovery_point.completed_samples.len(), 4);
+    assert!(outcome.telemetry.actor_compute_ms > 0);
+    for sample in &outcome.recovery_point.completed_samples {
+        assert!(sample.completion_text.contains("pytorch-rollout"));
+        assert!(sample.reward.is_some());
+        assert!(sample.verifier.is_some());
+    }
+
+    let refit = actor
+        .apply_weight_refit(
+            &shard,
+            &refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live"),
+            14,
+        )
+        .expect("apply weight refit");
+    assert_eq!(refit.weight_version_label, "live");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn peer_policy(source_device_id: &str, target_device_id: &str) -> PeerConnectivityPolicyRecord {
     PeerConnectivityPolicyRecord {
         policy_id: format!("{source_device_id}-to-{target_device_id}"),
@@ -2010,4 +2139,11 @@ fn peer_policy(source_device_id: &str, target_device_id: &str) -> PeerConnectivi
         reason: "authorized recovery path".to_string(),
         updated_at: "2026-07-01T00:00:00Z".to_string(),
     }
+}
+
+fn artifact_root(scope: &str) -> PathBuf {
+    env::temp_dir().join(format!(
+        "zipml-rollout-tests-{scope}-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ))
 }

@@ -790,6 +790,229 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(checkpoint["success"])
             self.assertTrue((root / "artifacts" / "checkpoints" / "ckpt-1" / "state.json").exists())
 
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    def test_rollout_worker_handles_policy_activation_generation_and_refit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="trainer-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "req-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "identity": {
+                                "network_id": "net-1",
+                                "actor_device_id": "actor-1",
+                                "role": "actor",
+                                "workload_kind": "rl_rollout",
+                            },
+                            "config": {
+                                "actor_device_id": "actor-1",
+                                "actor_mode": "training",
+                                "tokens_per_second": 1500,
+                                "fixed_overhead_ms_per_batch": 15,
+                            },
+                            "started_at": "2026-07-02T00:00:00Z",
+                        },
+                        "assets": {"framework": "pytorch"},
+                        "config": {"artifact_root": str(root / "artifacts")},
+                    },
+                }
+            )
+            self.assertTrue(start["success"])
+            session_id = start["payload"]["session_id"]
+
+            activate = runtime.handle_request(
+                {
+                    "request_id": "req-activate",
+                    "session_id": session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "publication": {
+                            "publication_id": "pub-1",
+                            "job_id": "job-1",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": None,
+                            "policy_sequence": 7,
+                            "created_at": "2026-07-02T00:00:00Z",
+                            "activated_at": "2026-07-02T00:00:01Z",
+                            "evaluation_only": False,
+                            "weight_version_label": "weights-7",
+                            "parity_policy": {
+                                "determinism_mode": "deterministic",
+                                "precision_recipe": "bf16",
+                                "max_logprob_drift_micros": 0,
+                                "mitigation": "reject",
+                            },
+                        },
+                        "routing": {"expert_count": 2},
+                    },
+                }
+            )
+            self.assertTrue(activate["success"])
+
+            generate = runtime.handle_request(
+                {
+                    "request_id": "req-generate",
+                    "session_id": session_id,
+                    "method": "generate_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": {
+                            "rollout_shard_id": "shard-1",
+                            "job_id": "job-1",
+                            "rollout_session_id": "session-1",
+                            "segment_id": "segment-1",
+                            "actor_device_id": "actor-1",
+                            "policy": {
+                                "publication_id": "pub-1",
+                                "job_id": "job-1",
+                                "model_version_id": "model-v1",
+                                "adapter_version_id": None,
+                                "policy_sequence": 7,
+                                "created_at": "2026-07-02T00:00:00Z",
+                                "activated_at": "2026-07-02T00:00:01Z",
+                                "evaluation_only": False,
+                                "weight_version_label": "weights-7",
+                                "parity_policy": {
+                                    "determinism_mode": "deterministic",
+                                    "precision_recipe": "bf16",
+                                    "max_logprob_drift_micros": 0,
+                                    "mitigation": "reject",
+                                },
+                            },
+                            "reference_model_version_id": "ref-v1",
+                            "reward_model_version_id": "reward-v1",
+                            "verifier_model_version_id": "verifier-v1",
+                            "actor_mode": "training",
+                            "engine_control": {
+                                "pause_generation_supported": True,
+                                "continue_generation_supported": True,
+                                "release_memory_supported": True,
+                                "resume_memory_supported": True,
+                                "requires_idle_for_release": True,
+                                "requires_idle_for_refit": True,
+                            },
+                            "weight_refit": {
+                                "method": "from_disk",
+                                "flush_cache": True,
+                                "abort_all_requests": False,
+                                "keep_paused": False,
+                                "recapture_execution_graph": False,
+                                "update_group_backend": None,
+                            },
+                            "parity_policy": {
+                                "determinism_mode": "deterministic",
+                                "precision_recipe": "bf16",
+                                "max_logprob_drift_micros": 0,
+                                "mitigation": "reject",
+                            },
+                            "routing_provenance": {"expert_count": 2},
+                            "long_tail": {
+                                "recycle_partial_rollouts": False,
+                                "max_recycle_count": 0,
+                            },
+                            "prompts": [],
+                        },
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello world",
+                                "input_token_count": 24,
+                                "max_output_tokens": 32,
+                            },
+                            {
+                                "prompt_id": "prompt-2",
+                                "prompt_text": "unsafe sample",
+                                "input_token_count": 16,
+                                "max_output_tokens": 24,
+                            },
+                        ],
+                    },
+                }
+            )
+            self.assertTrue(generate["success"])
+            self.assertEqual(len(generate["payload"]["prompts"]), 2)
+
+            reward = runtime.handle_request(
+                {
+                    "request_id": "req-reward",
+                    "session_id": session_id,
+                    "method": "score_rollout_rewards",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": {"routing_provenance": {"expert_count": 2}},
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello world",
+                                "input_token_count": 24,
+                                "max_output_tokens": 32,
+                            }
+                        ],
+                    },
+                }
+            )
+            self.assertEqual(reward["payload"]["results"][0]["score_micros"], 32200)
+
+            verify = runtime.handle_request(
+                {
+                    "request_id": "req-verify",
+                    "session_id": session_id,
+                    "method": "verify_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": {"routing_provenance": {"expert_count": 1}},
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-2",
+                                "prompt_text": "unsafe sample",
+                                "input_token_count": 16,
+                                "max_output_tokens": 24,
+                            }
+                        ],
+                    },
+                }
+            )
+            self.assertEqual(verify["payload"]["results"][0]["verdict"], "reject")
+
+            refit = runtime.handle_request(
+                {
+                    "request_id": "req-refit",
+                    "session_id": session_id,
+                    "method": "refresh_rollout_weights",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "refit_id": "refit-1",
+                            "rollout_session_id": "session-1",
+                            "policy_sequence": 7,
+                            "target_weight_version_label": "weights-8",
+                            "policy": {
+                                "method": "from_disk",
+                                "flush_cache": True,
+                                "abort_all_requests": True,
+                                "keep_paused": False,
+                                "recapture_execution_graph": True,
+                                "update_group_backend": None,
+                            },
+                            "source": {
+                                "source_kind": "from_disk",
+                                "storage_uri": "file:///tmp/weights.safetensors",
+                                "content_hash": "hash-1",
+                            },
+                            "requested_at": "2026-07-02T00:00:02Z",
+                        },
+                    },
+                }
+            )
+            self.assertEqual(refit["payload"]["refreshed_weight_label"], "weights-8")
+
 
 if __name__ == "__main__":
     unittest.main()
