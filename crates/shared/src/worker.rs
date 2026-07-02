@@ -342,6 +342,14 @@ pub struct TrainerWorkerRpcResponse {
     pub error: Option<TrainerWorkerRpcError>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrainerWorkerBootstrapRequest {
+    pub method: TrainerWorkerRpcMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub payload: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrainerWorkerHealth {
     pub backend: ExternalTrainerBackend,

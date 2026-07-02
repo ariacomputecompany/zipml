@@ -757,7 +757,7 @@ mod tests {
             runtime_manager: PythonRuntimeManager::Uv,
             protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
             project_root: workspace_root.clone(),
-            module: "zipml_torch_worker".to_string(),
+            module: "torch_worker".to_string(),
             args: vec!["--poll-interval-ms".to_string(), "20".to_string()],
             env: vec![("PYTHONPATH".to_string(), python_root.display().to_string())],
             frozen_lockfile: false,
@@ -774,7 +774,7 @@ mod tests {
                 command: vec![
                     "python3".to_string(),
                     "-m".to_string(),
-                    "zipml_torch_worker".to_string(),
+                    "torch_worker".to_string(),
                     "--poll-interval-ms".to_string(),
                     "20".to_string(),
                 ],

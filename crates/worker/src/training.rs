@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use shared::{
-    ExternalTrainerBackend, PythonRuntimeManager, RestartPolicy, RoleKind, TrainerWorkerFramework,
-    TrainerWorkerLaunchSpec, TrainerWorkerProtocol, TrainingAssignmentBundle, TrainingJob,
-    WorkExecutionLease, WorkerProcessRecord, WorkerProcessSpec,
+    ExternalTrainerBackend, PythonRuntimeManager, RestartPolicy, RoleKind,
+    TrainerWorkerBootstrapRequest, TrainerWorkerFramework, TrainerWorkerLaunchSpec,
+    TrainerWorkerProtocol, TrainingAssignmentBundle, TrainingJob, WorkExecutionLease,
+    WorkerProcessRecord, WorkerProcessSpec,
 };
 
 use crate::{RuntimeHome, WorkerRuntimeError};
@@ -32,6 +33,8 @@ pub struct TrainingAssignmentBootstrap {
     pub job: TrainingJob,
     pub lease: WorkExecutionLease,
     pub artifact_root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_request: Option<TrainerWorkerBootstrapRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +99,7 @@ impl TrainingAssignmentLaunchRequest {
             job: self.job.clone(),
             lease: self.lease.clone(),
             artifact_root: self.artifact_root.clone(),
+            startup_request: None,
         };
         match self.job.trainer_backend {
             ExternalTrainerBackend::ZipmlNative => {
@@ -342,7 +346,7 @@ mod tests {
             "worker-from-bundle",
             std::env::temp_dir(),
             PathBuf::from("/tmp/zipml-artifacts"),
-            "zipml_torch_worker",
+            "torch_worker",
             None,
             20,
             1_000,
@@ -369,7 +373,7 @@ mod tests {
             worker_id: "worker-trainer".to_string(),
             project_root,
             artifact_root: PathBuf::from("/tmp/zipml-artifacts"),
-            python_module: "zipml_torch_worker".to_string(),
+            python_module: "torch_worker".to_string(),
             python_path: None,
             poll_interval_ms: 20,
             heartbeat_ttl_ms: 1_000,

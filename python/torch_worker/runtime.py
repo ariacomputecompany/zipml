@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import copy
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .common import atomic_json_write, require_torch, torch_is_available, utc_now
+from .models import (
+    JsonDict,
+    PreferenceSessionState,
+    RlSessionState,
+    SftSessionState,
+    TrainingAssignmentBootstrap,
+    WorkerPaths,
+    WorkerSession,
+)
+from .preference import PreferenceBackend
+from .rl import RlBackend
+from .sft import SftBackend
+
+
+class TrainerWorkerRuntime:
+    def __init__(
+        self,
+        *,
+        worker_id: str,
+        runtime_family: str,
+        protocol: str,
+        paths: WorkerPaths,
+    ) -> None:
+        self.worker_id = worker_id
+        self.runtime_family = runtime_family
+        self.protocol = protocol
+        self.paths = paths
+        self.sessions: dict[str, WorkerSession] = {}
+        self.sft_sessions: dict[str, SftSessionState] = {}
+        self.preference_sessions: dict[str, PreferenceSessionState] = {}
+        self.rl_sessions: dict[str, RlSessionState] = {}
+        self.should_exit = False
+        self.bootstrap = TrainingAssignmentBootstrap.from_env()
+        self.sft = SftBackend(self)
+        self.preference = PreferenceBackend(self)
+        self.rl = RlBackend(self)
+
+    def write_heartbeat(self) -> None:
+        atomic_json_write(
+            self.paths.heartbeat_path,
+            {
+                "observed_at": utc_now(),
+                "queue_depth": 0,
+                "inflight_samples": len(self.sessions),
+                "drained": False,
+            },
+        )
+
+    def health_payload(self) -> JsonDict:
+        status = "ready"
+        torch_version = None
+        cuda_available = False
+        if torch_is_available():
+            torch = require_torch()
+            torch_version = getattr(torch, "__version__", None)
+            cuda_available = bool(torch.cuda.is_available())
+        else:
+            status = "degraded_missing_torch"
+        payload = {
+            "backend": "pytorch_worker",
+            "runtime_family": self.runtime_family,
+            "framework": "pytorch",
+            "runtime_manager": "uv",
+            "protocol": self.protocol,
+            "status": status,
+            "torch_version": torch_version,
+            "cuda_available": cuda_available,
+        }
+        atomic_json_write(self.paths.health_path, payload)
+        return payload
+
+    def run(self, poll_interval_ms: int) -> int:
+        self.paths.ensure()
+        try:
+            self.initialize_from_bootstrap()
+            self.health_payload()
+            self.publish_runtime_metrics()
+            self.write_heartbeat()
+            while not self.should_exit:
+                self.process_pending_requests()
+                self.publish_runtime_metrics()
+                self.write_heartbeat()
+                time.sleep(max(poll_interval_ms, 10) / 1000.0)
+            self.write_terminal_state(
+                status="completed",
+                message="trainer worker shutdown acknowledged",
+            )
+            return 0
+        except Exception as exc:
+            self.write_terminal_state(status="failed", error=str(exc))
+            raise
+
+    def current_session_id(self) -> str | None:
+        if not self.sessions:
+            return None
+        return next(iter(self.sessions))
+
+    def initialize_from_bootstrap(self) -> None:
+        if self.bootstrap is None or self.sessions:
+            return
+        if self.bootstrap.startup_request is not None:
+            request = dict(self.bootstrap.startup_request)
+            request.setdefault("request_id", "bootstrap-startup")
+            if "payload" not in request:
+                raise ValueError("bootstrap startup request must include payload")
+            response = self.handle_request(request)
+            if not response["success"]:
+                error = response.get("error") or {}
+                raise ValueError(
+                    f"bootstrap startup request failed: {error.get('message', 'unknown error')}"
+                )
+            return
+        session_id = str(self.bootstrap.lease["session"]["session_id"])
+        self._start_session(
+            session_id,
+            {
+                "session_id": session_id,
+                "runtime_family": self.runtime_family,
+                "model_ref": self.bootstrap.job["model_version_id"],
+                "metadata": {
+                    "job_id": self.bootstrap.job["job_id"],
+                    "network_id": self.bootstrap.job["network_id"],
+                    "lease_id": self.bootstrap.lease["lease_id"],
+                    "worker_id": self.bootstrap.worker_id,
+                    "workload_kind": self.bootstrap.job["workload_kind"],
+                    "role": self.bootstrap.lease["active_segment"]["role"],
+                    "artifact_root": str(self.bootstrap.artifact_root),
+                },
+            },
+        )
+
+    def publish_runtime_metrics(self) -> None:
+        session_id = self.current_session_id()
+        if session_id is None:
+            return
+        session = self.sessions[session_id]
+        elapsed_ms = 0
+        if session.started_at is not None:
+            started_at = datetime.fromisoformat(session.started_at.replace("Z", "+00:00"))
+            elapsed_ms = max(
+                0,
+                int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000.0),
+            )
+        atomic_json_write(
+            self.paths.metrics_path,
+            {
+                "session_id": session.session_id,
+                "published_at": utc_now(),
+                "metrics": {
+                    "processed_items": session.processed_items,
+                    "execution_time_ms": elapsed_ms,
+                    "output": {
+                        "state": "running",
+                        "worker_id": self.worker_id,
+                        "runtime_family": session.runtime_family,
+                        "optimizer_step": session.optimizer_step,
+                    },
+                },
+            },
+        )
+
+    def write_terminal_state(
+        self,
+        *,
+        status: str,
+        message: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        atomic_json_write(
+            self.paths.terminal_state_path,
+            {
+                "status": status,
+                "observed_at": utc_now(),
+                "session_id": self.current_session_id(),
+                "message": message,
+                "error": error,
+            },
+        )
+
+    def process_pending_requests(self) -> None:
+        for request_path in sorted(self.paths.requests_dir.glob("*.json")):
+            response_path = self.paths.responses_dir / request_path.name
+            if response_path.exists():
+                continue
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            response = self.handle_request(request)
+            atomic_json_write(response_path, response)
+
+    def handle_request(self, request: JsonDict) -> JsonDict:
+        request_id = str(request["request_id"])
+        method = str(request["method"])
+        session_id = request.get("session_id")
+        payload = request.get("payload") or {}
+
+        try:
+            if method == "health_check":
+                return self._ok(request_id, self.health_payload())
+            if method == "start_session":
+                return self._ok(request_id, self._start_session(session_id, payload))
+            if method == "restore_checkpoint":
+                return self._ok(request_id, self._restore_checkpoint(session_id, payload))
+            if method == "run_micro_batch":
+                return self._ok(request_id, self._run_micro_batch(session_id, payload))
+            if method == "run_preference_window":
+                return self._ok(request_id, self._run_preference_window(session_id, payload))
+            if method == "run_rl_update":
+                return self._ok(request_id, self._run_rl_update(session_id, payload))
+            if method == "finish_optimizer_step":
+                return self._ok(request_id, self._finish_optimizer_step(session_id, payload))
+            if method == "write_checkpoint":
+                return self._ok(request_id, self._write_checkpoint(session_id, payload))
+            if method == "publish_export":
+                return self._ok(request_id, self._publish_export(session_id, payload))
+            if method == "publish_metrics":
+                return self._ok(request_id, self._publish_metrics(session_id, payload))
+            if method == "publish_policy":
+                return self._ok(request_id, self._publish_policy(session_id, payload))
+            if method == "shutdown":
+                self.should_exit = True
+                return self._ok(request_id, {"status": "shutting_down"})
+            return self._error(
+                request_id,
+                code="method_not_implemented",
+                message=f"{method} is not implemented in the internal PyTorch worker yet",
+                retriable=False,
+            )
+        except Exception as exc:
+            return self._error(
+                request_id,
+                code="worker_request_failed",
+                message=str(exc),
+                retriable=False,
+            )
+
+    def _start_session(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "sft":
+            return self.sft.start_session(payload)
+        if trainer_kind == "preference":
+            return self.preference.start_session(payload)
+        if trainer_kind == "rl":
+            return self.rl.start_session(payload)
+
+        resolved_session_id = session_id or payload.get("session_id")
+        if not resolved_session_id:
+            raise ValueError("start_session requires session_id")
+        session = WorkerSession(
+            session_id=str(resolved_session_id),
+            runtime_family=str(payload.get("runtime_family") or self.runtime_family),
+            model_ref=payload.get("model_ref"),
+            started_at=utc_now(),
+            metadata=dict(payload.get("metadata") or {}),
+        )
+        self.sessions[session.session_id] = session
+        return {
+            "session_id": session.session_id,
+            "runtime_family": session.runtime_family,
+            "model_ref": session.model_ref,
+        }
+
+    def _restore_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "sft":
+            return self.sft.restore_checkpoint(session_id, payload)
+        if trainer_kind == "preference":
+            return self.preference.restore_checkpoint(session_id, payload)
+        if trainer_kind == "rl":
+            return self.rl.restore_checkpoint(session_id, payload)
+
+        session = self._require_session(session_id)
+        checkpoint_path = Path(str(payload.get("checkpoint_path") or "")).expanduser()
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"checkpoint_path does not exist: {checkpoint_path}")
+        session.checkpoint_path = str(checkpoint_path)
+        session.metadata["restore_target"] = payload.get("restore_target")
+        return {
+            "session_id": session.session_id,
+            "checkpoint_path": session.checkpoint_path,
+        }
+
+    def _run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "sft":
+            raise ValueError("run_micro_batch currently requires trainer_kind=sft")
+        return self.sft.run_micro_batch(session_id, payload)
+
+    def _run_preference_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "preference":
+            raise ValueError("run_preference_window currently requires trainer_kind=preference")
+        return self.preference.run_window(session_id, payload)
+
+    def _run_rl_update(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "rl":
+            raise ValueError("run_rl_update currently requires trainer_kind=rl")
+        return self.rl.run_update(session_id, payload)
+
+    def _finish_optimizer_step(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "sft":
+            return self.sft.finish_optimizer_step(session_id, payload)
+
+        session = self._require_session(session_id)
+        increment = int(payload.get("steps", 1))
+        if increment <= 0:
+            raise ValueError("steps must be positive")
+        session.optimizer_step += increment
+        session.processed_items = max(session.processed_items, session.optimizer_step)
+        return {
+            "session_id": session.session_id,
+            "optimizer_step": session.optimizer_step,
+        }
+
+    def _write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "sft":
+            return self.sft.write_checkpoint(session_id, payload)
+        if trainer_kind == "preference":
+            return self.preference.write_checkpoint(session_id, payload)
+        if trainer_kind == "rl":
+            return self.rl.write_checkpoint(session_id, payload)
+
+        session = self._require_session(session_id)
+        checkpoint_id = str(payload.get("checkpoint_id") or "").strip()
+        if not checkpoint_id:
+            raise ValueError("write_checkpoint requires checkpoint_id")
+        checkpoint_path = self.paths.checkpoints_dir / f"{checkpoint_id}.json"
+        checkpoint_payload = {
+            "checkpoint_id": checkpoint_id,
+            "session_id": session.session_id,
+            "runtime_family": session.runtime_family,
+            "model_ref": session.model_ref,
+            "optimizer_step": session.optimizer_step,
+            "saved_at": utc_now(),
+            "metadata": dict(payload.get("metadata") or {}),
+        }
+        atomic_json_write(checkpoint_path, checkpoint_payload)
+        session.checkpoint_path = str(checkpoint_path)
+        return {
+            "session_id": session.session_id,
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_path": str(checkpoint_path),
+        }
+
+    def _publish_export(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "sft":
+            raise ValueError("publish_export currently requires trainer_kind=sft")
+        return self.sft.publish_export(session_id, payload)
+
+    def _publish_metrics(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind == "preference":
+            return self.preference.publish_metrics(session_id, payload)
+        session = self._require_session(session_id)
+        metrics_payload = {
+            "session_id": session.session_id,
+            "published_at": utc_now(),
+            "metrics": payload.get("metrics") or {},
+        }
+        atomic_json_write(self.paths.metrics_path, metrics_payload)
+        return metrics_payload
+
+    def _publish_policy(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_kind = str(payload.get("trainer_kind") or "").strip()
+        if trainer_kind != "rl":
+            raise ValueError("publish_policy currently requires trainer_kind=rl")
+        return self.rl.publish_policy(session_id, payload)
+
+    def _require_session(self, session_id: str | None) -> WorkerSession:
+        if not session_id:
+            raise ValueError("request requires session_id")
+        try:
+            return self.sessions[session_id]
+        except KeyError as exc:
+            raise ValueError(f"unknown session_id {session_id}") from exc
+
+    @staticmethod
+    def _ok(request_id: str, payload: JsonDict) -> JsonDict:
+        return {
+            "request_id": request_id,
+            "success": True,
+            "payload": payload,
+            "error": None,
+        }
+
+    @staticmethod
+    def _error(
+        request_id: str, *, code: str, message: str, retriable: bool
+    ) -> JsonDict:
+        return {
+            "request_id": request_id,
+            "success": False,
+            "payload": None,
+            "error": {
+                "code": code,
+                "message": message,
+                "retriable": retriable,
+            },
+        }

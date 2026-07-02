@@ -431,7 +431,7 @@ mod tests {
                 worker_id: "worker-trainer".to_string(),
                 project_root: workspace_root,
                 artifact_root: crate::default_training_artifact_root(&home, &job, "worker-trainer"),
-                python_module: "zipml_torch_worker".to_string(),
+                python_module: "torch_worker".to_string(),
                 python_path: Some(python_root),
                 poll_interval_ms: 20,
                 heartbeat_ttl_ms: 1_000,

@@ -1465,7 +1465,7 @@ fn shutdown_training_assignment_runtime_completes_via_rpc_and_reconcile() {
             worker_id: "trainer-1".to_string(),
             project_root: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
             artifact_root: None,
-            python_module: "zipml_torch_worker".to_string(),
+            python_module: "torch_worker".to_string(),
             python_path: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python")),
             poll_interval_ms: 20,
             heartbeat_ttl_ms: 5_000,

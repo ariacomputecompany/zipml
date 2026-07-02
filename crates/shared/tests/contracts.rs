@@ -51,15 +51,16 @@ use shared::{
     SensitiveActionAuditEvent, SensitiveActionAuditEventRecord, SensitiveActionKind,
     StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, StructuredEventField,
     TeacherModelProviderKind, TeacherModelRunProvenance, TeacherModelRunProvenanceRecord, Tier,
-    TrainerWorkerFramework, TrainerWorkerLaunchSpec, TrainerWorkerProtocol, TrainerWorkerRpcMethod,
-    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainingJob, TrainingJobRecord,
-    TransportAdmissionRejectionReason, TransportBandwidthDemand, TransportCapabilityTier,
-    TransportClassTelemetry, TransportDataplaneStatus, TransportDropAccounting,
-    TransportDropReason, TransportEnvelope, TransportPathKind, TransportPeerCapabilities,
-    TransportPeerPathStatus, TransportPolicy, TransportQueueDirection, TransportQueueOccupancy,
-    TransportTrafficClass, TrustTier, VerificationMetricSnapshot, VerificationProviderShape,
-    VerificationRunRecord, VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord,
-    WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
+    TrainerWorkerBootstrapRequest, TrainerWorkerFramework, TrainerWorkerLaunchSpec,
+    TrainerWorkerProtocol, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainingJob, TrainingJobRecord, TransportAdmissionRejectionReason,
+    TransportBandwidthDemand, TransportCapabilityTier, TransportClassTelemetry,
+    TransportDataplaneStatus, TransportDropAccounting, TransportDropReason, TransportEnvelope,
+    TransportPathKind, TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy,
+    TransportQueueDirection, TransportQueueOccupancy, TransportTrafficClass, TrustTier,
+    VerificationMetricSnapshot, VerificationProviderShape, VerificationRunRecord,
+    VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord, WorkClaimMode,
+    WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
     WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
     WorkerProcessStatus, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
 };
@@ -211,6 +212,21 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
         serde_json::to_value(&chunk).expect("serialize worker log")["next_offset"],
         10
     );
+
+    let bootstrap_request = TrainerWorkerBootstrapRequest {
+        method: TrainerWorkerRpcMethod::StartSession,
+        session_id: Some("session-1".to_string()),
+        payload: serde_json::json!({
+            "trainer_kind": "sft",
+            "request": {
+                "samples_per_window": 8
+            }
+        }),
+    };
+    let bootstrap_json =
+        serde_json::to_value(&bootstrap_request).expect("serialize bootstrap request");
+    assert_eq!(bootstrap_json["method"], "start_session");
+    assert_eq!(bootstrap_json["session_id"], "session-1");
 }
 
 #[test]
@@ -222,7 +238,7 @@ fn trainer_worker_launch_contracts_are_uv_managed_and_round_trip() {
         runtime_manager: PythonRuntimeManager::Uv,
         protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
         project_root: "/tmp/zipml".into(),
-        module: "zipml_torch_worker".to_string(),
+        module: "torch_worker".to_string(),
         args: vec!["--worker-mode".to_string(), "learner".to_string()],
         env: vec![("ZIPML_LOG_LEVEL".to_string(), "info".to_string())],
         frozen_lockfile: true,
@@ -253,7 +269,7 @@ fn trainer_worker_launch_contracts_are_uv_managed_and_round_trip() {
             "--frozen",
             "python",
             "-m",
-            "zipml_torch_worker",
+            "torch_worker",
             "--worker-mode",
             "learner",
         ]

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from zipml_torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
+from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 
 def make_paths(root: Path) -> WorkerPaths:
@@ -75,6 +75,228 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(metrics["session_id"], "session-1")
             self.assertEqual(metrics["metrics"]["processed_items"], 0)
             self.assertEqual(metrics["metrics"]["output"]["worker_id"], "trainer-1")
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    def test_bootstrap_startup_request_can_seed_runtime_specific_sft_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset_path = root / "dataset.jsonl"
+            dataset_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"prompt": "hello", "response": "world"}),
+                        json.dumps({"prompt": "zip", "response": "ml"}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            bootstrap_path = root / "bootstrap.json"
+            bootstrap_path.write_text(
+                json.dumps(
+                    {
+                        "worker_id": "trainer-1",
+                        "job": {
+                            "job_id": "job-1",
+                            "network_id": "net-1",
+                            "workload_kind": "adapter_sft",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                        },
+                        "lease": {
+                            "lease_id": "lease-1",
+                            "session": {"session_id": "session-1"},
+                            "active_segment": {"role": "learner"},
+                        },
+                        "artifact_root": str(root / "artifacts"),
+                        "startup_request": {
+                            "method": "start_session",
+                            "payload": {
+                                "trainer_kind": "sft",
+                                "request": {
+                                    "identity": {
+                                        "job": {
+                                            "job_id": "job-1",
+                                            "network_id": "net-1",
+                                            "workload_kind": "adapter_sft",
+                                            "runtime_family": "sft",
+                                            "runtime_mode": "throughput_first",
+                                            "ownership_mode": "embedded_trainer_backend",
+                                            "trainer_backend": "pytorch_worker",
+                                            "status": "running",
+                                            "model_version_id": "model-v1",
+                                            "adapter_version_id": "adapter-v1",
+                                            "dataset_shard_ids": ["dataset-a"],
+                                            "replay_trace_ids": [],
+                                            "required_roles": ["learner"],
+                                            "target_global_batch_size": 2,
+                                            "target_micro_batch_size": 1,
+                                            "gradient_accumulation_steps": 1,
+                                            "max_steps": 1,
+                                            "max_samples": 2,
+                                            "created_at": "2026-07-02T00:00:00Z",
+                                            "updated_at": "2026-07-02T00:00:00Z",
+                                        },
+                                        "assignment": {
+                                            "assignment_id": "assignment-1",
+                                            "job_id": "job-1",
+                                            "network_id": "net-1",
+                                            "device_id": "device-1",
+                                            "workload_kind": "adapter_sft",
+                                            "role": "learner",
+                                            "execution_plan": {
+                                                "plan_id": "plan-1",
+                                                "runtime_mode": "throughput_first",
+                                                "role_groups": [],
+                                                "auxiliary_groups": [],
+                                                "segments": [{
+                                                    "segment_id": "segment-1",
+                                                    "session_id": "session-1",
+                                                    "role_group_id": "group-1",
+                                                    "execution_island_id": "island-1",
+                                                    "workload_kind": "adapter_sft",
+                                                    "role": "learner",
+                                                    "model_version_id": "model-v1",
+                                                    "dataset_shard_ids": ["dataset-a"],
+                                                    "replay_trace_ids": [],
+                                                    "participant_device_ids": ["device-1"]
+                                                }],
+                                                "initial_segment_id": "segment-1"
+                                            },
+                                            "active_segment": {
+                                                "segment_id": "segment-1",
+                                                "session_id": "session-1",
+                                                "role_group_id": "group-1",
+                                                "execution_island_id": "island-1",
+                                                "workload_kind": "adapter_sft",
+                                                "role": "learner",
+                                                "model_version_id": "model-v1",
+                                                "dataset_shard_ids": ["dataset-a"],
+                                                "replay_trace_ids": [],
+                                                "participant_device_ids": ["device-1"]
+                                            }
+                                        },
+                                        "update_mode": "adapter"
+                                    },
+                                    "assignment": {
+                                        "assignment_id": "assignment-1",
+                                        "job_id": "job-1",
+                                        "network_id": "net-1",
+                                        "device_id": "device-1",
+                                        "workload_kind": "adapter_sft",
+                                        "role": "learner",
+                                        "execution_plan": {
+                                            "plan_id": "plan-1",
+                                            "runtime_mode": "throughput_first",
+                                            "role_groups": [],
+                                            "auxiliary_groups": [],
+                                            "segments": [{
+                                                "segment_id": "segment-1",
+                                                "session_id": "session-1",
+                                                "role_group_id": "group-1",
+                                                "execution_island_id": "island-1",
+                                                "workload_kind": "adapter_sft",
+                                                "role": "learner",
+                                                "model_version_id": "model-v1",
+                                                "dataset_shard_ids": ["dataset-a"],
+                                                "replay_trace_ids": [],
+                                                "participant_device_ids": ["device-1"]
+                                            }],
+                                            "initial_segment_id": "segment-1"
+                                        },
+                                        "active_segment": {
+                                            "segment_id": "segment-1",
+                                            "session_id": "session-1",
+                                            "role_group_id": "group-1",
+                                            "execution_island_id": "island-1",
+                                            "workload_kind": "adapter_sft",
+                                            "role": "learner",
+                                            "model_version_id": "model-v1",
+                                            "dataset_shard_ids": ["dataset-a"],
+                                            "replay_trace_ids": [],
+                                            "participant_device_ids": ["device-1"]
+                                        }
+                                    },
+                                    "samples_per_window": 2
+                                },
+                                "assets": {
+                                    "tokenizer": {
+                                        "vocab": ["hello", "world", "zip", "ml"],
+                                        "pad_token_id": 0,
+                                        "bos_token_id": 1,
+                                        "eos_token_id": 2,
+                                        "unk_token_id": 3
+                                    },
+                                    "model": {
+                                        "model_version_id": "model-v1",
+                                        "tokenizer_revision": "tok-r1",
+                                        "sequence_length": 16,
+                                        "base_weights": [
+                                            [0.0, 0.0, 0.0, 0.0],
+                                            [0.0, 0.0, 0.0, 0.0],
+                                            [0.0, 0.0, 0.0, 0.0],
+                                            [0.0, 0.0, 0.0, 0.0]
+                                        ]
+                                    },
+                                    "adapter": {
+                                        "adapter_version_id": "adapter-v1",
+                                        "rank": 2,
+                                        "alpha": 8.0
+                                    }
+                                },
+                                "config": {
+                                    "learning_rate": 0.05,
+                                    "weight_decay": 0.0,
+                                    "max_grad_norm": 1.0,
+                                    "warmup_steps": 1,
+                                    "precision": "bf16",
+                                    "artifact_root": str(root / "artifacts")
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"ZIPML_TRAINER_BOOTSTRAP_PATH": str(bootstrap_path)},
+                clear=False,
+            ):
+                runtime = TrainerWorkerRuntime(
+                    worker_id="trainer-1",
+                    runtime_family="sft",
+                    protocol="zipml_trainer_worker_v1",
+                    paths=make_paths(root),
+                )
+
+            runtime.paths.ensure()
+            runtime.initialize_from_bootstrap()
+            self.assertEqual(len(runtime.sft_sessions), 1)
+            session_id = next(iter(runtime.sft_sessions))
+            result = runtime.handle_request(
+                {
+                    "request_id": "req-batch",
+                    "session_id": session_id,
+                    "method": "run_micro_batch",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "slice": {
+                            "window_id": "window-1",
+                            "dataset_shard_id": "dataset-a",
+                            "storage_uri": str(dataset_path),
+                            "start_sample": 0,
+                            "sample_count": 2,
+                            "micro_batch_index": 0,
+                            "gradient_accumulation_step": 1,
+                            "optimizer_step": 1,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(result["success"])
+            runtime.publish_runtime_metrics()
+            metrics = json.loads(runtime.paths.metrics_path.read_text(encoding="utf-8"))
+            self.assertEqual(metrics["metrics"]["processed_items"], 2)
 
     def test_start_session_checkpoint_and_metrics_are_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
