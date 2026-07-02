@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use shared::{
     ExternalTrainerBackend, RoleAssignment, TrainerWorkerCheckpointPayload,
     TrainerWorkerExportPayload, TrainerWorkerFinishOptimizerStepPayload, TrainerWorkerKind,
-    TrainerWorkerPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerPayload, TrainerWorkerProtocol, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
     TrainerWorkerRpcResponse, TrainerWorkerSlicePayload, TrainerWorkerStartPayload, TrainingJob,
 };
 
@@ -87,14 +87,24 @@ pub struct TrainerWorkerControlPlane {
     pub requests_dir: PathBuf,
     pub responses_dir: PathBuf,
     pub timeout: Duration,
+    pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
 }
 
 impl TrainerWorkerControlPlane {
-    pub fn new(requests_dir: PathBuf, responses_dir: PathBuf, timeout: Duration) -> Self {
+    pub fn new(
+        requests_dir: PathBuf,
+        responses_dir: PathBuf,
+        timeout: Duration,
+        protocol: TrainerWorkerProtocol,
+        runtime_generation: impl Into<String>,
+    ) -> Self {
         Self {
             requests_dir,
             responses_dir,
             timeout,
+            protocol,
+            runtime_generation: runtime_generation.into(),
         }
     }
 
@@ -103,6 +113,8 @@ impl TrainerWorkerControlPlane {
             requests_dir: PathBuf::from(env_required("ZIPML_WORKER_REQUESTS_DIR")?),
             responses_dir: PathBuf::from(env_required("ZIPML_WORKER_RESPONSES_DIR")?),
             timeout: Duration::from_secs(5),
+            protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation: env_required("ZIPML_RUNTIME_GENERATION")?,
         })
     }
 }
@@ -779,6 +791,8 @@ impl PytorchSftTrainerBackend {
         }
         let request = TrainerWorkerRpcRequest {
             request_id: request_id.clone(),
+            protocol: self.control_plane.protocol,
+            runtime_generation: self.control_plane.runtime_generation.clone(),
             session_id: session_id.map(ToOwned::to_owned),
             method,
             payload: serde_json::to_value(payload).map_err(json_error)?,
@@ -792,6 +806,23 @@ impl PytorchSftTrainerBackend {
                 cleanup_rpc_transport_files(&request_path, &response_path).map_err(io_error)?;
                 let response: TrainerWorkerRpcResponse =
                     serde_json::from_str(&response_body).map_err(json_error)?;
+                if response.protocol != self.control_plane.protocol {
+                    return Err(SftRuntimeError::Backend(format!(
+                        "trainer worker protocol mismatch: expected {:?}, got {:?}",
+                        self.control_plane.protocol, response.protocol
+                    )));
+                }
+                if response.runtime_generation != self.control_plane.runtime_generation {
+                    return Err(SftRuntimeError::Backend(format!(
+                        "trainer worker runtime generation mismatch: expected {}, got {}",
+                        self.control_plane.runtime_generation, response.runtime_generation
+                    )));
+                }
+                if response.worker_version.trim().is_empty() {
+                    return Err(SftRuntimeError::Backend(
+                        "trainer worker response missing worker_version".to_string(),
+                    ));
+                }
                 if !response.success {
                     let message = response
                         .error

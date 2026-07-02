@@ -334,7 +334,7 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             self.identity.job.job_id, self.metrics.optimizer_steps_completed
         );
         let storage_uri = format!(
-            "checkpoint://{}/{checkpoint_id}",
+            "s3://{}/checkpoints/{checkpoint_id}",
             self.identity.job.network_id
         );
         let publication_uri = format!("{storage_uri}/publish");
@@ -773,7 +773,10 @@ fn sft_checkpoint_components(
         LearnerUpdateMode::Adapter => ArtifactKind::AdapterCheckpoint,
         LearnerUpdateMode::FullWeight => ArtifactKind::ModelCheckpoint,
     };
-    let checkpoint_root = format!("checkpoint://{}/{checkpoint_id}", identity.job.network_id);
+    let checkpoint_root = format!(
+        "s3://{}/checkpoints/{checkpoint_id}",
+        identity.job.network_id
+    );
     vec![
         TrainerStateComponent {
             component_id: "model_state".to_string(),

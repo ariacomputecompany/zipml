@@ -11,9 +11,7 @@
         "cargo",
         "test",
         "-p",
-        "sft",
-        "--test",
-        "runtime"
+        "sft"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -28,9 +26,7 @@
         "cargo",
         "test",
         "-p",
-        "sft",
-        "--test",
-        "runtime"
+        "sft"
       ],
       "expect_exit": 0
     }

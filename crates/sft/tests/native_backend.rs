@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use shared::{
     ExecutionGroupMember, ExecutionIslandClass, ExecutionPlan, ExecutionProtocolClass,
     ExecutionProviderKind, ExternalTrainerBackend, ProviderCompatibilityClass, RoleAssignment,
     RoleGroup, RoleKind, RolePermissionPolicyRecord, RuntimeFamily, RuntimeMode,
-    RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainerWorkerRpcRequest,
+    RuntimeOwnershipMode, RuntimeSecuritySnapshot, TrainerWorkerProtocol, TrainerWorkerRpcRequest,
     TrainerWorkerRpcResponse, TrainingJob, TransportCapabilityTier, WorkSegment, WorkerTrustRecord,
     WorkloadKind,
 };
@@ -306,6 +307,8 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
             requests_dir.clone(),
             responses_dir.clone(),
             Duration::from_secs(2),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            "runtime-gen-test",
         ),
     )
     .expect("pytorch backend");
@@ -338,6 +341,11 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
             serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
                 .expect("request json");
         assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+        assert_eq!(
+            request.protocol,
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1
+        );
+        assert_eq!(request.runtime_generation, "runtime-gen-test");
         assert_eq!(request.payload["trainer_kind"], "sft");
         assert_eq!(
             request.payload["request"]["identity"]["job"]["job_id"],
@@ -346,6 +354,9 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
 
         let response = TrainerWorkerRpcResponse {
             request_id: request.request_id.clone(),
+            protocol: request.protocol,
+            runtime_generation: request.runtime_generation.clone(),
+            worker_version: "0.1.0".to_string(),
             success: true,
             payload: Some(
                 serde_json::to_value(BackendSession {
@@ -403,10 +414,138 @@ fn select_trainer_backend_uses_job_backend_kind() {
             requests_dir,
             responses_dir,
             Duration::from_secs(2),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            "runtime-gen-test",
         )),
     )
     .expect("pytorch backend");
     assert_eq!(pytorch_backend.backend_name(), "pytorch_sft");
+}
+
+#[test]
+fn pytorch_backend_runs_against_live_torch_worker() {
+    if !python_has_torch() {
+        return;
+    }
+
+    let workspace = tempdir().expect("tempdir");
+    let requests_dir = workspace.path().join("requests");
+    let responses_dir = workspace.path().join("responses");
+    let control_dir = workspace.path().join("control");
+    let checkpoints_dir = control_dir.join("checkpoints");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+    fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
+    let dataset_path = write_dataset(
+        workspace.path(),
+        &[
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+            NativeTrainingSample {
+                prompt: "user hi".to_string(),
+                response: "assistant hello".to_string(),
+            },
+        ],
+    );
+
+    let worker_log = fs::File::create(workspace.path().join("torch-worker.log")).expect("log");
+    let worker_err = worker_log.try_clone().expect("log clone");
+    let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python")
+        .canonicalize()
+        .expect("python root");
+    let runtime_generation = "runtime-gen-live-test";
+    let mut child = Command::new("python3")
+        .arg("-m")
+        .arg("torch_worker")
+        .arg("--poll-interval-ms")
+        .arg("20")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env("PYTHONPATH", &python_root)
+        .env("ZIPML_HOME", workspace.path())
+        .env("ZIPML_NODE_ID", "node-test")
+        .env("ZIPML_INSTALL_ID", "install-test")
+        .env("ZIPML_WORKER_ID", "worker-live")
+        .env("ZIPML_RUNTIME_FAMILY", "sft")
+        .env("ZIPML_TRAINER_PROTOCOL", "zipml_trainer_worker_v1")
+        .env("ZIPML_RUNTIME_GENERATION", runtime_generation)
+        .env("ZIPML_RUNTIME_VERSION", "0.1.0")
+        .env("ZIPML_WORKER_CONTROL_DIR", &control_dir)
+        .env("ZIPML_WORKER_REQUESTS_DIR", &requests_dir)
+        .env("ZIPML_WORKER_RESPONSES_DIR", &responses_dir)
+        .env(
+            "ZIPML_WORKER_HEARTBEAT_PATH",
+            control_dir.join("heartbeat.json"),
+        )
+        .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
+        .env(
+            "ZIPML_WORKER_METRICS_PATH",
+            control_dir.join("metrics.json"),
+        )
+        .env(
+            "ZIPML_WORKER_TERMINAL_STATE_PATH",
+            control_dir.join("terminal-state.json"),
+        )
+        .env("ZIPML_WORKER_CHECKPOINTS_DIR", &checkpoints_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(worker_log))
+        .stderr(Stdio::from(worker_err))
+        .spawn()
+        .expect("spawn torch worker");
+
+    let mut job = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2)).0;
+    job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
+    let (_, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
+    let backend = select_trainer_backend(
+        &job,
+        trainer_assets(),
+        trainer_config(workspace.path()),
+        Some(TrainerWorkerControlPlane::new(
+            requests_dir,
+            responses_dir,
+            Duration::from_secs(5),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            runtime_generation,
+        )),
+    )
+    .expect("pytorch backend");
+    let mut runtime = SftLearnerRuntime::new(
+        job,
+        assignment,
+        config,
+        backend,
+        vec![dataset_assignment(&dataset_path, 2)],
+        runtime_security(WorkloadKind::AdapterSft),
+    )
+    .expect("runtime");
+
+    let report = runtime.run_to_completion().expect("training completes");
+    assert_eq!(report.metrics.optimizer_steps_completed, 1);
+    assert_eq!(report.metrics.samples_consumed, 2);
+    assert_eq!(report.metrics.checkpoints_emitted, 1);
+    assert_eq!(report.exports[0].artifact_kind, "merged_model");
+
+    let export_path = workspace
+        .path()
+        .join("artifacts")
+        .join("exports")
+        .join(&report.exports[0].artifact_id)
+        .join("export.json");
+    assert!(export_path.exists(), "expected live worker export");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn python_has_torch() -> bool {
+    Command::new("python3")
+        .arg("-c")
+        .arg("import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('torch') else 1)")
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn build_backend(root: &Path) -> Result<NativeSftTrainerBackend, sft::SftRuntimeError> {
