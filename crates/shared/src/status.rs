@@ -1195,7 +1195,9 @@ mod tests {
             network_id: "net-1".to_string(),
             node: NodeIdentity {
                 node_id: "node-1".to_string(),
+                install_id: "install-1".to_string(),
                 machine_name: "host-a".to_string(),
+                runtime_home: "/tmp/.zipml".into(),
                 created_at: "2026-07-02T00:00:00Z".to_string(),
             },
             workers: vec![WorkerProcessRecord {
@@ -1203,6 +1205,9 @@ mod tests {
                 node_id: "node-1".to_string(),
                 network_id: "net-1".to_string(),
                 device_id: "device-1".to_string(),
+                runtime_generation: "runtime-1".to_string(),
+                runtime_version: "0.1.0".to_string(),
+                trainer_protocol: Some(crate::worker::TrainerWorkerProtocol::ZipmlTrainerWorkerV1),
                 role: RoleKind::Learner,
                 workload_kind: WorkloadKind::RlLearn,
                 status: crate::worker::WorkerProcessStatus::Running,

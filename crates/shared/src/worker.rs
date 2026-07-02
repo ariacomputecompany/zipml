@@ -10,7 +10,9 @@ use crate::scheduler::SchedulerBlockedReason;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeIdentity {
     pub node_id: String,
+    pub install_id: String,
     pub machine_name: String,
+    pub runtime_home: PathBuf,
     pub created_at: String,
 }
 
@@ -384,6 +386,8 @@ pub struct TrainerWorkerPublicationPayload<P> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrainerWorkerRpcRequest {
     pub request_id: String,
+    pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub method: TrainerWorkerRpcMethod,
@@ -400,6 +404,9 @@ pub struct TrainerWorkerRpcError {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrainerWorkerRpcResponse {
     pub request_id: String,
+    pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
+    pub worker_version: String,
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
@@ -417,11 +424,14 @@ pub struct TrainerWorkerBootstrapRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrainerWorkerHealth {
+    pub worker_id: String,
     pub backend: ExternalTrainerBackend,
     pub runtime_family: RuntimeFamily,
     pub framework: TrainerWorkerFramework,
     pub runtime_manager: PythonRuntimeManager,
     pub protocol: TrainerWorkerProtocol,
+    pub runtime_generation: String,
+    pub worker_version: String,
     pub status: String,
 }
 
@@ -465,6 +475,7 @@ pub enum WorkerProcessStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerHeartbeat {
     pub observed_at: String,
+    pub runtime_generation: String,
     pub queue_depth: u32,
     pub inflight_samples: u32,
     pub drained: bool,
@@ -476,6 +487,10 @@ pub struct WorkerProcessRecord {
     pub node_id: String,
     pub network_id: String,
     pub device_id: String,
+    pub runtime_generation: String,
+    pub runtime_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trainer_protocol: Option<TrainerWorkerProtocol>,
     pub role: RoleKind,
     pub workload_kind: WorkloadKind,
     pub status: WorkerProcessStatus,

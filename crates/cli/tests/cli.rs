@@ -720,7 +720,9 @@ fn fixture_worker_runtime() -> serde_json::Value {
       "network_id": "net-1",
       "node": {
         "node_id": "node-1",
+        "install_id": "install-1",
         "machine_name": "worker-host",
+        "runtime_home": "/tmp/.zipml",
         "created_at": "2026-07-02T00:00:00Z"
       },
       "workers": [{
@@ -728,6 +730,9 @@ fn fixture_worker_runtime() -> serde_json::Value {
         "node_id": "node-1",
         "network_id": "net-1",
         "device_id": "device-1",
+        "runtime_generation": "runtime-1",
+        "runtime_version": "0.1.0",
+        "trainer_protocol": "zipml_trainer_worker_v1",
         "role": "learner",
         "workload_kind": "rl_learn",
         "status": "running",
@@ -764,6 +769,9 @@ fn fixture_worker_logs() -> serde_json::Value {
         "node_id": "node-1",
         "network_id": "net-1",
         "device_id": "device-1",
+        "runtime_generation": "runtime-1",
+        "runtime_version": "0.1.0",
+        "trainer_protocol": "zipml_trainer_worker_v1",
         "role": "actor",
         "workload_kind": "rl_rollout",
         "status": "restarting",
@@ -1048,8 +1056,12 @@ fn status_worker_runtime_renders_operator_surface() {
         .assert()
         .success()
         .stdout(predicate::str::contains("worker_runtime: network=net-1"))
+        .stdout(predicate::str::contains("install=install-1"))
         .stdout(predicate::str::contains("learner_drain: kind=Continue"))
-        .stdout(predicate::str::contains("worker=worker-1 role=Learner"));
+        .stdout(predicate::str::contains("worker=worker-1 role=Learner"))
+        .stdout(predicate::str::contains(
+            "generation=runtime-1 version=0.1.0",
+        ));
 }
 
 #[test]
@@ -1313,6 +1325,7 @@ fn reconcile_training_assignment_runtime_persists_heartbeat_progress_and_complet
         &home.worker_heartbeat_path(&node_id, "trainer-1"),
         &WorkerHeartbeat {
             observed_at: "2026-07-02T15:00:00Z".to_string(),
+            runtime_generation: host.runtime_generation().to_string(),
             queue_depth: 0,
             inflight_samples: 1,
             drained: false,

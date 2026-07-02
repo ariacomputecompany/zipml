@@ -51,11 +51,15 @@ class TrainerWorkerRuntime:
         worker_id: str,
         runtime_family: str,
         protocol: str,
+        runtime_generation: str,
+        worker_version: str,
         paths: WorkerPaths,
     ) -> None:
         self.worker_id = worker_id
         self.runtime_family = runtime_family
         self.protocol = protocol
+        self.runtime_generation = runtime_generation
+        self.worker_version = worker_version
         self.paths = paths
         self.sessions: dict[str, WorkerSession] = {}
         self.sft_sessions: dict[str, SftSessionState] = {}
@@ -72,6 +76,7 @@ class TrainerWorkerRuntime:
             self.paths.heartbeat_path,
             {
                 "observed_at": utc_now(),
+                "runtime_generation": self.runtime_generation,
                 "queue_depth": 0,
                 "inflight_samples": len(self.sessions),
                 "drained": False,
@@ -88,11 +93,14 @@ class TrainerWorkerRuntime:
         else:
             status = "degraded_missing_torch"
         payload = {
+            "worker_id": self.worker_id,
             "backend": "pytorch_worker",
             "runtime_family": self.runtime_family,
             "framework": "pytorch",
             "runtime_manager": "uv",
             "protocol": self.protocol,
+            "runtime_generation": self.runtime_generation,
+            "worker_version": self.worker_version,
             "status": status,
             "torch_version": resolved_torch_version,
             "cuda_available": resolved_cuda_available,
@@ -225,9 +233,30 @@ class TrainerWorkerRuntime:
             request_path.unlink(missing_ok=True)
 
     def handle_request(self, request: JsonDict) -> JsonDict:
-        return self.dispatch_request(WorkerRpcRequest.from_json(request)).to_json()
+        envelope = dict(request)
+        envelope.setdefault("protocol", self.protocol)
+        envelope.setdefault("runtime_generation", self.runtime_generation)
+        return self.dispatch_request(WorkerRpcRequest.from_json(envelope)).to_json()
 
     def dispatch_request(self, request: WorkerRpcRequest) -> WorkerRpcResponse:
+        if request.protocol != self.protocol:
+            return self._error(
+                request.request_id,
+                code="protocol_mismatch",
+                message=f"request protocol {request.protocol} does not match worker protocol {self.protocol}",
+                retriable=False,
+            )
+        if request.runtime_generation != self.runtime_generation:
+            return self._error(
+                request.request_id,
+                code="runtime_generation_mismatch",
+                message=(
+                    "request runtime_generation "
+                    f"{request.runtime_generation} does not match worker runtime_generation "
+                    f"{self.runtime_generation}"
+                ),
+                retriable=False,
+            )
         handler = self._request_handlers().get(request.method)
         if handler is None:
             return self._error(
@@ -488,21 +517,30 @@ class TrainerWorkerRuntime:
             raise ValueError(f"request requires trainer_kind={expected_kind}")
         return trainer_payload.require_kind(expected_kind)
 
-    @staticmethod
-    def _ok(request_id: str, payload: JsonDict) -> WorkerRpcResponse:
+    def _ok(self, request_id: str, payload: JsonDict) -> WorkerRpcResponse:
         return WorkerRpcResponse(
             request_id=request_id,
+            protocol=self.protocol,
+            runtime_generation=self.runtime_generation,
+            worker_version=self.worker_version,
             success=True,
             payload=payload,
             error=None,
         )
 
-    @staticmethod
     def _error(
-        request_id: str, *, code: str, message: str, retriable: bool
+        self,
+        request_id: str,
+        *,
+        code: str,
+        message: str,
+        retriable: bool,
     ) -> WorkerRpcResponse:
         return WorkerRpcResponse(
             request_id=request_id,
+            protocol=self.protocol,
+            runtime_generation=self.runtime_generation,
+            worker_version=self.worker_version,
             success=False,
             payload=None,
             error=WorkerRpcError(

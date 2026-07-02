@@ -104,6 +104,8 @@ class TrainingAssignmentBootstrap:
 @dataclass(slots=True)
 class WorkerRpcRequest:
     request_id: str
+    protocol: str
+    runtime_generation: str
     method: str
     session_id: str | None
     payload: JsonDict
@@ -112,6 +114,8 @@ class WorkerRpcRequest:
     def from_json(cls, payload: JsonDict) -> WorkerRpcRequest:
         return cls(
             request_id=str(payload["request_id"]),
+            protocol=str(payload["protocol"]),
+            runtime_generation=str(payload["runtime_generation"]),
             method=str(payload["method"]),
             session_id=(
                 None
@@ -139,6 +143,9 @@ class WorkerRpcError:
 @dataclass(slots=True)
 class WorkerRpcResponse:
     request_id: str
+    protocol: str
+    runtime_generation: str
+    worker_version: str
     success: bool
     payload: JsonDict | None
     error: WorkerRpcError | None
@@ -146,6 +153,9 @@ class WorkerRpcResponse:
     def to_json(self) -> JsonDict:
         return {
             "request_id": self.request_id,
+            "protocol": self.protocol,
+            "runtime_generation": self.runtime_generation,
+            "worker_version": self.worker_version,
             "success": self.success,
             "payload": self.payload,
             "error": None if self.error is None else self.error.to_json(),

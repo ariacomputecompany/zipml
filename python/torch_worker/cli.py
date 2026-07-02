@@ -14,6 +14,8 @@ def build_runtime() -> TrainerWorkerRuntime:
         worker_id=required_env("ZIPML_WORKER_ID"),
         runtime_family=required_env("ZIPML_RUNTIME_FAMILY"),
         protocol=required_env("ZIPML_TRAINER_PROTOCOL"),
+        runtime_generation=required_env("ZIPML_RUNTIME_GENERATION"),
+        worker_version=required_env("ZIPML_RUNTIME_VERSION"),
         paths=paths,
     )
 

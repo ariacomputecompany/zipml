@@ -52,6 +52,10 @@ impl WorkerRuntimeHost {
         self.supervisor.node_identity()
     }
 
+    pub fn runtime_generation(&self) -> &str {
+        self.supervisor.runtime_generation()
+    }
+
     pub fn home(&self) -> &RuntimeHome {
         &self.home
     }

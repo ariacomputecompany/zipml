@@ -712,10 +712,12 @@ pub fn render_worker_runtime_status(
     let mut out = String::new();
     writeln!(
         &mut out,
-        "worker_runtime: network={} node={} machine={} workers={} observed_at={}",
+        "worker_runtime: network={} node={} install={} machine={} home={} workers={} observed_at={}",
         response.network_id,
         response.node.node_id,
+        response.node.install_id,
         response.node.machine_name,
+        response.node.runtime_home.display(),
         response.workers.len(),
         response.observed_at
     )?;
@@ -738,7 +740,7 @@ pub fn render_worker_runtime_status(
     for worker in &response.workers {
         writeln!(
             &mut out,
-            "- worker={} role={:?} workload={:?} status={:?} pid={} restarts={} heartbeat={} error={}",
+            "- worker={} role={:?} workload={:?} status={:?} pid={} restarts={} generation={} version={} protocol={} heartbeat={} error={}",
             worker.worker_id,
             worker.role,
             worker.workload_kind,
@@ -748,6 +750,12 @@ pub fn render_worker_runtime_status(
                 .map(|pid| pid.to_string())
                 .unwrap_or_else(|| "none".to_string()),
             worker.restart_count,
+            worker.runtime_generation,
+            worker.runtime_version,
+            worker
+                .trainer_protocol
+                .map(|protocol| format!("{protocol:?}"))
+                .unwrap_or_else(|| "none".to_string()),
             worker.last_heartbeat_at.as_deref().unwrap_or("none"),
             worker.last_error.as_deref().unwrap_or("none")
         )?;

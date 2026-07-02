@@ -26,6 +26,17 @@ def make_paths(root: Path) -> WorkerPaths:
     )
 
 
+def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerWorkerRuntime:
+    return TrainerWorkerRuntime(
+        worker_id=worker_id,
+        runtime_family=runtime_family,
+        protocol="zipml_trainer_worker_v1",
+        runtime_generation="runtime-gen-test",
+        worker_version="0.1.0",
+        paths=make_paths(root),
+    )
+
+
 class TrainerWorkerRuntimeTests(unittest.TestCase):
     def test_bootstrap_initialization_starts_session_and_publishes_runtime_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,12 +67,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {"ZIPML_TRAINER_BOOTSTRAP_PATH": str(bootstrap_path)},
                 clear=False,
             ):
-                runtime = TrainerWorkerRuntime(
-                    worker_id="trainer-1",
-                    runtime_family="sft",
-                    protocol="zipml_trainer_worker_v1",
-                    paths=make_paths(root),
-                )
+                runtime = make_runtime(root, worker_id="trainer-1", runtime_family="sft")
 
             runtime.paths.ensure()
             runtime.initialize_from_bootstrap()
@@ -262,12 +268,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {"ZIPML_TRAINER_BOOTSTRAP_PATH": str(bootstrap_path)},
                 clear=False,
             ):
-                runtime = TrainerWorkerRuntime(
-                    worker_id="trainer-1",
-                    runtime_family="sft",
-                    protocol="zipml_trainer_worker_v1",
-                    paths=make_paths(root),
-                )
+                runtime = make_runtime(root, worker_id="trainer-1", runtime_family="sft")
 
             runtime.paths.ensure()
             runtime.initialize_from_bootstrap()
@@ -301,12 +302,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
     def test_start_session_checkpoint_and_metrics_are_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            runtime = TrainerWorkerRuntime(
-                worker_id="worker-a",
-                runtime_family="sft",
-                protocol="zipml_trainer_worker_v1",
-                paths=make_paths(root),
-            )
+            runtime = make_runtime(root, worker_id="worker-a", runtime_family="sft")
             runtime.paths.ensure()
 
             response = runtime.handle_request(
@@ -355,18 +351,15 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
     def test_process_pending_requests_writes_response_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            runtime = TrainerWorkerRuntime(
-                worker_id="worker-b",
-                runtime_family="preference",
-                protocol="zipml_trainer_worker_v1",
-                paths=make_paths(root),
-            )
+            runtime = make_runtime(root, worker_id="worker-b", runtime_family="preference")
             runtime.paths.ensure()
             request_path = runtime.paths.requests_dir / "req-1.json"
             request_path.write_text(
                 json.dumps(
                     {
                         "request_id": "req-1",
+                        "protocol": "zipml_trainer_worker_v1",
+                        "runtime_generation": "runtime-gen-test",
                         "method": "health_check",
                         "payload": {},
                     }
@@ -383,15 +376,40 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertIn("status", response["payload"])
             self.assertFalse(request_path.exists())
 
+    def test_handle_request_rejects_protocol_and_generation_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-b", runtime_family="preference")
+            runtime.paths.ensure()
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "req-bad-protocol",
+                    "protocol": "foreign_protocol_v1",
+                    "runtime_generation": "runtime-gen-test",
+                    "method": "health_check",
+                    "payload": {},
+                }
+            )
+            self.assertFalse(response["success"])
+            self.assertEqual(response["error"]["code"], "protocol_mismatch")
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "req-bad-generation",
+                    "protocol": "zipml_trainer_worker_v1",
+                    "runtime_generation": "runtime-gen-other",
+                    "method": "health_check",
+                    "payload": {},
+                }
+            )
+            self.assertFalse(response["success"])
+            self.assertEqual(response["error"]["code"], "runtime_generation_mismatch")
+
     def test_preference_session_runs_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            runtime = TrainerWorkerRuntime(
-                worker_id="worker-pref",
-                runtime_family="preference",
-                protocol="zipml_trainer_worker_v1",
-                paths=make_paths(root),
-            )
+            runtime = make_runtime(root, worker_id="worker-pref", runtime_family="preference")
             runtime.paths.ensure()
 
             start = runtime.handle_request(
@@ -516,12 +534,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
     def test_rl_session_runs_update_and_publishes_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            runtime = TrainerWorkerRuntime(
-                worker_id="worker-rl",
-                runtime_family="rl",
-                protocol="zipml_trainer_worker_v1",
-                paths=make_paths(root),
-            )
+            runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
             runtime.paths.ensure()
 
             start = runtime.handle_request(
@@ -641,12 +654,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
     def test_sft_session_runs_micro_batch_and_writes_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            runtime = TrainerWorkerRuntime(
-                worker_id="worker-sft",
-                runtime_family="sft",
-                protocol="zipml_trainer_worker_v1",
-                paths=make_paths(root),
-            )
+            runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
             runtime.paths.ensure()
             dataset_path = root / "samples.jsonl"
             dataset_path.write_text(

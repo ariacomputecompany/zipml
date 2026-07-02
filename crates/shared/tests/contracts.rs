@@ -171,6 +171,9 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
         node_id: "node-1".to_string(),
         network_id: spec.network_id.clone(),
         device_id: spec.device_id.clone(),
+        runtime_generation: "runtime-1".to_string(),
+        runtime_version: "0.1.0".to_string(),
+        trainer_protocol: None,
         role: spec.role,
         workload_kind: spec.workload_kind,
         status: WorkerProcessStatus::Running,
@@ -187,6 +190,7 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
     };
     let heartbeat = WorkerHeartbeat {
         observed_at: "2026-07-02T00:00:04Z".to_string(),
+        runtime_generation: "runtime-1".to_string(),
         queue_depth: 2,
         inflight_samples: 1,
         drained: false,
@@ -307,12 +311,17 @@ fn trainer_worker_rpc_contracts_round_trip_with_payloads() {
     );
     let request = TrainerWorkerRpcRequest {
         request_id: "req-1".to_string(),
+        protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+        runtime_generation: "runtime-1".to_string(),
         session_id: Some("session-1".to_string()),
         method: TrainerWorkerRpcMethod::RunMicroBatch,
         payload: serde_json::to_value(&payload).expect("serialize trainer worker payload"),
     };
     let response = TrainerWorkerRpcResponse {
         request_id: request.request_id.clone(),
+        protocol: request.protocol,
+        runtime_generation: request.runtime_generation.clone(),
+        worker_version: "0.1.0".to_string(),
         success: true,
         payload: Some(serde_json::json!({
             "loss": 1.25,

@@ -15,6 +15,14 @@ pub struct RuntimeHome {
     root: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeHomeManifest {
+    pub schema_version: u32,
+    pub install_id: String,
+    pub runtime_home: PathBuf,
+    pub created_at: String,
+}
+
 impl RuntimeHome {
     pub fn discover() -> Result<Self, WorkerRuntimeError> {
         let home = std::env::var_os("HOME")
@@ -37,8 +45,28 @@ impl RuntimeHome {
         Ok(())
     }
 
+    pub fn load_or_create_manifest(&self) -> Result<RuntimeHomeManifest, WorkerRuntimeError> {
+        self.ensure_layout()?;
+        let path = self.manifest_path();
+        if path.exists() {
+            return self.read_json(&path);
+        }
+
+        let created_at = now_rfc3339()?;
+        let install_id = hashed_identifier("install", self.root(), &created_at);
+        let manifest = RuntimeHomeManifest {
+            schema_version: 1,
+            install_id,
+            runtime_home: self.root.clone(),
+            created_at,
+        };
+        self.write_json(&path, &manifest)?;
+        Ok(manifest)
+    }
+
     pub fn load_or_create_node_identity(&self) -> Result<NodeIdentity, WorkerRuntimeError> {
         self.ensure_layout()?;
+        let manifest = self.load_or_create_manifest()?;
         let path = self.node_identity_path();
         if path.exists() {
             return self.read_json(&path);
@@ -46,18 +74,28 @@ impl RuntimeHome {
 
         let machine_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string());
         let created_at = now_rfc3339()?;
-        let mut hasher = DefaultHasher::new();
-        machine_name.hash(&mut hasher);
-        created_at.hash(&mut hasher);
-        std::process::id().hash(&mut hasher);
-        let node_id = format!("node-{:016x}", hasher.finish());
+        let node_id =
+            hashed_identifier("node", self.root(), &format!("{machine_name}:{created_at}"));
         let identity = NodeIdentity {
             node_id,
+            install_id: manifest.install_id,
             machine_name,
+            runtime_home: self.root.clone(),
             created_at,
         };
         self.write_json(&path, &identity)?;
         Ok(identity)
+    }
+
+    pub fn next_runtime_generation(&self, node_id: &str) -> Result<String, WorkerRuntimeError> {
+        self.ensure_layout()?;
+        let manifest = self.load_or_create_manifest()?;
+        let created_at = now_rfc3339()?;
+        Ok(hashed_identifier(
+            "runtime",
+            &self.node_dir(node_id),
+            &format!("{}:{created_at}", manifest.install_id),
+        ))
     }
 
     pub fn node_dir(&self, node_id: &str) -> PathBuf {
@@ -182,6 +220,10 @@ impl RuntimeHome {
         self.root.join("node.json")
     }
 
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join("runtime-home.json")
+    }
+
     fn nodes_dir(&self) -> PathBuf {
         self.root.join("nodes")
     }
@@ -189,6 +231,15 @@ impl RuntimeHome {
     fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
+}
+
+fn hashed_identifier(kind: &str, scope: &Path, material: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    kind.hash(&mut hasher);
+    scope.hash(&mut hasher);
+    material.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    format!("{kind}-{:016x}", hasher.finish())
 }
 
 pub(crate) fn now_rfc3339() -> Result<String, WorkerRuntimeError> {

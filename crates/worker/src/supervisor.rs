@@ -20,27 +20,36 @@ use crate::{RuntimeHome, WorkerRuntimeError};
 pub struct WorkerSupervisor {
     home: RuntimeHome,
     node: NodeIdentity,
+    runtime_generation: String,
     workers: BTreeMap<String, ManagedWorker>,
 }
 
 struct ManagedWorker {
     spec: WorkerProcessSpec,
     record: WorkerProcessRecord,
-    child: Child,
+    child: Option<Child>,
 }
 
 impl WorkerSupervisor {
     pub fn new(home: RuntimeHome) -> Result<Self, WorkerRuntimeError> {
         let node = home.load_or_create_node_identity()?;
-        Ok(Self {
+        let runtime_generation = home.next_runtime_generation(&node.node_id)?;
+        let mut supervisor = Self {
             home,
             node,
+            runtime_generation,
             workers: BTreeMap::new(),
-        })
+        };
+        supervisor.recover_persisted_workers()?;
+        Ok(supervisor)
     }
 
     pub fn node_identity(&self) -> &NodeIdentity {
         &self.node
+    }
+
+    pub fn runtime_generation(&self) -> &str {
+        &self.runtime_generation
     }
 
     pub fn launch(
@@ -64,7 +73,7 @@ impl WorkerSupervisor {
             ManagedWorker {
                 spec,
                 record: record.clone(),
-                child,
+                child: Some(child),
             },
         );
         Ok(record)
@@ -78,6 +87,12 @@ impl WorkerSupervisor {
         let Some(managed) = self.workers.get_mut(worker_id) else {
             return Err(WorkerRuntimeError::UnknownWorker(worker_id.to_string()));
         };
+        if heartbeat.runtime_generation != managed.record.runtime_generation {
+            return Err(WorkerRuntimeError::InvalidState(format!(
+                "heartbeat runtime generation mismatch for worker {worker_id}: expected {}, got {}",
+                managed.record.runtime_generation, heartbeat.runtime_generation
+            )));
+        }
         managed.record.status = WorkerProcessStatus::Running;
         managed.record.last_heartbeat_at = Some(heartbeat.observed_at);
         managed.record.last_error = None;
@@ -101,15 +116,42 @@ impl WorkerSupervisor {
 
                 refresh_heartbeat_from_disk(&home, &node_id, managed)?;
 
-                if let Some(status) = managed.child.try_wait()? {
-                    managed.record.pid = None;
-                    managed.record.last_exit_at = Some(now.to_string());
-                    let clean_exit = status.success();
-                    let should_restart = managed.record.restart_count
-                        < managed.spec.restart_policy.max_restarts
-                        && (!clean_exit || managed.spec.restart_policy.restart_on_clean_exit);
-                    if should_restart {
+                if let Some(child) = managed.child.as_mut() {
+                    if let Some(status) = child.try_wait()? {
+                        managed.record.pid = None;
+                        managed.record.last_exit_at = Some(now.to_string());
+                        let clean_exit = status.success();
+                        let should_restart = managed.record.restart_count
+                            < managed.spec.restart_policy.max_restarts
+                            && (!clean_exit || managed.spec.restart_policy.restart_on_clean_exit);
+                        if should_restart {
+                            managed.record.status = WorkerProcessStatus::Restarting;
+                            managed.record.restart_count += 1;
+                            managed.record.restart_epoch += 1;
+                            restart = Some((
+                                managed.spec.clone(),
+                                managed.record.restart_epoch,
+                                managed.record.restart_count,
+                            ));
+                        } else {
+                            managed.record.status = if clean_exit {
+                                WorkerProcessStatus::Exited
+                            } else {
+                                WorkerProcessStatus::Failed
+                            };
+                        }
+                        managed.child = None;
+                    } else if missed_heartbeat(
+                        now,
+                        managed.record.last_heartbeat_at.as_deref(),
+                        managed.spec.heartbeat_ttl_ms,
+                    )? {
+                        child.kill()?;
+                        let _ = child.wait();
+                        managed.record.pid = None;
+                        managed.record.last_exit_at = Some(now.to_string());
                         managed.record.status = WorkerProcessStatus::Restarting;
+                        managed.record.last_error = Some("heartbeat_timeout".to_string());
                         managed.record.restart_count += 1;
                         managed.record.restart_epoch += 1;
                         restart = Some((
@@ -117,29 +159,10 @@ impl WorkerSupervisor {
                             managed.record.restart_epoch,
                             managed.record.restart_count,
                         ));
+                        managed.child = None;
                     } else {
-                        managed.record.status = if clean_exit {
-                            WorkerProcessStatus::Exited
-                        } else {
-                            WorkerProcessStatus::Failed
-                        };
+                        managed.record.pid = Some(child.id());
                     }
-                } else if missed_heartbeat(
-                    now,
-                    managed.record.last_heartbeat_at.as_deref(),
-                    managed.spec.heartbeat_ttl_ms,
-                )? {
-                    managed.child.kill()?;
-                    let _ = managed.child.wait();
-                    managed.record.status = WorkerProcessStatus::Restarting;
-                    managed.record.last_error = Some("heartbeat_timeout".to_string());
-                    managed.record.restart_count += 1;
-                    managed.record.restart_epoch += 1;
-                    restart = Some((
-                        managed.spec.clone(),
-                        managed.record.restart_epoch,
-                        managed.record.restart_count,
-                    ));
                 }
 
                 self.home
@@ -158,7 +181,7 @@ impl WorkerSupervisor {
                     .workers
                     .get_mut(&worker_id)
                     .ok_or_else(|| WorkerRuntimeError::UnknownWorker(worker_id.clone()))?;
-                managed.child = child;
+                managed.child = Some(child);
                 managed.record = record.clone();
                 self.home
                     .write_json(&managed.record.state_path, &managed.record)?;
@@ -267,6 +290,9 @@ impl WorkerSupervisor {
         if spec.trainer_launch.is_some() {
             command.env("ZIPML_HOME", self.home.root());
             command.env("ZIPML_NODE_ID", &self.node.node_id);
+            command.env("ZIPML_INSTALL_ID", &self.node.install_id);
+            command.env("ZIPML_RUNTIME_GENERATION", &self.runtime_generation);
+            command.env("ZIPML_RUNTIME_VERSION", env!("CARGO_PKG_VERSION"));
             command.env("ZIPML_WORKER_ID", &spec.worker_id);
             command.env(
                 "ZIPML_WORKER_CONTROL_DIR",
@@ -322,6 +348,9 @@ impl WorkerSupervisor {
             node_id: self.node.node_id.clone(),
             network_id: spec.network_id.clone(),
             device_id: spec.device_id.clone(),
+            runtime_generation: self.runtime_generation.clone(),
+            runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+            trainer_protocol: spec.trainer_launch.as_ref().map(|launch| launch.protocol),
             role: spec.role,
             workload_kind: spec.workload_kind,
             status,
@@ -371,6 +400,54 @@ impl WorkerSupervisor {
         Ok(())
     }
 
+    fn recover_persisted_workers(&mut self) -> Result<(), WorkerRuntimeError> {
+        let workers_dir = self.home.workers_dir(&self.node.node_id);
+        if !workers_dir.exists() {
+            return Ok(());
+        }
+
+        let now = now_rfc3339()?;
+        for entry in fs::read_dir(workers_dir)? {
+            let path = entry?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let spec_path = path.join("spec.json");
+            let state_path = path.join("state.json");
+            if !spec_path.exists() || !state_path.exists() {
+                continue;
+            }
+
+            let spec: WorkerProcessSpec = self.home.read_json(&spec_path)?;
+            let mut record: WorkerProcessRecord = self.home.read_json(&state_path)?;
+            record.runtime_generation = self.runtime_generation.clone();
+            record.runtime_version = env!("CARGO_PKG_VERSION").to_string();
+            record.trainer_protocol = spec.trainer_launch.as_ref().map(|launch| launch.protocol);
+            if !matches!(
+                record.status,
+                WorkerProcessStatus::Exited | WorkerProcessStatus::Failed
+            ) {
+                record.status = WorkerProcessStatus::Failed;
+                record.pid = None;
+                record.last_exit_at = Some(now.clone());
+                record.last_error = Some("runtime_host_restarted".to_string());
+                self.home.write_json(&state_path, &record)?;
+                self.prepare_worker_control_plane(&spec.worker_id)?;
+            }
+
+            self.workers.insert(
+                spec.worker_id.clone(),
+                ManagedWorker {
+                    spec,
+                    record,
+                    child: None,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
     fn trainer_rpc(
         &self,
         worker_id: &str,
@@ -382,6 +459,11 @@ impl WorkerSupervisor {
             .workers
             .get(worker_id)
             .ok_or_else(|| WorkerRuntimeError::UnknownWorker(worker_id.to_string()))?;
+        if managed.child.is_none() {
+            return Err(WorkerRuntimeError::InvalidState(format!(
+                "worker {worker_id} is not live in the current runtime generation"
+            )));
+        }
         if managed.spec.trainer_launch.is_none() {
             return Err(WorkerRuntimeError::InvalidSpec(format!(
                 "worker {worker_id} is not a trainer worker"
@@ -391,6 +473,11 @@ impl WorkerSupervisor {
         let request_id = next_request_id(worker_id);
         let request = TrainerWorkerRpcRequest {
             request_id: request_id.clone(),
+            protocol: managed
+                .record
+                .trainer_protocol
+                .unwrap_or(shared::TrainerWorkerProtocol::ZipmlTrainerWorkerV1),
+            runtime_generation: managed.record.runtime_generation.clone(),
             session_id: None,
             method,
             payload,
@@ -412,6 +499,7 @@ impl WorkerSupervisor {
         loop {
             if response_path.exists() {
                 let response: TrainerWorkerRpcResponse = self.home.read_json(&response_path)?;
+                validate_rpc_response(managed, &response)?;
                 cleanup_rpc_transport_files(&request_path, &response_path)?;
                 return Ok(response);
             }
@@ -479,10 +567,35 @@ fn validate_worker_process_spec(spec: &WorkerProcessSpec) -> Result<(), WorkerRu
 impl Drop for WorkerSupervisor {
     fn drop(&mut self) {
         for managed in self.workers.values_mut() {
-            let _ = managed.child.kill();
-            let _ = managed.child.wait();
+            if let Some(child) = managed.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
+}
+
+fn validate_rpc_response(
+    managed: &ManagedWorker,
+    response: &TrainerWorkerRpcResponse,
+) -> Result<(), WorkerRuntimeError> {
+    let expected_protocol = managed
+        .record
+        .trainer_protocol
+        .unwrap_or(shared::TrainerWorkerProtocol::ZipmlTrainerWorkerV1);
+    if response.protocol != expected_protocol {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer rpc protocol mismatch for worker {}: expected {:?}, got {:?}",
+            managed.spec.worker_id, expected_protocol, response.protocol
+        )));
+    }
+    if response.runtime_generation != managed.record.runtime_generation {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer rpc runtime generation mismatch for worker {}: expected {}, got {}",
+            managed.spec.worker_id, managed.record.runtime_generation, response.runtime_generation
+        )));
+    }
+    Ok(())
 }
 
 fn missed_heartbeat(
@@ -513,6 +626,12 @@ fn refresh_heartbeat_from_disk(
         return Ok(());
     }
     let heartbeat: WorkerHeartbeat = home.read_json(&path)?;
+    if heartbeat.runtime_generation != managed.record.runtime_generation {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "stale heartbeat runtime generation for worker {}: expected {}, got {}",
+            managed.spec.worker_id, managed.record.runtime_generation, heartbeat.runtime_generation
+        )));
+    }
     if managed.record.last_heartbeat_at.as_deref() != Some(heartbeat.observed_at.as_str()) {
         managed.record.last_heartbeat_at = Some(heartbeat.observed_at);
         managed.record.status = WorkerProcessStatus::Running;
@@ -551,6 +670,9 @@ mod tests {
         let tempdir = TempDir::new().expect("tempdir");
         let home = RuntimeHome::new(tempdir.path());
 
+        let manifest = home
+            .load_or_create_manifest()
+            .expect("manifest should be created");
         let first = home
             .load_or_create_node_identity()
             .expect("identity should be created");
@@ -559,7 +681,11 @@ mod tests {
             .expect("identity should be reloaded");
 
         assert_eq!(first, second);
+        assert_eq!(first.install_id, manifest.install_id);
+        assert_eq!(first.runtime_home, tempdir.path());
+        assert_eq!(manifest.runtime_home, tempdir.path());
         assert!(home.root().join("node.json").exists());
+        assert!(home.root().join("runtime-home.json").exists());
         assert!(home.root().join("nodes").exists());
         assert!(home.root().join("logs").exists());
     }
@@ -742,6 +868,7 @@ mod tests {
                 "worker-timeout",
                 WorkerHeartbeat {
                     observed_at: "2026-07-01T00:00:00Z".to_string(),
+                    runtime_generation: supervisor.runtime_generation().to_string(),
                     queue_depth: 0,
                     inflight_samples: 0,
                     drained: false,
@@ -760,6 +887,45 @@ mod tests {
             .worker_record("worker-timeout")
             .expect("worker record");
         assert_eq!(record.status, WorkerProcessStatus::Restarting);
+    }
+
+    #[test]
+    fn supervisor_recovers_persisted_live_worker_as_failed_after_runtime_restart() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let home = RuntimeHome::new(tempdir.path());
+        let stale_generation = {
+            let mut supervisor = WorkerSupervisor::new(home.clone()).expect("supervisor");
+            let record = supervisor
+                .launch(WorkerProcessSpec {
+                    worker_id: "worker-recover".to_string(),
+                    network_id: "net-1".to_string(),
+                    device_id: "device-1".to_string(),
+                    role: RoleKind::Learner,
+                    workload_kind: WorkloadKind::AdapterSft,
+                    command: vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "sleep 1".to_string(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                    trainer_launch: None,
+                    heartbeat_ttl_ms: 1_000,
+                    restart_policy: RestartPolicy::default(),
+                    capacity_units: 2,
+                })
+                .expect("launch");
+            record.runtime_generation
+        };
+
+        let recovered = WorkerSupervisor::new(home).expect("recovered supervisor");
+        let record = recovered
+            .worker_record("worker-recover")
+            .expect("recovered record");
+        assert_eq!(record.status, WorkerProcessStatus::Failed);
+        assert_eq!(record.last_error.as_deref(), Some("runtime_host_restarted"));
+        assert_ne!(record.runtime_generation, stale_generation);
+        assert!(record.pid.is_none());
     }
 
     #[test]
