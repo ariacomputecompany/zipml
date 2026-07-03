@@ -12,6 +12,7 @@ use shared::{
 };
 
 use crate::agent_backend::AgentEnvironmentBackend;
+use crate::host_agent_backend::HostAgentEnvironmentBackend;
 use crate::agent_verifier::evaluate_agent_session;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +60,7 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         validate_contract(&contract)?;
         validate_template(&template)?;
         let now = now_rfc3339()?;
-        Ok(Self {
+        let mut runtime = Self {
             backend,
             session: AgentTaskSession {
                 session_id: format!("agent-session-{}", contract.contract_id),
@@ -72,7 +73,10 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
             },
             verifier_policy,
             pending_faults: Vec::new(),
-        })
+        };
+        runtime.backend.initialize_session(&runtime.session)?;
+        runtime.backend.persist_session(&runtime.session)?;
+        Ok(runtime)
     }
 
     pub fn backend(&self) -> &B {
@@ -91,7 +95,11 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         self.pending_faults.push(fault);
     }
 
-    pub fn start_turn(&mut self, turn_id: &str, user_request: &str) {
+    pub fn start_turn(
+        &mut self,
+        turn_id: &str,
+        user_request: &str,
+    ) -> Result<(), AgentEnvironmentError> {
         self.session.turns.push(AgentTurnRecord {
             turn_id: turn_id.to_string(),
             user_request: user_request.to_string(),
@@ -104,6 +112,8 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
             response_json: None,
             schema_violations: Vec::new(),
         });
+        self.backend.persist_session(&self.session)?;
+        Ok(())
     }
 
     pub fn execute_tool(
@@ -127,6 +137,7 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
             .tool_results
             .push(result.clone());
         self.session.updated_at = now_rfc3339()?;
+        self.backend.persist_session(&self.session)?;
         Ok(result)
     }
 
@@ -168,6 +179,7 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         }
 
         self.session.updated_at = now_rfc3339()?;
+        self.backend.persist_session(&self.session)?;
         Ok(())
     }
 
@@ -181,6 +193,27 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
             .iter()
             .position(|turn| turn.turn_id == turn_id)
             .ok_or_else(|| AgentEnvironmentError::TurnNotFound(turn_id.to_string()))
+    }
+}
+
+impl AgentEnvironmentRuntime<HostAgentEnvironmentBackend> {
+    pub fn resume(
+        backend: HostAgentEnvironmentBackend,
+        session_id: &str,
+        verifier_policy: AgentVerifierPolicy,
+    ) -> Result<Self, AgentEnvironmentError> {
+        let session = backend.load_session(session_id)?;
+        validate_contract(&session.contract)?;
+        validate_template(&session.template)?;
+        let mut runtime = Self {
+            backend,
+            session,
+            verifier_policy,
+            pending_faults: Vec::new(),
+        };
+        runtime.backend.initialize_session(&runtime.session)?;
+        runtime.backend.persist_session(&runtime.session)?;
+        Ok(runtime)
     }
 }
 
