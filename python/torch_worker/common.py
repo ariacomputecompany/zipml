@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,23 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
+def atomic_text_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_path.write_text(content, encoding="utf-8")
     tmp_path.replace(path)
+
+
+def atomic_json_write(path: Path, payload: Any) -> None:
+    atomic_text_write(path, json.dumps(payload, indent=2, sort_keys=True))
+
+
+def canonical_json(payload: Any) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def sha256_json(payload: Any) -> str:
+    return sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def required_env(name: str) -> str:

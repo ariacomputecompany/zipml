@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .asset_contracts import normalize_sft_assets, persist_asset_contract
 from .common import atomic_json_write, require_torch, utc_now
 from .models import (
     JsonDict,
@@ -35,8 +36,11 @@ class SftBackend:
         identity = request["identity"]
         job = identity["job"]
         update_mode = identity["update_mode"]
-        assets = copy.deepcopy(payload.assets)
+        assets = normalize_sft_assets(request, payload.assets, payload.config)
         config = copy.deepcopy(payload.config)
+        artifact_root = Path(str(config["artifact_root"]))
+        (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
+        (artifact_root / "exports").mkdir(parents=True, exist_ok=True)
 
         if job["model_version_id"] != assets["model"]["model_version_id"]:
             raise ValueError(
@@ -77,6 +81,7 @@ class SftBackend:
             token_to_id=self.kernel.build_token_to_id(assets["tokenizer"]),
             base_weights=tensor(assets["model"]["base_weights"]),
         )
+        persist_asset_contract(artifact_root, assets)
         return {
             "session_id": session.session_id,
             "backend_name": "pytorch_sft",
@@ -94,6 +99,14 @@ class SftBackend:
             / checkpoint["record"]["checkpoint_id"]
             / "state.json"
         )
+        asset_contract_path = checkpoint_path.with_name("asset_manifest.json")
+        if asset_contract_path.exists():
+            persisted_contract = json.loads(asset_contract_path.read_text(encoding="utf-8"))
+            current_contract = state.assets["manifest"]
+            if persisted_contract["revision_identity"] != current_contract["revision_identity"]:
+                raise ValueError(
+                    "checkpoint asset manifest revision does not match current sft session assets"
+                )
         persisted = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         state.trainer_state = self.kernel.tensorize_state(persisted["state"])
         state.gradients = self.kernel.empty_gradients(state.assets, state.trainer_state)
@@ -183,6 +196,7 @@ class SftBackend:
                 "lineage_id": checkpoint["artifact_lineage"]["lineage_id"],
             },
         )
+        persist_asset_contract(directory, state.assets)
         state.session.checkpoint_path = str(directory / "state.json")
         return {
             "session_id": state.session.session_id,
@@ -209,6 +223,11 @@ class SftBackend:
                 "merged_weights": merged_weights.tolist(),
             },
         )
+        persist_asset_contract(directory, state.assets)
+        atomic_json_write(directory / "tokenizer.json", state.assets["tokenizer"])
+        atomic_json_write(directory / "model.json", state.assets["model"])
+        if state.assets.get("adapter") is not None:
+            atomic_json_write(directory / "adapter.json", state.assets["adapter"])
         publication_repo = export.get("publication_repo")
         if publication_repo is not None:
             atomic_json_write(directory / "publication_repo.json", publication_repo)

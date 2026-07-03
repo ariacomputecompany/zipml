@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from .asset_contracts import normalize_rl_assets, persist_asset_contract
 from .common import atomic_json_write, utc_now
 from .models import (
     JsonDict,
@@ -32,7 +33,7 @@ class RlBackend:
         request = payload.request
         identity = request["identity"]
         config = payload.config
-        assets = payload.assets
+        assets = normalize_rl_assets(request, payload.assets, config)
         job = identity["job"]
         if job["model_version_id"] != assets["model_version_id"]:
             raise ValueError(
@@ -49,6 +50,7 @@ class RlBackend:
         artifact_root = Path(config["artifact_root"])
         (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
         (artifact_root / "publications").mkdir(parents=True, exist_ok=True)
+        persist_asset_contract(artifact_root, assets)
         session = WorkerSession(
             session_id=f"native-rl:{job['job_id']}:{identity['assignment']['device_id']}",
             runtime_family="rl",
@@ -83,12 +85,24 @@ class RlBackend:
         if state_ref in state.checkpoints:
             persisted = copy.deepcopy(state.checkpoints[state_ref])
         else:
-            bundle_path = (
+            checkpoint_directory = (
                 Path(state.config["artifact_root"])
                 / "checkpoints"
                 / checkpoint["record"]["checkpoint_id"]
-                / "state.json"
             )
+            manifest_path = checkpoint_directory / "asset_manifest.json"
+            if manifest_path.exists():
+                persisted_manifest = self._read_json(manifest_path)
+                current_manifest = cast(JsonDict, state.assets["manifest"])
+                if (
+                    persisted_manifest["revision_identity"]
+                    != current_manifest["revision_identity"]
+                ):
+                    raise ValueError(
+                        "checkpoint asset manifest revision "
+                        "does not match current rl session assets"
+                    )
+            bundle_path = checkpoint_directory / "state.json"
             persisted = self._read_json(bundle_path)
         if persisted["backend_state_reference"] != state_ref:
             raise ValueError(
@@ -251,6 +265,7 @@ class RlBackend:
         )
         directory.mkdir(parents=True, exist_ok=True)
         atomic_json_write(directory / "state.json", bundle)
+        persist_asset_contract(directory, state.assets)
         state.checkpoints[checkpoint["backend_state_reference"]] = copy.deepcopy(bundle)
         state.snapshot.last_checkpoint_id = checkpoint["record"]["checkpoint_id"]
         state.snapshot.last_backend_state_reference = checkpoint["backend_state_reference"]
@@ -278,6 +293,10 @@ class RlBackend:
             / f"{publication['publication_id']}.json"
         )
         atomic_json_write(path, bundle)
+        publication_directory = Path(state.config["artifact_root"]) / "publications" / publication[
+            "publication_id"
+        ]
+        persist_asset_contract(publication_directory, state.assets)
         return publication
 
     def require_session(self, session_id: str | None) -> RlSessionState:

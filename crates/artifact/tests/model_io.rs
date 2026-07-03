@@ -308,6 +308,14 @@ fn hugging_face_publication_includes_tokenizer_and_adapter_assets() {
                 None,
                 8_192,
             ),
+            trainer_component(
+                "optimizer-rank-0",
+                ArtifactKind::OptimizerStateShard,
+                ArtifactFormat::Npz,
+                Some(RoleKind::Learner),
+                Some("rank-0".to_string()),
+                4_096,
+            ),
         ],
     })
     .expect("materialization should succeed");
@@ -325,6 +333,9 @@ fn hugging_face_publication_includes_tokenizer_and_adapter_assets() {
         export_quantization: None,
         include_tokenizer: true,
         include_adapter: true,
+        include_optimizer_state: true,
+        optimizer_shard_count: 1,
+        include_replay_bindings: false,
         created_at: "2026-07-02T11:00:00Z".to_string(),
     })
     .expect("publication should succeed");
@@ -338,6 +349,62 @@ fn hugging_face_publication_includes_tokenizer_and_adapter_assets() {
         .assets
         .iter()
         .any(|asset| asset.asset_kind == HuggingFaceAssetKind::AdapterWeights));
+    assert!(publication
+        .assets
+        .iter()
+        .any(|asset| asset.asset_kind == HuggingFaceAssetKind::OptimizerShard));
+}
+
+#[test]
+fn hugging_face_publication_can_include_replay_bindings() {
+    let checkpoint = checkpoint_record();
+    let plan = materialize_checkpoint(&CheckpointMaterializationRequest {
+        checkpoint: checkpoint.clone(),
+        created_by_device_id: "device-1".to_string(),
+        role: RoleKind::Learner,
+        source_tier: ArtifactTier::Hot,
+        target_tier: ArtifactTier::Warm,
+        chunk_size_bytes: 8_192,
+        resumable: true,
+        retention_class: RetentionClass::PublishedVersion,
+        keep_hot_until: None,
+        keep_warm_until: None,
+        delete_after: "2027-01-01T00:00:00Z".to_string(),
+        components: vec![trainer_component(
+            "replay-bundle",
+            ArtifactKind::ReplayTraceBundle,
+            ArtifactFormat::Jsonl,
+            None,
+            None,
+            2_048,
+        )],
+    })
+    .expect("materialization should succeed");
+
+    let publication = plan_hugging_face_publication(&HuggingFacePublicationRequest {
+        repo: HuggingFaceRepoRef {
+            repo_id: "org/model-replay".to_string(),
+            revision: "main".to_string(),
+        },
+        model_version: model_version(),
+        checkpoint,
+        checkpoint_manifest: plan.manifest,
+        adapter_version: None,
+        export_precision: "bf16".to_string(),
+        export_quantization: None,
+        include_tokenizer: false,
+        include_adapter: false,
+        include_optimizer_state: false,
+        optimizer_shard_count: 0,
+        include_replay_bindings: true,
+        created_at: "2026-07-02T11:00:00Z".to_string(),
+    })
+    .expect("replay publication should succeed");
+
+    assert!(publication
+        .assets
+        .iter()
+        .any(|asset| asset.asset_kind == HuggingFaceAssetKind::ReplayBindings));
 }
 
 #[test]
@@ -377,6 +444,9 @@ fn hugging_face_publication_requires_adapter_when_requested() {
         export_quantization: None,
         include_tokenizer: true,
         include_adapter: true,
+        include_optimizer_state: false,
+        optimizer_shard_count: 0,
+        include_replay_bindings: false,
         created_at: "2026-07-02T11:00:00Z".to_string(),
     })
     .expect_err("adapter publication should require adapter metadata");
@@ -421,6 +491,9 @@ fn hugging_face_publication_rejects_invalid_repo_ref() {
         export_quantization: None,
         include_tokenizer: true,
         include_adapter: false,
+        include_optimizer_state: false,
+        optimizer_shard_count: 0,
+        include_replay_bindings: false,
         created_at: "2026-07-02T11:00:00Z".to_string(),
     })
     .expect_err("invalid repo should fail");

@@ -470,6 +470,9 @@ impl<B: LocalTrainerBackend> SftLearnerRuntime<B> {
             export_quantization: None,
             include_tokenizer: true,
             include_adapter: self.identity.update_mode == LearnerUpdateMode::Adapter,
+            include_optimizer_state: true,
+            optimizer_shard_count: checkpoint.optimizer_state_shards.len() as u32,
+            include_replay_bindings: false,
             created_at: now.clone(),
         })
         .map_err(model_io_error)?;

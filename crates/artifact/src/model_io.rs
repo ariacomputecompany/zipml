@@ -124,6 +124,9 @@ pub struct HuggingFacePublicationRequest {
     pub export_quantization: Option<String>,
     pub include_tokenizer: bool,
     pub include_adapter: bool,
+    pub include_optimizer_state: bool,
+    pub optimizer_shard_count: u32,
+    pub include_replay_bindings: bool,
     pub created_at: String,
 }
 
@@ -459,7 +462,25 @@ pub fn plan_hugging_face_publication(
         return Err(ModelIoError::MissingAdapterVersion);
     }
     if request.include_tokenizer {
-        require_component(&request.checkpoint_manifest.components, "tokenizer")?;
+        require_component(
+            &request.checkpoint_manifest.components,
+            "tokenizer",
+            HuggingFaceAssetKind::Tokenizer,
+        )?;
+    }
+    if request.include_optimizer_state {
+        require_component(
+            &request.checkpoint_manifest.components,
+            "optimizer",
+            HuggingFaceAssetKind::OptimizerShard,
+        )?;
+    }
+    if request.include_replay_bindings {
+        require_component(
+            &request.checkpoint_manifest.components,
+            "replay",
+            HuggingFaceAssetKind::ReplayBindings,
+        )?;
     }
 
     let adapter_version = request.adapter_version.as_ref();
@@ -553,6 +574,36 @@ pub fn plan_hugging_face_publication(
                     .unwrap_or_default(),
             ),
         ]);
+    }
+    if request.include_optimizer_state {
+        assets.extend((0..request.optimizer_shard_count).map(|index| {
+            hf_asset(
+                &format!("optimizer/optimizer-rank-{index:05}.npz"),
+                HuggingFaceAssetKind::OptimizerShard,
+                ArtifactFormat::Npz,
+                request.checkpoint_manifest.chunk_size_bytes,
+            )
+        }));
+        assets.push(hf_asset(
+            "optimizer/scheduler_state.json",
+            HuggingFaceAssetKind::SchedulerState,
+            ArtifactFormat::Jsonl,
+            4_096,
+        ));
+        assets.push(hf_asset(
+            "optimizer/scaler_state.json",
+            HuggingFaceAssetKind::ScalerState,
+            ArtifactFormat::Jsonl,
+            4_096,
+        ));
+    }
+    if request.include_replay_bindings {
+        assets.push(hf_asset(
+            "replay/replay_bindings.json",
+            HuggingFaceAssetKind::ReplayBindings,
+            ArtifactFormat::Jsonl,
+            16_384,
+        ));
     }
     validate_asset_paths(&assets)?;
 
@@ -756,14 +807,13 @@ fn require_asset(
 fn require_component(
     components: &[ArtifactComponentManifest],
     expected_component: &str,
+    asset_kind: HuggingFaceAssetKind,
 ) -> Result<(), ModelIoError> {
     components
         .iter()
         .any(|component| component.component_id.contains(expected_component))
         .then_some(())
-        .ok_or(ModelIoError::MissingRequiredAsset(
-            HuggingFaceAssetKind::Tokenizer,
-        ))
+        .ok_or(ModelIoError::MissingRequiredAsset(asset_kind))
 }
 
 fn hf_asset(

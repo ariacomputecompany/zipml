@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
-from .common import require_torch, torch_is_available
+from .common import atomic_json_write, require_torch, torch_is_available
 from .models import (
     JsonDict,
     RolloutActivatePolicyPayload,
@@ -695,7 +695,10 @@ class RolloutBackend:
         safetensors = _require_safetensors_module()
         with safetensors.safe_open(asset.path, framework="pt", device="cpu") as handle:
             metadata = dict(handle.metadata() or {})
-            tensors = {key: handle.get_tensor(key).to(device=device, dtype=dtype) for key in handle.keys()}
+            tensors = {
+                key: handle.get_tensor(key).to(device=device, dtype=dtype)
+                for key in handle.keys()
+            }
         asset_kind = _metadata_string(metadata, "asset_kind")
         if asset_kind != expected_asset_kind:
             raise ValueError(
@@ -1016,7 +1019,9 @@ class RolloutBackend:
         )
         state.execution_surface = execution_surface
 
-    def _require_loaded_session(self, session_id: str, state: RolloutSessionState) -> _LoadedRolloutSession:
+    def _require_loaded_session(
+        self, session_id: str, state: RolloutSessionState
+    ) -> _LoadedRolloutSession:
         loaded = self.loaded_sessions.get(session_id)
         if loaded is None:
             loaded = self._load_runtime_from_inventory(session_id, state)
@@ -1144,6 +1149,15 @@ class RolloutBackend:
         self.loaded_sessions[session.session_id] = self._load_runtime_from_inventory(
             session.session_id,
             state,
+        )
+        atomic_json_write(asset_root / "asset_manifest.json", payload.assets.get("manifest", {}))
+        atomic_json_write(
+            asset_root / "asset_inventory.json",
+            {
+                "validated": bool(asset_validation.get("validated")),
+                "manifest_identity": asset_validation.get("manifest_identity"),
+                "assets": asset_inventory,
+            },
         )
         self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(session.session_id)
@@ -1498,7 +1512,8 @@ class RolloutBackend:
         generation = loaded.latest_generations.get(prompt_id)
         if generation is None:
             raise ValueError(
-                f"rollout reward/verifier inference requires prior generation for prompt_id {prompt_id}"
+                "rollout reward/verifier inference requires prior generation "
+                f"for prompt_id {prompt_id}"
             )
         token_ids = [*prompt_token_ids, *generation.completion_token_ids]
         if len(token_ids) > loaded.max_sequence_length:

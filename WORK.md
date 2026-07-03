@@ -7,14 +7,6 @@
 - Make backend selection and placement fail closed when a requested workload cannot run correctly on the target machine.
 - Keep upstream PyTorch as the tensor and autograd engine for v0, then vendor and surgically internalize the required PyTorch source surface only after baseline throughput, latency, memory, and refit measurements exist.
 
-## Asset IO And Contracts
-
-- Standardize tokenizer, model config, safetensors weights, adapter assets, dtype policy, sequence-length limits, and backend requirements behind one strict runtime manifest contract.
-- Implement asset integrity verification with revision identity, content hashes, compatibility checks, and shape validation across policy, reference, reward, and verifier bundles.
-- Implement native Hugging Face import and export for base models, adapters, tokenizers, optimizer shards, merged exports, and replay bundles.
-- Refuse partial, incompatible, or shape-invalid asset sets before worker startup rather than tolerating degraded execution.
-- Implement resumable artifact transfer, artifact retention, artifact cleanup, and integrity verification for large model and replay assets.
-
 ## Rollout Runtime
 
 - Replace the current custom one-sample rollout loop with real batched causal language model generation over loaded model weights.

@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from python.tests.rollout_assets import write_rollout_assets
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
+
+from python.tests.rollout_assets import write_rollout_assets
 
 LIVE_ROLLOUT_DEPS = all(
     importlib.util.find_spec(module_name) is not None
@@ -589,7 +590,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
 
             self.assertEqual(payload["capabilities"]["supported_runtime_families"], ["rollout"])
             self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["rollout"])
-            self.assertEqual(payload["capabilities"]["process_model"], "separate_supervised_process")
+            self.assertEqual(
+                payload["capabilities"]["process_model"],
+                "separate_supervised_process",
+            )
             self.assertEqual(payload["capabilities"]["supported_model_families"], [
                 "bigram_causal_lm",
                 "sequence_scorer_head",
@@ -773,6 +777,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(start["success"])
+            self.assertTrue((root / "artifacts" / "asset_manifest.json").exists())
+            self.assertTrue((root / "artifacts" / "asset_inventory.json").exists())
             session_id = start["payload"]["session_id"]
 
             update = runtime.handle_request(
@@ -824,6 +830,9 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "state.json").exists()
             )
+            self.assertTrue(
+                (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "asset_manifest.json").exists()
+            )
 
             publication = runtime.handle_request(
                 {
@@ -843,6 +852,63 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 (root / "artifacts" / "publications" / "pub-7.json").exists()
             )
+            self.assertTrue(
+                (
+                    root
+                    / "artifacts"
+                    / "publications"
+                    / "pub-7"
+                    / "asset_manifest.json"
+                ).exists()
+            )
+
+    def test_rl_start_session_rejects_mismatched_model_asset_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
+            runtime.paths.ensure()
+
+            start = runtime.handle_request(
+                {
+                    "request_id": "rl-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "assets": {
+                            "model_version_id": "model-v2",
+                            "adapter_version_id": None,
+                        },
+                        "config": {
+                            "algorithm": "ppo",
+                            "learning_rate_micros": 50000,
+                            "clip_range_micros": 200000,
+                            "value_loss_coef_micros": 500000,
+                            "kl_coef_micros": 80000,
+                            "entropy_coef_micros": 10000,
+                            "max_grad_norm_micros": 1000000,
+                            "minibatch_target_samples": 8,
+                            "gradient_accumulation_steps": 4,
+                            "reward_normalization_epsilon_micros": 1000,
+                            "off_policy_clip_micros": 250000,
+                            "initial_loss_scale": 128.0,
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-rl-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": None,
+                                },
+                                "assignment": {"device_id": "device-1"},
+                            }
+                        },
+                    },
+                }
+            )
+
+            self.assertFalse(start["success"])
+            self.assertIn("model_version_id", start["error"]["message"])
 
     def test_rollout_state_persists_and_recovers_across_runtime_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1155,6 +1221,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(start_response["success"])
+            self.assertTrue((root / "artifacts" / "asset_manifest.json").exists())
+            self.assertTrue((root / "artifacts" / "asset_inventory.json").exists())
             session_id = start_response["payload"]["session_id"]
 
             micro_batch = runtime.handle_request(
@@ -1216,6 +1284,97 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(checkpoint["success"])
             self.assertTrue((root / "artifacts" / "checkpoints" / "ckpt-1" / "state.json").exists())
+            self.assertTrue(
+                (root / "artifacts" / "checkpoints" / "ckpt-1" / "asset_manifest.json").exists()
+            )
+
+            export = runtime.handle_request(
+                {
+                    "request_id": "req-export",
+                    "session_id": session_id,
+                    "method": "publish_export",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "export": {
+                            "publication_id": "pub-1",
+                            "artifact_id": "export-1",
+                            "artifact_kind": "merged_model",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                            "merged_model_version_id": "merged-v1",
+                            "checkpoint_id": "ckpt-1",
+                            "publication_assets": [],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(export["success"])
+            self.assertTrue(
+                (
+                    root / "artifacts" / "exports" / "export-1" / "asset_manifest.json"
+                ).exists()
+            )
+            self.assertTrue(
+                (root / "artifacts" / "exports" / "export-1" / "tokenizer.json").exists()
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_sft_start_session_rejects_shape_invalid_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
+            runtime.paths.ensure()
+
+            response = runtime.handle_request(
+                {
+                    "request_id": "req-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "update_mode": "adapter",
+                            }
+                        },
+                        "assets": {
+                            "tokenizer": {
+                                "vocab": ["<pad>", "<bos>", "<eos>", "<unk>"],
+                                "pad_token_id": 0,
+                                "bos_token_id": 1,
+                                "eos_token_id": 2,
+                                "unk_token_id": 3,
+                            },
+                            "model": {
+                                "model_version_id": "model-v1",
+                                "tokenizer_revision": "tok-r1",
+                                "sequence_length": 32,
+                                "base_weights": [[0.0, 0.0], [0.0, 0.0]],
+                            },
+                            "adapter": {
+                                "adapter_version_id": "adapter-v1",
+                                "rank": 2,
+                                "alpha": 8.0,
+                            },
+                        },
+                        "config": {
+                            "learning_rate": 0.05,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "warmup_steps": 1,
+                            "precision": "bf16",
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                    },
+                }
+            )
+
+            self.assertFalse(response["success"])
+            self.assertIn("vocab size", response["error"]["message"])
 
     @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_handles_policy_activation_generation_and_refit(self) -> None:

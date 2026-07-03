@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import cast
+
+from .common import atomic_json_write, sha256_json
+from .models import JsonDict
+
+_PRECISIONS = {"float32", "float16", "bfloat16", "fp32", "fp16", "bf16"}
+_RL_ALGORITHMS = {"ppo", "grpo"}
+
+
+def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -> JsonDict:
+    normalized = copy.deepcopy(assets)
+    identity = _require_json_dict(request, "identity")
+    job = _require_json_dict(identity, "job")
+    update_mode = _require_string(identity, "update_mode")
+    tokenizer = _require_json_dict(normalized, "tokenizer")
+    model = _require_json_dict(normalized, "model")
+    precision = _normalize_precision(_require_string(config, "precision"))
+    artifact_root = _artifact_root(config)
+
+    vocab_value = tokenizer.get("vocab")
+    if not isinstance(vocab_value, list) or not vocab_value:
+        raise ValueError("sft tokenizer vocab must be a non-empty list")
+    vocab = cast(list[object], vocab_value)
+    token_list = [str(token) for token in vocab]
+    if len(set(token_list)) != len(token_list):
+        raise ValueError("sft tokenizer vocab contains duplicate tokens")
+    _validate_special_token(tokenizer, "pad_token_id", len(token_list))
+    _validate_special_token(tokenizer, "bos_token_id", len(token_list))
+    _validate_special_token(tokenizer, "eos_token_id", len(token_list))
+    _validate_special_token(tokenizer, "unk_token_id", len(token_list))
+
+    if _require_string(model, "model_version_id") != _require_string(job, "model_version_id"):
+        raise ValueError("sft model asset does not match job model_version_id")
+    sequence_length = _require_positive_int(model, "sequence_length")
+    if sequence_length < 2:
+        raise ValueError("sft model sequence_length must be at least 2")
+
+    base_weights_value = model.get("base_weights")
+    if not isinstance(base_weights_value, list) or not base_weights_value:
+        raise ValueError("sft model base_weights must be a non-empty matrix")
+    base_weights = cast(list[object], base_weights_value)
+    row_count = len(base_weights)
+    if row_count != len(token_list):
+        raise ValueError("sft base_weights row count must equal tokenizer vocab size")
+    column_count = _validate_numeric_matrix(base_weights, "sft model base_weights")
+    if column_count != len(token_list):
+        raise ValueError("sft base_weights column count must equal tokenizer vocab size")
+
+    adapter = normalized.get("adapter")
+    if update_mode == "adapter":
+        adapter_payload = _require_json_dict(normalized, "adapter")
+        adapter_version_id = _require_string(job, "adapter_version_id")
+        if _require_string(adapter_payload, "adapter_version_id") != adapter_version_id:
+            raise ValueError("sft adapter asset does not match job adapter_version_id")
+        rank = _require_positive_int(adapter_payload, "rank")
+        if rank > len(token_list):
+            raise ValueError("sft adapter rank cannot exceed tokenizer vocab size")
+        alpha = _require_positive_float(adapter_payload, "alpha")
+        adapter_payload["rank"] = rank
+        adapter_payload["alpha"] = alpha
+    elif adapter is not None:
+        adapter_payload = _require_json_dict(normalized, "adapter")
+        adapter_payload["rank"] = _require_positive_int(adapter_payload, "rank")
+        adapter_payload["alpha"] = _require_positive_float(adapter_payload, "alpha")
+
+    tokenizer_revision = _require_string(model, "tokenizer_revision")
+    tokenizer_contract = _component_contract(
+        logical_name="tokenizer",
+        asset_kind="tokenizer",
+        revision_identity=tokenizer_revision,
+        format_name="json",
+        shape={"vocab_size": len(token_list)},
+        payload=tokenizer,
+        storage_uri=f"file://{artifact_root / 'exports' / 'tokenizer.json'}",
+    )
+    model_contract = _component_contract(
+        logical_name="model",
+        asset_kind="model_weights",
+        revision_identity=_require_optional_string(model, "revision_identity")
+        or f"{model['model_version_id']}:{tokenizer_revision}:{sha256_json(base_weights)}",
+        format_name="json",
+        shape={
+            "rows": row_count,
+            "cols": column_count,
+            "max_sequence_length": sequence_length,
+        },
+        payload=model,
+        storage_uri=f"file://{artifact_root / 'exports' / 'model.json'}",
+    )
+    manifest_assets: JsonDict = {
+        "tokenizer": tokenizer_contract,
+        "model": model_contract,
+    }
+    if adapter is not None:
+        adapter_payload = _require_json_dict(normalized, "adapter")
+        manifest_assets["adapter"] = _component_contract(
+            logical_name="adapter",
+            asset_kind="adapter_config",
+            revision_identity=_require_string(adapter_payload, "adapter_version_id"),
+            format_name="json",
+            shape={
+                "rank": int(adapter_payload["rank"]),
+                "alpha": float(adapter_payload["alpha"]),
+            },
+            payload=adapter_payload,
+            storage_uri=f"file://{artifact_root / 'exports' / 'adapter.json'}",
+        )
+
+    normalized["manifest"] = _manifest_contract(
+        runtime_family="sft",
+        model_version_id=_require_string(job, "model_version_id"),
+        adapter_version_id=_require_optional_string(job, "adapter_version_id"),
+        execution={
+            "backend": "pytorch",
+            "precision": precision,
+            "max_sequence_length": sequence_length,
+            "artifact_root": str(artifact_root),
+            "update_mode": update_mode,
+        },
+        assets=manifest_assets,
+    )
+    normalized["inventory"] = {
+        "validated": True,
+        "manifest_identity": normalized["manifest"]["revision_identity"],
+        "assets": manifest_assets,
+    }
+    return normalized
+
+
+def normalize_rl_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -> JsonDict:
+    normalized = copy.deepcopy(assets)
+    identity = _require_json_dict(request, "identity")
+    job = _require_json_dict(identity, "job")
+    algorithm = _require_string(config, "algorithm").lower()
+    if algorithm not in _RL_ALGORITHMS:
+        raise ValueError(f"unsupported rl algorithm {algorithm!r}")
+    artifact_root = _artifact_root(config)
+    for name in (
+        "learning_rate_micros",
+        "clip_range_micros",
+        "value_loss_coef_micros",
+        "kl_coef_micros",
+        "entropy_coef_micros",
+        "max_grad_norm_micros",
+        "minibatch_target_samples",
+        "gradient_accumulation_steps",
+        "reward_normalization_epsilon_micros",
+        "off_policy_clip_micros",
+    ):
+        _require_non_negative_int(config, name)
+    if _require_positive_float(config, "initial_loss_scale") <= 0.0:
+        raise ValueError("rl initial_loss_scale must be positive")
+
+    model_version_id = _require_string(normalized, "model_version_id")
+    if model_version_id != _require_string(job, "model_version_id"):
+        raise ValueError("rl assets model_version_id does not match job model_version_id")
+    adapter_version_id = _require_optional_string(normalized, "adapter_version_id")
+    if adapter_version_id != _require_optional_string(job, "adapter_version_id"):
+        raise ValueError("rl assets adapter_version_id does not match job adapter_version_id")
+
+    manifest_assets: JsonDict = {
+        "policy_model": _identity_component(
+            logical_name="policy_model",
+            asset_kind="policy_model",
+            revision_identity=model_version_id,
+            payload={"model_version_id": model_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'policy_model.json'}",
+        )
+    }
+    if adapter_version_id is not None:
+        manifest_assets["adapter"] = _identity_component(
+            logical_name="adapter",
+            asset_kind="adapter_config",
+            revision_identity=adapter_version_id,
+            payload={"adapter_version_id": adapter_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'adapter.json'}",
+        )
+    for field_name, logical_name, asset_kind in (
+        ("reference_model_version_id", "reference_model", "reference_model"),
+        ("reward_model_version_id", "reward_model", "reward_model"),
+        ("verifier_model_version_id", "verifier_model", "verifier_model"),
+    ):
+        revision_identity = _require_optional_string(normalized, field_name)
+        if revision_identity is None:
+            continue
+        manifest_assets[logical_name] = _identity_component(
+            logical_name=logical_name,
+            asset_kind=asset_kind,
+            revision_identity=revision_identity,
+            payload={field_name: revision_identity},
+            storage_uri=f"file://{artifact_root / 'publications' / f'{logical_name}.json'}",
+        )
+
+    normalized["manifest"] = _manifest_contract(
+        runtime_family="rl",
+        model_version_id=model_version_id,
+        adapter_version_id=adapter_version_id,
+        execution={
+            "backend": "pytorch",
+            "algorithm": algorithm,
+            "artifact_root": str(artifact_root),
+            "minibatch_target_samples": int(config["minibatch_target_samples"]),
+            "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+        },
+        assets=manifest_assets,
+    )
+    normalized["inventory"] = {
+        "validated": True,
+        "manifest_identity": normalized["manifest"]["revision_identity"],
+        "assets": manifest_assets,
+    }
+    return normalized
+
+
+def persist_asset_contract(root: Path, assets: JsonDict) -> None:
+    manifest = _require_json_dict(assets, "manifest")
+    inventory = _require_json_dict(assets, "inventory")
+    atomic_json_write(root / "asset_manifest.json", manifest)
+    atomic_json_write(root / "asset_inventory.json", inventory)
+
+
+def _manifest_contract(
+    *,
+    runtime_family: str,
+    model_version_id: str,
+    adapter_version_id: str | None,
+    execution: JsonDict,
+    assets: JsonDict,
+) -> JsonDict:
+    manifest_assets = {name: copy.deepcopy(spec) for name, spec in assets.items()}
+    basis = {
+        "runtime_family": runtime_family,
+        "model_version_id": model_version_id,
+        "adapter_version_id": adapter_version_id,
+        "execution": execution,
+        "assets": manifest_assets,
+    }
+    return {
+        "schema": "zipml_trainer_asset_manifest_v1",
+        "runtime_family": runtime_family,
+        "model_version_id": model_version_id,
+        "adapter_version_id": adapter_version_id,
+        "revision_identity": sha256_json(basis),
+        "execution": copy.deepcopy(execution),
+        "assets": manifest_assets,
+    }
+
+
+def _component_contract(
+    *,
+    logical_name: str,
+    asset_kind: str,
+    revision_identity: str,
+    format_name: str,
+    shape: JsonDict,
+    payload: JsonDict,
+    storage_uri: str,
+) -> JsonDict:
+    return {
+        "logical_name": logical_name,
+        "asset_kind": asset_kind,
+        "revision_identity": revision_identity,
+        "format": format_name,
+        "content_hash": sha256_json(payload),
+        "shape": copy.deepcopy(shape),
+        "storage_uri": storage_uri,
+    }
+
+
+def _identity_component(
+    *,
+    logical_name: str,
+    asset_kind: str,
+    revision_identity: str,
+    payload: JsonDict,
+    storage_uri: str,
+) -> JsonDict:
+    return _component_contract(
+        logical_name=logical_name,
+        asset_kind=asset_kind,
+        revision_identity=revision_identity,
+        format_name="identity",
+        shape={},
+        payload=payload,
+        storage_uri=storage_uri,
+    )
+
+
+def _artifact_root(config: JsonDict) -> Path:
+    return Path(_require_string(config, "artifact_root"))
+
+
+def _normalize_precision(precision: str) -> str:
+    normalized = precision.strip().lower()
+    if normalized not in _PRECISIONS:
+        raise ValueError(f"unsupported precision {precision!r}")
+    return {
+        "fp32": "float32",
+        "fp16": "float16",
+        "bf16": "bfloat16",
+    }.get(normalized, normalized)
+
+
+def _validate_special_token(tokenizer: JsonDict, field_name: str, vocab_size: int) -> None:
+    token_id = _require_non_negative_int(tokenizer, field_name)
+    if token_id >= vocab_size:
+        raise ValueError(f"sft tokenizer {field_name} must be within vocab range")
+
+
+def _validate_numeric_matrix(payload: list[object], label: str) -> int:
+    rows = payload
+    first_width: int | None = None
+    for row in rows:
+        if not isinstance(row, list) or not row:
+            raise ValueError(f"{label} must be a dense non-empty matrix")
+        typed_row = cast(list[object], row)
+        if first_width is None:
+            first_width = len(typed_row)
+        elif len(typed_row) != first_width:
+            raise ValueError(f"{label} rows must all have the same width")
+        for value in typed_row:
+            if not isinstance(value, (int, float)):
+                raise ValueError(f"{label} entries must be numeric")
+    if first_width is None:
+        raise ValueError(f"{label} must not be empty")
+    return first_width
+
+
+def _require_json_dict(payload: JsonDict, key: str) -> JsonDict:
+    value = payload.get(key)
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object")
+    return cast(JsonDict, value)
+
+
+def _require_string(payload: JsonDict, key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a non-empty string")
+    return value.strip()
+
+
+def _require_optional_string(payload: JsonDict, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a non-empty string when provided")
+    return value.strip()
+
+
+def _require_positive_int(payload: JsonDict, key: str) -> int:
+    value = _require_non_negative_int(payload, key)
+    if value <= 0:
+        raise ValueError(f"{key} must be positive")
+    return value
+
+
+def _require_non_negative_int(payload: JsonDict, key: str) -> int:
+    value = payload.get(key)
+    if not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    if value < 0:
+        raise ValueError(f"{key} must be non-negative")
+    return value
+
+
+def _require_positive_float(payload: JsonDict, key: str) -> float:
+    value = payload.get(key)
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"{key} must be numeric")
+    result = float(value)
+    if result <= 0.0:
+        raise ValueError(f"{key} must be positive")
+    return result
