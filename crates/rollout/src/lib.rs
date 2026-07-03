@@ -709,6 +709,7 @@ pub struct RolloutAssetFileSpec {
 pub struct RolloutAssetManifest {
     pub revision_identity: String,
     pub tokenizer: RolloutAssetFileSpec,
+    pub model_config: RolloutAssetFileSpec,
     pub policy_model: RolloutAssetFileSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<RolloutAssetFileSpec>,
@@ -731,7 +732,9 @@ pub struct PytorchRolloutAssets {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PytorchRolloutExecutionConfig {
-    pub device: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub dtype: String,
     pub max_sequence_length: u32,
     pub allow_cpu_fallback: bool,
@@ -750,7 +753,8 @@ impl Default for PytorchRolloutAssets {
 impl Default for PytorchRolloutExecutionConfig {
     fn default() -> Self {
         Self {
-            device: "cpu".to_string(),
+            target: "cpu".to_string(),
+            device_id: None,
             dtype: "float32".to_string(),
             max_sequence_length: 64,
             allow_cpu_fallback: false,

@@ -594,10 +594,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 payload["capabilities"]["process_model"],
                 "separate_supervised_process",
             )
-            self.assertEqual(payload["capabilities"]["supported_model_families"], [
-                "bigram_causal_lm",
-                "sequence_scorer_head",
-            ])
+            self.assertEqual(
+                payload["capabilities"]["supported_model_families"],
+                ["decoder_only_transformer_v1"],
+            )
             self.assertTrue(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_training"])
             self.assertTrue(payload["capabilities"]["supports_hot_refit"])
@@ -910,6 +910,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertFalse(start["success"])
             self.assertIn("model_version_id", start["error"]["message"])
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_state_persists_and_recovers_across_runtime_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1708,6 +1709,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(refit["payload"]["refreshed_weight_label"], "weights-8")
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_scheduler_tracks_internal_batching_and_queue_depth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1883,6 +1885,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(scheduler["peak_active_batches"], 2)
             self.assertGreaterEqual(scheduler["decode_steps"], 5)
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_rejects_missing_asset_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1904,6 +1907,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertIn("policy_model", response["error"]["message"])
             self.assertIn("missing", response["error"]["message"])
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_rejects_asset_revision_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1932,6 +1936,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertFalse(response["success"])
             self.assertIn("revision mismatch", response["error"]["message"])
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_fails_logprob_capture_without_reference_asset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1983,6 +1988,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertFalse(generate["success"])
             self.assertIn("reference_model", generate["error"]["message"])
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_refit_failure_preserves_active_weight_label(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2063,6 +2069,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 "weights-7",
             )
 
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_recovery_preserves_asset_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

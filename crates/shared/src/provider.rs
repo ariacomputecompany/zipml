@@ -8,16 +8,18 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionProviderKind {
     Cpu,
-    Metal,
+    Mps,
     Cuda,
+    Rocm,
 }
 
 impl ExecutionProviderKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
-            Self::Metal => "metal",
+            Self::Mps => "mps",
             Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
         }
     }
 }
@@ -28,8 +30,9 @@ impl FromStr for ExecutionProviderKind {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "cpu" => Ok(Self::Cpu),
-            "metal" => Ok(Self::Metal),
+            "mps" => Ok(Self::Mps),
             "cuda" => Ok(Self::Cuda),
+            "rocm" => Ok(Self::Rocm),
             _ => Err(()),
         }
     }
@@ -39,8 +42,9 @@ impl FromStr for ExecutionProviderKind {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderCompatibilityClass {
     CpuPortable,
-    MetalFastPath,
+    MpsFastPath,
     CudaFastPath,
+    RocmFastPath,
     HeterogeneousPortable,
 }
 
@@ -113,19 +117,22 @@ impl BackendContractDescriptor {
     pub fn for_provider(provider: ExecutionProviderKind) -> Self {
         let compatibility_class = match provider {
             ExecutionProviderKind::Cpu => ProviderCompatibilityClass::CpuPortable,
-            ExecutionProviderKind::Metal => ProviderCompatibilityClass::MetalFastPath,
+            ExecutionProviderKind::Mps => ProviderCompatibilityClass::MpsFastPath,
             ExecutionProviderKind::Cuda => ProviderCompatibilityClass::CudaFastPath,
+            ExecutionProviderKind::Rocm => ProviderCompatibilityClass::RocmFastPath,
         };
         let optimization_profile = match provider {
             ExecutionProviderKind::Cpu => "cpu_serial",
-            ExecutionProviderKind::Metal => "metal_vectorized",
+            ExecutionProviderKind::Mps => "mps_vectorized",
             ExecutionProviderKind::Cuda => "cuda_fused",
+            ExecutionProviderKind::Rocm => "rocm_fused",
         }
         .to_string();
         let memory_model = match provider {
             ExecutionProviderKind::Cpu => MemoryModel::SystemRam,
-            ExecutionProviderKind::Metal => MemoryModel::UnifiedMemory,
+            ExecutionProviderKind::Mps => MemoryModel::UnifiedMemory,
             ExecutionProviderKind::Cuda => MemoryModel::DiscreteVram,
+            ExecutionProviderKind::Rocm => MemoryModel::DiscreteVram,
         };
 
         let mut descriptor = Self {
@@ -143,7 +150,10 @@ impl BackendContractDescriptor {
             supports_preference_optimization: true,
             supports_rl_training: !matches!(provider, ExecutionProviderKind::Cpu),
             supports_deterministic_inference: !matches!(provider, ExecutionProviderKind::Cpu),
-            supports_distributed_weight_refit: matches!(provider, ExecutionProviderKind::Cuda),
+            supports_distributed_weight_refit: matches!(
+                provider,
+                ExecutionProviderKind::Cuda | ExecutionProviderKind::Rocm
+            ),
             supports_distributed_checkpoint_reshape: !matches!(
                 provider,
                 ExecutionProviderKind::Cpu
@@ -165,7 +175,10 @@ impl BackendContractDescriptor {
                 preference_optimization: true,
                 rl_training: !matches!(provider, ExecutionProviderKind::Cpu),
                 deterministic_inference: !matches!(provider, ExecutionProviderKind::Cpu),
-                distributed_weight_refit: matches!(provider, ExecutionProviderKind::Cuda),
+                distributed_weight_refit: matches!(
+                    provider,
+                    ExecutionProviderKind::Cuda | ExecutionProviderKind::Rocm
+                ),
                 distributed_checkpoint_reshape: !matches!(provider, ExecutionProviderKind::Cpu),
                 routing_replay: !matches!(provider, ExecutionProviderKind::Cpu),
             },

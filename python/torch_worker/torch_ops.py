@@ -43,3 +43,27 @@ def torch_version() -> str | None:
 
 def cuda_available() -> bool:
     return bool(torch_module().cuda.is_available())
+
+
+def mps_available() -> bool:
+    torch = torch_module()
+    backend = getattr(torch.backends, "mps", None)
+    return bool(backend is not None and backend.is_available())
+
+
+def rocm_available() -> bool:
+    torch = torch_module()
+    return bool(getattr(getattr(torch, "version", None), "hip", None)) and bool(
+        torch.cuda.is_available()
+    )
+
+
+def available_execution_targets() -> list[str]:
+    targets = ["cpu"]
+    if rocm_available():
+        targets.append("rocm")
+    elif cuda_available():
+        targets.append("cuda")
+    if mps_available():
+        targets.append("mps")
+    return targets

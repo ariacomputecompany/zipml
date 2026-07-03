@@ -29,7 +29,7 @@ use shared::{
 use tempfile::tempdir;
 
 fn sample_capabilities() -> DeviceCapabilities {
-    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Mps);
     DeviceCapabilities {
         tier: Tier::Tier3,
         cpu_cores: 10,
@@ -39,12 +39,12 @@ fn sample_capabilities() -> DeviceCapabilities {
         os: "macos".to_string(),
         arch: "arm64".to_string(),
         execution_providers: vec![ExecutionProviderInfo {
-            kind: ExecutionProviderKind::Metal,
+            kind: ExecutionProviderKind::Mps,
             available: true,
             reason: None,
             contract: contract.clone(),
         }],
-        default_execution_provider: ExecutionProviderKind::Metal,
+        default_execution_provider: ExecutionProviderKind::Mps,
         provider_contracts: vec![contract.clone()],
         default_provider_contract_hash: contract.contract_hash,
         memory_model: MemoryModel::UnifiedMemory,
@@ -302,7 +302,7 @@ fn engineer_two_flow_is_durable_and_queryable() {
             ring_position: 0,
             assigned_capacity_units: 8,
             backend_contract_hash: Some("contract-hash-1".to_string()),
-            compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+            compatibility_class: ProviderCompatibilityClass::MpsFastPath,
             fast_path_eligible: true,
             island_class: shared::ExecutionIslandClass::ProviderHomogeneousFastPod,
             transport_tier: TransportCapabilityTier::DirectPreferred,

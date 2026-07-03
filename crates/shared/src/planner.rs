@@ -887,7 +887,8 @@ fn select_sync_learner_pod(
     let mut selected = None;
     for class in [
         ProviderCompatibilityClass::CudaFastPath,
-        ProviderCompatibilityClass::MetalFastPath,
+        ProviderCompatibilityClass::RocmFastPath,
+        ProviderCompatibilityClass::MpsFastPath,
     ] {
         if let Some(devices) = inventory.by_class.get(&class) {
             if devices.len() >= 2
@@ -918,7 +919,8 @@ fn select_best_homogeneous_pool(
     let min_devices = if allow_singleton { 1 } else { 2 };
     for class in [
         ProviderCompatibilityClass::CudaFastPath,
-        ProviderCompatibilityClass::MetalFastPath,
+        ProviderCompatibilityClass::RocmFastPath,
+        ProviderCompatibilityClass::MpsFastPath,
         ProviderCompatibilityClass::CpuPortable,
     ] {
         if let Some(devices) = inventory.by_class.get(&class) {

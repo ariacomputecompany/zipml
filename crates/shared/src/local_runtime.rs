@@ -423,14 +423,18 @@ impl BackendContractDescriptor {
     pub fn default_precision_for_workload(&self, workload_kind: WorkloadKind) -> PrecisionMode {
         match (self.provider, workload_kind) {
             (ExecutionProviderKind::Cpu, _) => PrecisionMode::Fp32,
-            (ExecutionProviderKind::Metal, WorkloadKind::RlRollout | WorkloadKind::Evaluation) => {
+            (ExecutionProviderKind::Mps, WorkloadKind::RlRollout | WorkloadKind::Evaluation) => {
                 PrecisionMode::Fp16
             }
-            (ExecutionProviderKind::Metal, _) => PrecisionMode::Bf16,
+            (ExecutionProviderKind::Mps, _) => PrecisionMode::Bf16,
             (ExecutionProviderKind::Cuda, WorkloadKind::RlRollout | WorkloadKind::Evaluation) => {
                 PrecisionMode::Fp16
             }
             (ExecutionProviderKind::Cuda, _) => PrecisionMode::Bf16,
+            (ExecutionProviderKind::Rocm, WorkloadKind::RlRollout | WorkloadKind::Evaluation) => {
+                PrecisionMode::Fp16
+            }
+            (ExecutionProviderKind::Rocm, _) => PrecisionMode::Bf16,
         }
     }
 
@@ -453,7 +457,7 @@ impl BackendContractDescriptor {
                         WorkloadKind::RlLearn | WorkloadKind::SyncTrain
                     )
             }
-            ExecutionProviderKind::Metal => match precision {
+            ExecutionProviderKind::Mps => match precision {
                 PrecisionMode::Fp32 | PrecisionMode::Fp16 | PrecisionMode::Bf16 => true,
                 PrecisionMode::Int8 | PrecisionMode::Nf4 => {
                     !role_is_serving
@@ -474,6 +478,14 @@ impl BackendContractDescriptor {
                 | PrecisionMode::Bf16
                 | PrecisionMode::Int8
                 | PrecisionMode::Nf4 => true,
+            },
+            ExecutionProviderKind::Rocm => match precision {
+                PrecisionMode::Fp32
+                | PrecisionMode::Fp16
+                | PrecisionMode::Bf16
+                | PrecisionMode::Int8
+                | PrecisionMode::Nf4 => true,
+                PrecisionMode::Tf32 => false,
             },
         }
     }
@@ -550,7 +562,7 @@ mod tests {
                     "x86_64".to_string(),
                     MemoryModel::SystemRam,
                 ),
-                ExecutionProviderKind::Metal => (
+                ExecutionProviderKind::Mps => (
                     Tier::Tier3,
                     10,
                     32768,
@@ -566,6 +578,16 @@ mod tests {
                     131072,
                     true,
                     Some(49152),
+                    "linux".to_string(),
+                    "x86_64".to_string(),
+                    MemoryModel::DiscreteVram,
+                ),
+                ExecutionProviderKind::Rocm => (
+                    Tier::Tier4,
+                    24,
+                    131072,
+                    true,
+                    Some(65536),
                     "linux".to_string(),
                     "x86_64".to_string(),
                     MemoryModel::DiscreteVram,
@@ -632,10 +654,10 @@ mod tests {
 
     #[test]
     fn rejects_contract_hash_mismatch() {
-        let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Metal);
+        let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Mps);
         let request = LocalRuntimeBindingRequest {
-            device_id: "device-metal-1".to_string(),
-            provider: ExecutionProviderKind::Metal,
+            device_id: "device-mps-1".to_string(),
+            provider: ExecutionProviderKind::Mps,
             required_contract_hash: "wrong-hash".to_string(),
             workload_kind: WorkloadKind::AdapterSft,
             role: RoleKind::Learner,
@@ -697,11 +719,11 @@ mod tests {
 
     #[test]
     fn accepts_quantized_low_vram_adapter_on_metal() {
-        let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Metal);
+        let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Mps);
         let contract = capabilities.default_backend_contract();
         let request = LocalRuntimeBindingRequest {
-            device_id: "device-metal-2".to_string(),
-            provider: ExecutionProviderKind::Metal,
+            device_id: "device-mps-2".to_string(),
+            provider: ExecutionProviderKind::Mps,
             required_contract_hash: contract.contract_hash.clone(),
             workload_kind: WorkloadKind::AdapterSft,
             role: RoleKind::Learner,
@@ -783,12 +805,13 @@ impl DeviceCapabilities {
 
         match provider {
             ExecutionProviderKind::Cpu => Some(system_ram_bytes),
-            ExecutionProviderKind::Metal => Some(
+            ExecutionProviderKind::Mps => Some(
                 gpu_vram_bytes
                     .unwrap_or(system_ram_bytes)
                     .min(system_ram_bytes),
             ),
             ExecutionProviderKind::Cuda => gpu_vram_bytes,
+            ExecutionProviderKind::Rocm => gpu_vram_bytes,
         }
     }
 

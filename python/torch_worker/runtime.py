@@ -49,7 +49,7 @@ from .preference import PreferenceBackend
 from .rl import RlBackend
 from .rollout import RolloutBackend
 from .sft import SftBackend
-from .torch_ops import cuda_available, torch_version
+from .torch_ops import available_execution_targets, cuda_available, torch_version
 
 
 class TrainerWorkerRuntime:
@@ -165,22 +165,15 @@ class TrainerWorkerRuntime:
     @staticmethod
     def _supported_model_families(runtime_family: str) -> list[str]:
         if runtime_family == "rollout":
-            return ["bigram_causal_lm", "sequence_scorer_head"]
-        if runtime_family == "sft":
-            return ["token_matrix_lm"]
-        if runtime_family == "preference":
-            return ["preference_scalar_head"]
-        if runtime_family == "rl":
-            return ["surrogate_policy_value_head"]
+            return ["decoder_only_transformer_v1"]
         return []
 
     def _supported_execution_targets(self) -> list[str]:
-        targets = ["cpu"]
         if self.runtime_family == "rollout":
-            if torch_is_available() and cuda_available():
-                targets.append("cuda")
-            return targets
-        return targets
+            if torch_is_available():
+                return available_execution_targets()
+            return ["cpu"]
+        return ["cpu"]
 
     def run(self, poll_interval_ms: int) -> int:
         self.paths.ensure()

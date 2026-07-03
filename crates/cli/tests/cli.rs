@@ -42,7 +42,7 @@ fn write_json(temp: &TempDir, name: &str, value: serde_json::Value) -> PathBuf {
 }
 
 fn sample_capabilities() -> DeviceCapabilities {
-    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Mps);
     DeviceCapabilities {
         tier: Tier::Tier3,
         cpu_cores: 10,
@@ -52,12 +52,12 @@ fn sample_capabilities() -> DeviceCapabilities {
         os: "macos".to_string(),
         arch: "arm64".to_string(),
         execution_providers: vec![ExecutionProviderInfo {
-            kind: ExecutionProviderKind::Metal,
+            kind: ExecutionProviderKind::Mps,
             available: true,
             reason: None,
             contract: contract.clone(),
         }],
-        default_execution_provider: ExecutionProviderKind::Metal,
+        default_execution_provider: ExecutionProviderKind::Mps,
         provider_contracts: vec![contract.clone()],
         default_provider_contract_hash: contract.contract_hash,
         memory_model: MemoryModel::UnifiedMemory,
@@ -432,7 +432,7 @@ fn seed_live_training_assignment_control_plane(temp: &TempDir) -> PathBuf {
             workload_kind: WorkloadKind::AdapterSft,
             role: RoleKind::Learner,
             model_family: "qwen".to_string(),
-            compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+            compatibility_class: ProviderCompatibilityClass::MpsFastPath,
             backend_contract_hash: Some("contract-hash-1".to_string()),
             fast_path_eligible: true,
             protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,
@@ -629,7 +629,7 @@ fn fixture_scheduler() -> serde_json::Value {
         "workload_kind": "rl_rollout",
         "role": "actor",
         "execution_island_id": "island-1",
-        "compatibility_class": "metal_fast_path",
+        "compatibility_class": "mps_fast_path",
         "backend_contract_hash": "contract-hash-1",
         "fast_path_eligible": true,
         "island_class": "provider_homogeneous_fast_pod",
@@ -892,7 +892,7 @@ fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Val
         "supported_worker_kinds": ["rollout"],
         "supported_execution_targets": ["cpu", "cuda"],
         "supported_precisions": ["float32", "bfloat16"],
-        "supported_model_families": ["bigram_causal_lm", "sequence_scorer_head"],
+        "supported_model_families": ["decoder_only_transformer_v1"],
         "supports_generation": true,
         "supports_training": false,
         "supports_hot_refit": true,

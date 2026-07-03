@@ -219,7 +219,7 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
             supported_worker_kinds: vec![TrainerWorkerKind::Rollout],
             supported_execution_targets: vec!["cpu".to_string(), "cuda".to_string()],
             supported_precisions: vec!["float32".to_string(), "bfloat16".to_string()],
-            supported_model_families: vec!["bigram_causal_lm".to_string()],
+            supported_model_families: vec!["decoder_only_transformer_v1".to_string()],
             supports_generation: true,
             supports_training: false,
             supports_hot_refit: true,
@@ -565,7 +565,7 @@ fn single_production_path_validation_rejects_hidden_fallbacks() {
 }
 
 fn sample_device_capabilities() -> DeviceCapabilities {
-    sample_device_capabilities_for(ExecutionProviderKind::Metal)
+    sample_device_capabilities_for(ExecutionProviderKind::Mps)
 }
 
 fn sample_device_capabilities_for(provider: ExecutionProviderKind) -> DeviceCapabilities {
@@ -582,7 +582,7 @@ fn sample_device_capabilities_for(provider: ExecutionProviderKind) -> DeviceCapa
             "x86_64".to_string(),
             MemoryModel::SystemRam,
         ),
-        ExecutionProviderKind::Metal => (
+        ExecutionProviderKind::Mps => (
             Tier::Tier3,
             10,
             32768,
@@ -598,6 +598,16 @@ fn sample_device_capabilities_for(provider: ExecutionProviderKind) -> DeviceCapa
             131072,
             true,
             Some(49152),
+            "linux".to_string(),
+            "x86_64".to_string(),
+            MemoryModel::DiscreteVram,
+        ),
+        ExecutionProviderKind::Rocm => (
+            Tier::Tier4,
+            24,
+            131072,
+            true,
+            Some(65536),
             "linux".to_string(),
             "x86_64".to_string(),
             MemoryModel::DiscreteVram,
@@ -718,14 +728,14 @@ fn create_network_request_round_trips() {
 
 #[test]
 fn role_group_preserves_mesh_topology_shape() {
-    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Mps);
     let group = RoleGroup {
         group_id: "group-1".to_string(),
         execution_island_id: "island-a".to_string(),
         workload_kind: WorkloadKind::RlRollout,
         role: RoleKind::Actor,
         model_family: "llama".to_string(),
-        compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+        compatibility_class: ProviderCompatibilityClass::MpsFastPath,
         backend_contract_hash: Some(contract.contract_hash.clone()),
         fast_path_eligible: true,
         protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,
@@ -1110,10 +1120,10 @@ fn provider_capability_matrix_distinguishes_cpu_and_cuda_workloads() {
 
 #[test]
 fn local_runtime_binding_rejects_contract_hash_mismatch() {
-    let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Metal);
+    let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Mps);
     let request = LocalRuntimeBindingRequest {
-        device_id: "device-metal-1".to_string(),
-        provider: ExecutionProviderKind::Metal,
+        device_id: "device-mps-1".to_string(),
+        provider: ExecutionProviderKind::Mps,
         required_contract_hash: "wrong-hash".to_string(),
         workload_kind: WorkloadKind::AdapterSft,
         role: RoleKind::Learner,
@@ -1175,11 +1185,11 @@ fn local_runtime_binding_rejects_cpu_rl_learner() {
 
 #[test]
 fn local_runtime_binding_accepts_quantized_low_vram_adapter_on_metal() {
-    let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Metal);
+    let capabilities = sample_device_capabilities_for(ExecutionProviderKind::Mps);
     let contract = capabilities.default_backend_contract();
     let request = LocalRuntimeBindingRequest {
-        device_id: "device-metal-2".to_string(),
-        provider: ExecutionProviderKind::Metal,
+        device_id: "device-mps-2".to_string(),
+        provider: ExecutionProviderKind::Mps,
         required_contract_hash: contract.contract_hash.clone(),
         workload_kind: WorkloadKind::AdapterSft,
         role: RoleKind::Learner,
@@ -1393,7 +1403,7 @@ fn rl_learn_request(runtime_mode: RuntimeMode) -> PlannerWorkloadRequest {
         device_metadata: vec![
             planner_device("cuda-1", ExecutionProviderKind::Cuda, 16, 3.0, 1),
             planner_device("cuda-2", ExecutionProviderKind::Cuda, 12, 2.4, 2),
-            planner_device("metal-1", ExecutionProviderKind::Metal, 8, 1.8, 1),
+            planner_device("mps-1", ExecutionProviderKind::Mps, 8, 1.8, 1),
             planner_device("cpu-1", ExecutionProviderKind::Cpu, 4, 0.6, 1),
         ],
         dataset_requirements: vec![shared::DatasetPlacementRequirement {
@@ -1476,7 +1486,7 @@ fn planner_service_prefers_fast_homogeneous_learner_pool_and_preserves_mixed_ser
     assert!(actor_group
         .members
         .iter()
-        .any(|member| member.device_id == "metal-1"));
+        .any(|member| member.device_id == "mps-1"));
     assert_eq!(
         response.synchronization_strategy,
         shared::SynchronizationStrategy::AsynchronousDecoupled
