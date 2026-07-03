@@ -4,5 +4,6 @@
 .DS_Store
 /artifacts
 .venv
+.venv*
 __pycache__/
 .pytest_cache/
