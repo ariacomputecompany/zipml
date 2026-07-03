@@ -31,15 +31,6 @@
 - Implement fault injection for tool failures, malformed outputs, partial side effects, timeouts, and interrupted tasks so the model is trained on recovery behavior rather than happy-path-only flows.
 - Implement strict JSON and tool-call contract evaluators with parser-enforced failure states and repair-aware scoring.
 
-## Data Ingestion And Curation
-
-- Implement native ingestion of local repositories with source files, docs, tests, commit diffs, and engineering context converted into versioned training artifacts.
-- Implement native ingestion of public repositories with license filtering, deduplication, language tagging, quality heuristics, and architecture labeling.
-- Normalize human traces, synthetic traces, and replay traces into one shared schema used by SFT, preference, and RL.
-- Implement a synthetic-teacher data pipeline that stores prompts, completions, rationales, verifier outputs, and provenance as reproducible artifacts.
-- Implement hard-negative and counterexample mining for false-finish, wrong-tool, brittle-recovery, and schema-break cases.
-- Implement deterministic dataset versioning, lineage tracking, and replayable sampling curricula.
-
 ## Evaluation And Trust
 
 - Implement exact schema evaluators for strict JSON, tool-call envelopes, and pure-JSON-only modes.
