@@ -475,6 +475,8 @@ pub struct TrainerWorkerCapabilities {
     #[serde(default)]
     pub supported_precisions: Vec<String>,
     #[serde(default)]
+    pub supported_dtypes: Vec<String>,
+    #[serde(default)]
     pub supported_model_families: Vec<String>,
     pub supports_generation: bool,
     pub supports_training: bool,

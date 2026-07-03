@@ -1,12 +1,3 @@
-## Model Runtime And Device Backends
-
-- Replace the bespoke rollout model implementations with real supported model-family execution for decoder-only causal language models, beginning with one production family and rejecting unknown families rather than silently degrading.
-- Implement a strict model runtime loader that materializes policy, reference, reward, and verifier runtimes from real model config, tokenizer, and safetensors assets.
-- Add a canonical ZipML execution target abstraction for `cpu`, `cuda`, `rocm`, and `mps`, with Rust-side scheduling and worker-admission contracts mapped to Torch device selection in the Python worker.
-- Extend worker capability reporting to include supported execution targets, supported dtypes, supported model families, generation support, training support, refit support, and checkpoint import or export support.
-- Make backend selection and placement fail closed when a requested workload cannot run correctly on the target machine.
-- Keep upstream PyTorch as the tensor and autograd engine for v0, then vendor and surgically internalize the required PyTorch source surface only after baseline throughput, latency, memory, and refit measurements exist.
-
 ## Rollout Runtime
 
 - Replace the current custom one-sample rollout loop with real batched causal language model generation over loaded model weights.

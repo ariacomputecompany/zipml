@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from torch_worker.rollout import RolloutBackend
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 from python.tests.rollout_assets import write_rollout_assets
@@ -598,11 +599,113 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 payload["capabilities"]["supported_model_families"],
                 ["decoder_only_transformer_v1"],
             )
+            self.assertEqual(
+                payload["capabilities"]["supported_dtypes"],
+                payload["capabilities"]["supported_precisions"],
+            )
             self.assertTrue(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_training"])
             self.assertTrue(payload["capabilities"]["supports_hot_refit"])
             self.assertEqual(payload["capabilities"]["max_tested_context_length"], 64)
             self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
+
+    def test_health_payload_reports_mocked_backend_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            with (
+                mock.patch("torch_worker.runtime.torch_is_available", return_value=True),
+                mock.patch("torch_worker.runtime.torch_version", return_value="2.7.0"),
+                mock.patch("torch_worker.runtime.cuda_available", return_value=True),
+                mock.patch(
+                    "torch_worker.runtime.available_execution_targets",
+                    return_value=["cpu", "rocm", "mps"],
+                ),
+            ):
+                payload = runtime.health_payload()
+
+            self.assertEqual(
+                payload["capabilities"]["supported_execution_targets"],
+                ["cpu", "rocm", "mps"],
+            )
+            self.assertEqual(
+                payload["capabilities"]["supported_dtypes"],
+                ["float32", "float16", "bfloat16"],
+            )
+
+    def test_rollout_device_selection_fails_closed_without_fallback(self) -> None:
+        class _FakeTorch:
+            @staticmethod
+            def device(name: str) -> str:
+                return name
+
+        select_device = getattr(RolloutBackend, "_select_device")
+
+        with (
+            mock.patch(
+                "torch_worker.rollout.available_execution_targets",
+                return_value=["cpu"],
+            ),
+            mock.patch("torch_worker.rollout.mps_available", return_value=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "requested CUDA but CUDA is unavailable"):
+                select_device(
+                    requested_target="cuda",
+                    requested_device_id=None,
+                    allow_cpu_fallback=False,
+                    torch_module=_FakeTorch(),
+                )
+
+    def test_rollout_device_selection_honors_cpu_fallback(self) -> None:
+        class _FakeTorch:
+            @staticmethod
+            def device(name: str) -> str:
+                return name
+
+        select_device = getattr(RolloutBackend, "_select_device")
+
+        with (
+            mock.patch(
+                "torch_worker.rollout.available_execution_targets",
+                return_value=["cpu"],
+            ),
+            mock.patch("torch_worker.rollout.mps_available", return_value=False),
+        ):
+            device, device_kind, device_name = select_device(
+                requested_target="cuda",
+                requested_device_id=None,
+                allow_cpu_fallback=True,
+                torch_module=_FakeTorch(),
+            )
+
+        self.assertEqual(device, "cpu")
+        self.assertEqual(device_kind, "cpu")
+        self.assertEqual(device_name, "cpu")
+
+    def test_rollout_device_selection_prefers_rocm_over_cuda_for_auto(self) -> None:
+        class _FakeTorch:
+            @staticmethod
+            def device(name: str) -> str:
+                return name
+
+        select_device = getattr(RolloutBackend, "_select_device")
+
+        with mock.patch(
+            "torch_worker.rollout.available_execution_targets",
+            return_value=["cpu", "rocm", "cuda", "mps"],
+        ):
+            device, device_kind, device_name = select_device(
+                requested_target="auto",
+                requested_device_id="cuda:2",
+                allow_cpu_fallback=False,
+                torch_module=_FakeTorch(),
+            )
+
+        self.assertEqual(device, "cuda:2")
+        self.assertEqual(device_kind, "rocm")
+        self.assertEqual(device_name, "cuda:2")
 
     def test_preference_session_runs_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

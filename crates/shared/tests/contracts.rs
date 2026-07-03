@@ -219,6 +219,7 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
             supported_worker_kinds: vec![TrainerWorkerKind::Rollout],
             supported_execution_targets: vec!["cpu".to_string(), "cuda".to_string()],
             supported_precisions: vec!["float32".to_string(), "bfloat16".to_string()],
+            supported_dtypes: vec!["float32".to_string(), "bfloat16".to_string()],
             supported_model_families: vec!["decoder_only_transformer_v1".to_string()],
             supports_generation: true,
             supports_training: false,

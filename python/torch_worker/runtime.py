@@ -143,6 +143,7 @@ class TrainerWorkerRuntime:
             "supported_worker_kinds": [runtime_family],
             "supported_execution_targets": execution_targets,
             "supported_precisions": self._supported_precisions(runtime_family),
+            "supported_dtypes": self._supported_precisions(runtime_family),
             "supported_model_families": self._supported_model_families(runtime_family),
             "supports_generation": runtime_family == "rollout",
             "supports_training": runtime_family in {"sft", "preference", "rl"},

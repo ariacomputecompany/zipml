@@ -892,6 +892,7 @@ fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Val
         "supported_worker_kinds": ["rollout"],
         "supported_execution_targets": ["cpu", "cuda"],
         "supported_precisions": ["float32", "bfloat16"],
+        "supported_dtypes": ["float32", "bfloat16"],
         "supported_model_families": ["decoder_only_transformer_v1"],
         "supports_generation": true,
         "supports_training": false,
