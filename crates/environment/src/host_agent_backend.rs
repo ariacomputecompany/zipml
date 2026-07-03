@@ -59,7 +59,9 @@ impl HostAgentEnvironmentBackend {
     }
 
     fn goal_path(&self, goal_id: &str) -> PathBuf {
-        self.runtime_root.join("goals").join(format!("{goal_id}.json"))
+        self.runtime_root
+            .join("goals")
+            .join(format!("{goal_id}.json"))
     }
 
     fn trace_path(&self, session_id: &str) -> PathBuf {
@@ -68,10 +70,14 @@ impl HostAgentEnvironmentBackend {
             .join(format!("{session_id}.jsonl"))
     }
 
-    pub fn load_session(&self, session_id: &str) -> Result<AgentTaskSession, AgentEnvironmentError> {
+    pub fn load_session(
+        &self,
+        session_id: &str,
+    ) -> Result<AgentTaskSession, AgentEnvironmentError> {
         let raw = fs::read_to_string(self.session_path(session_id))
             .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
-        serde_json::from_str(&raw).map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
+        serde_json::from_str(&raw)
+            .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
     }
 
     pub fn load_trace(
@@ -103,15 +109,11 @@ impl HostAgentEnvironmentBackend {
                     "trace for session {session_id} has no session_persisted event"
                 ))
             })?;
-        let session_value = persisted
-            .payload
-            .get("session")
-            .cloned()
-            .ok_or_else(|| {
-                AgentEnvironmentError::Backend(format!(
-                    "trace for session {session_id} is missing persisted session payload"
-                ))
-            })?;
+        let session_value = persisted.payload.get("session").cloned().ok_or_else(|| {
+            AgentEnvironmentError::Backend(format!(
+                "trace for session {session_id} is missing persisted session payload"
+            ))
+        })?;
         serde_json::from_value(session_value)
             .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
     }
@@ -421,9 +423,7 @@ impl HostAgentEnvironmentBackend {
             .and_then(Value::as_str)
             .or(default_program)
             .ok_or_else(|| {
-                AgentEnvironmentError::InvalidContract(
-                    "process tool requires program".to_string(),
-                )
+                AgentEnvironmentError::InvalidContract("process tool requires program".to_string())
             })?;
         let args = payload
             .get("args")
@@ -470,7 +470,11 @@ impl HostAgentEnvironmentBackend {
             .ok_or_else(|| {
                 AgentEnvironmentError::InvalidContract("patch payload requires patch".to_string())
             })?;
-        let args = vec!["apply".to_string(), "--whitespace=nowarn".to_string(), "-".to_string()];
+        let args = vec![
+            "apply".to_string(),
+            "--whitespace=nowarn".to_string(),
+            "-".to_string(),
+        ];
         let output = self.execute_command("git", &args, &cwd, Some(patch))?;
         Self::command_result(invocation, output, None)
     }
@@ -505,10 +509,7 @@ impl AgentEnvironmentBackend for HostAgentEnvironmentBackend {
         Ok(())
     }
 
-    fn persist_session(
-        &mut self,
-        session: &AgentTaskSession,
-    ) -> Result<(), AgentEnvironmentError> {
+    fn persist_session(&mut self, session: &AgentTaskSession) -> Result<(), AgentEnvironmentError> {
         let session_json = serde_json::to_vec_pretty(session)
             .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
         fs::write(self.session_path(&session.session_id), session_json)
@@ -556,14 +557,21 @@ impl AgentEnvironmentBackend for HostAgentEnvironmentBackend {
             AgentToolKind::Filesystem => self.execute_filesystem(invocation, &payload)?,
             AgentToolKind::Shell => self.execute_process_tool(invocation, &payload, None)?,
             AgentToolKind::Git => self.execute_process_tool(invocation, &payload, Some("git"))?,
-            AgentToolKind::Build => self.execute_process_tool(invocation, &payload, Some("cargo"))?,
-            AgentToolKind::Test => self.execute_process_tool(invocation, &payload, Some("cargo"))?,
+            AgentToolKind::Build => {
+                self.execute_process_tool(invocation, &payload, Some("cargo"))?
+            }
+            AgentToolKind::Test => {
+                self.execute_process_tool(invocation, &payload, Some("cargo"))?
+            }
             AgentToolKind::Patch => self.execute_patch(invocation, &payload)?,
             AgentToolKind::StructuredTool => {
                 self.execute_process_tool(invocation, &payload, None)?
             }
             AgentToolKind::JsonReply => {
-                let reply = payload.get("response").cloned().unwrap_or_else(|| json!({}));
+                let reply = payload
+                    .get("response")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 Self::json_result(invocation, reply)?
             }
         };
@@ -635,7 +643,8 @@ fn snapshot_directory(
         if !file_type.is_file() {
             continue;
         }
-        let bytes = fs::read(&path).map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
+        let bytes =
+            fs::read(&path).map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         let relative = path

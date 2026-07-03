@@ -23,16 +23,6 @@
 - Implement off-policy correction from captured rollout and reference logprobs rather than proxy-only approximations.
 - Ensure RL checkpoints persist optimizer state, curriculum position, replay admission position, publication state, and recovery state needed for deterministic resume.
 
-## Evaluation And Trust
-
-- Implement exact schema evaluators for strict JSON, tool-call envelopes, and pure-JSON-only modes.
-- Implement coding and math task evaluators that combine parser checks, test execution, verifier rules, diff inspection, and final-state assertions.
-- Implement false-finish detection and explicit penalties so persuasive but incomplete runs are scored as failures.
-- Implement tool-selection and recovery scoring that measures correct tool choice, sane retry behavior, proper escalation, and graceful handling of failure.
-- Implement long-horizon agent benchmarks with interruption recovery, stalled-progress detection, and stable termination criteria.
-- Implement teacher-disagreement and verifier-disagreement analysis for synthetic corpora so generated labels are challengeable rather than blindly trusted.
-- Implement checkpoint promotion gates that require passing evaluation bundles before publication.
-
 ## Deferred Until After First Baseline
 
 - After real rollout, real SFT, and one real RL path are running against upstream PyTorch with measured baselines, vendor the required PyTorch source surface into the repo and perform targeted surgery against measured hot paths only.

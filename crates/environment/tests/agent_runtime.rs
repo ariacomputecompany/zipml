@@ -60,7 +60,9 @@ fn agent_runtime_scores_recovery_and_completion() {
         remaining_triggers: 1,
     });
 
-    runtime.start_turn("turn-1", "fix the bug").expect("start turn");
+    runtime
+        .start_turn("turn-1", "fix the bug")
+        .expect("start turn");
     let failed = runtime
         .execute_tool(
             "turn-1",
@@ -248,7 +250,9 @@ fn agent_runtime_fails_closed_on_disallowed_shell_mutation() {
         RecordingAgentBackend::default(),
     )
     .expect("runtime builds");
-    runtime.start_turn("turn-1", "bad shell").expect("start turn");
+    runtime
+        .start_turn("turn-1", "bad shell")
+        .expect("start turn");
 
     let error = runtime
         .execute_tool(
@@ -283,26 +287,24 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
     workspace_roots.insert("primary".to_string(), workspace.clone());
     let backend =
         HostAgentEnvironmentBackend::new(runtime_root.clone(), workspace_roots).expect("backend");
-    let mut runtime =
-        AgentEnvironmentRuntime::new(host_execution_contract(), template(), verifier_policy(), backend)
-            .expect("runtime builds");
+    let mut runtime = AgentEnvironmentRuntime::new(
+        host_execution_contract(),
+        template(),
+        verifier_policy(),
+        backend,
+    )
+    .expect("runtime builds");
 
-    runtime.start_turn("turn-1", "inspect file").expect("start turn");
+    runtime
+        .start_turn("turn-1", "inspect file")
+        .expect("start turn");
     let read = runtime
         .execute_tool(
             "turn-1",
             invocation_with_payload(
                 "tool-read",
                 AgentToolKind::Filesystem,
-                json_payload(
-                    "read_text",
-                    "primary",
-                    "src/lib.rs",
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+                json_payload("read_text", "primary", "src/lib.rs", None, None, None, None),
                 None,
                 true,
                 false,
@@ -310,13 +312,12 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
         )
         .expect("read file");
     assert!(read.success);
-    assert!(
-        read.structured_output
-            .as_ref()
-            .and_then(|value| value.get("content"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|content| content.contains("value"))
-    );
+    assert!(read
+        .structured_output
+        .as_ref()
+        .and_then(|value| value.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|content| content.contains("value")));
 
     runtime
         .start_turn("turn-2", "apply patch")
@@ -368,7 +369,11 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
             ),
         )
         .expect("run tests");
-    assert!(test_result.success, "tests failed: {:?}", test_result.stderr);
+    assert!(
+        test_result.success,
+        "tests failed: {:?}",
+        test_result.stderr
+    );
 
     runtime
         .finish_turn(
@@ -406,23 +411,26 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
 fn host_backend_executes_git_and_structured_tool_commands() {
     let workspace = temp_dir("agent-host-git-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
-    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
-        .expect("seed source");
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn value() -> i32 { 1 }\n",
+    )
+    .expect("seed source");
     let runtime_root = temp_dir("agent-host-git-runtime");
     let mut workspace_roots = BTreeMap::new();
     workspace_roots.insert("primary".to_string(), workspace.clone());
-    let backend =
-        HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
-    let mut runtime =
-        AgentEnvironmentRuntime::new(
-            host_execution_contract(),
-            template(),
-            verifier_policy(),
-            backend,
-        )
-            .expect("runtime builds");
+    let backend = HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
+    let mut runtime = AgentEnvironmentRuntime::new(
+        host_execution_contract(),
+        template(),
+        verifier_policy(),
+        backend,
+    )
+    .expect("runtime builds");
 
-    runtime.start_turn("turn-1", "git init").expect("start turn");
+    runtime
+        .start_turn("turn-1", "git init")
+        .expect("start turn");
     let git_init = runtime
         .execute_tool(
             "turn-1",
@@ -476,33 +484,30 @@ fn host_backend_executes_git_and_structured_tool_commands() {
 fn host_backend_resumes_persisted_goal_and_turn_history() {
     let workspace = temp_dir("agent-host-resume-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
-    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
-        .expect("seed source");
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn value() -> i32 { 1 }\n",
+    )
+    .expect("seed source");
     let runtime_root = temp_dir("agent-host-resume-runtime");
     let mut workspace_roots = BTreeMap::new();
     workspace_roots.insert("primary".to_string(), workspace.clone());
 
-    let backend =
-        HostAgentEnvironmentBackend::new(runtime_root.clone(), workspace_roots.clone()).expect("backend");
+    let backend = HostAgentEnvironmentBackend::new(runtime_root.clone(), workspace_roots.clone())
+        .expect("backend");
     let mut runtime =
         AgentEnvironmentRuntime::new(contract(), template(), verifier_policy(), backend)
             .expect("runtime builds");
-    runtime.start_turn("turn-1", "read file").expect("start turn");
+    runtime
+        .start_turn("turn-1", "read file")
+        .expect("start turn");
     runtime
         .execute_tool(
             "turn-1",
             invocation_with_payload(
                 "tool-read",
                 AgentToolKind::Filesystem,
-                json_payload(
-                    "read_text",
-                    "primary",
-                    "src/lib.rs",
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+                json_payload("read_text", "primary", "src/lib.rs", None, None, None, None),
                 None,
                 true,
                 false,
@@ -567,8 +572,11 @@ fn host_backend_resumes_persisted_goal_and_turn_history() {
 fn host_backend_replays_session_from_trace_records() {
     let workspace = temp_dir("agent-host-replay-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
-    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
-        .expect("seed source");
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn value() -> i32 { 1 }\n",
+    )
+    .expect("seed source");
     let runtime_root = temp_dir("agent-host-replay-runtime");
     let mut workspace_roots = BTreeMap::new();
     workspace_roots.insert("primary".to_string(), workspace.clone());
@@ -588,15 +596,7 @@ fn host_backend_replays_session_from_trace_records() {
             invocation_with_payload(
                 "tool-read",
                 AgentToolKind::Filesystem,
-                json_payload(
-                    "read_text",
-                    "primary",
-                    "src/lib.rs",
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+                json_payload("read_text", "primary", "src/lib.rs", None, None, None, None),
                 None,
                 true,
                 false,
@@ -617,10 +617,18 @@ fn host_backend_replays_session_from_trace_records() {
         .backend()
         .load_trace("agent-session-agent-contract-1")
         .expect("load trace");
-    assert!(trace.iter().any(|record| record.event_kind == "session_initialized"));
-    assert!(trace.iter().any(|record| record.event_kind == "tool_invocation"));
-    assert!(trace.iter().any(|record| record.event_kind == "tool_result"));
-    assert!(trace.iter().any(|record| record.event_kind == "session_persisted"));
+    assert!(trace
+        .iter()
+        .any(|record| record.event_kind == "session_initialized"));
+    assert!(trace
+        .iter()
+        .any(|record| record.event_kind == "tool_invocation"));
+    assert!(trace
+        .iter()
+        .any(|record| record.event_kind == "tool_result"));
+    assert!(trace
+        .iter()
+        .any(|record| record.event_kind == "session_persisted"));
 
     let persisted = runtime
         .backend()
@@ -637,17 +645,23 @@ fn host_backend_replays_session_from_trace_records() {
 fn host_backend_fault_injection_preserves_partial_side_effects_and_interruptions() {
     let workspace = temp_dir("agent-host-fault-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
-    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
-        .expect("seed source");
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn value() -> i32 { 1 }\n",
+    )
+    .expect("seed source");
     let runtime_root = temp_dir("agent-host-fault-runtime");
     let mut workspace_roots = BTreeMap::new();
     workspace_roots.insert("primary".to_string(), workspace.clone());
 
-    let backend =
-        HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
-    let mut runtime =
-        AgentEnvironmentRuntime::new(host_execution_contract(), template(), verifier_policy(), backend)
-            .expect("runtime builds");
+    let backend = HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
+    let mut runtime = AgentEnvironmentRuntime::new(
+        host_execution_contract(),
+        template(),
+        verifier_policy(),
+        backend,
+    )
+    .expect("runtime builds");
 
     runtime.inject_fault(AgentInjectedFault {
         trigger_tool_kind: AgentToolKind::Patch,

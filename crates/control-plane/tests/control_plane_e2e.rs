@@ -8,22 +8,24 @@ use shared::{
     ArtifactCleanupRecord, ArtifactFormat, ArtifactKind, ArtifactLineageRecord,
     ArtifactManifestRecord, ArtifactTier, ArtifactTierLocationRecord, ArtifactTransferDirection,
     ArtifactTransferSessionRecord, AuthorizationRequest, AuthorizationStatus,
-    BackendContractDescriptor, CheckpointPublicationRecord, ConnectivityPath, ConnectivityStatus,
-    CreateNetworkRequest, DataCursorKind, DataLeaseState, DataRequeueReason,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DeviceCapabilities,
-    DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource, DirectCandidateTransport,
-    DirectPeerCandidate, ExecutionPlan, ExecutionProviderInfo, ExecutionProviderKind,
-    ExternalTrainerBackend, HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion,
-    NetworkConnectivity, PeerConnectivityPolicyRecord, PersistedCheckpointRecord,
-    PersistedRolloutEngineStatusRecord, PersistedWorkSessionRecord, ProviderCompatibilityClass,
-    RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest,
-    ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace,
-    ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord,
-    RestoreTargetKind, RetentionClass, RetentionPolicyRecord, RoleAssignment, RoleKind,
-    RolePermissionPolicyRecord, RolloutDeterminismMode, RolloutEngineMemoryRegionStatus,
-    RolloutMemoryRegion, RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode,
-    RuntimeOwnershipMode, SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier,
-    TransportCapabilityTier, TransportPolicy, WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord,
+    BackendContractDescriptor, CheckpointPromotionEvaluationBundle, CheckpointPublicationRecord,
+    ConnectivityPath, ConnectivityStatus, CreateNetworkRequest, DataCursorKind, DataLeaseState,
+    DataRequeueReason, DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord,
+    DeviceCapabilities, DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource,
+    DirectCandidateTransport, DirectPeerCandidate, EvaluationResult, ExecutionPlan,
+    ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend, GateStatus,
+    HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
+    PersistedWorkSessionRecord, ProviderCompatibilityClass, RecoveryEventRecord,
+    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
+    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
+    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
+    RetentionClass, RetentionPolicyRecord, RoleAssignment, RoleKind, RolePermissionPolicyRecord,
+    RolloutDeterminismMode, RolloutEngineMemoryRegionStatus, RolloutMemoryRegion,
+    RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
+    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportCapabilityTier,
+    TransportPolicy, VerificationMetricSnapshot, VerificationProviderShape, VerificationRunSummary,
+    VerificationRunnerKind, WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord,
     WorkSchedulingPolicy, WorkSegment, WorkerTrustRecord, WorkloadKind,
 };
 use tempfile::tempdir;
@@ -48,6 +50,52 @@ fn sample_capabilities() -> DeviceCapabilities {
         provider_contracts: vec![contract.clone()],
         default_provider_contract_hash: contract.contract_hash,
         memory_model: MemoryModel::UnifiedMemory,
+    }
+}
+
+fn sample_checkpoint_promotion_bundle(
+    checkpoint_id: &str,
+    job_id: &str,
+    model_version_id: &str,
+    adapter_version_id: Option<&str>,
+    workload_kind: WorkloadKind,
+) -> CheckpointPromotionEvaluationBundle {
+    CheckpointPromotionEvaluationBundle {
+        checkpoint_id: checkpoint_id.to_string(),
+        workload_kind,
+        benchmark_results: vec![EvaluationResult {
+            evaluation_result_id: format!("eval-{checkpoint_id}"),
+            job_id: job_id.to_string(),
+            model_version_id: model_version_id.to_string(),
+            adapter_version_id: adapter_version_id.map(ToString::to_string),
+            benchmark: "coding_trust".to_string(),
+            split: "validation".to_string(),
+            metric_name: "pass_rate_micros".to_string(),
+            metric_value_micros: 930_000,
+            sample_count: 128,
+            created_at: "2026-07-03T00:00:00Z".to_string(),
+        }],
+        verification_runs: vec![VerificationRunSummary {
+            run_id: format!("run-{checkpoint_id}"),
+            scenario_id: "agent-tool-loop".to_string(),
+            workload_kind: WorkloadKind::RlRollout,
+            runner: VerificationRunnerKind::FozzyRun,
+            status: GateStatus::Passing,
+            deterministic_seed: 41,
+            provider_shape: VerificationProviderShape::MixedProvider,
+            host_backed: true,
+            trace_record_path: Some("artifacts/fozzy/agent-tool-loop.trace.fozzy".to_string()),
+            metrics: VerificationMetricSnapshot {
+                schema_break_count: Some(0),
+                wrong_tool_count: Some(0),
+                false_finish_count: Some(0),
+                recovery_success_count: Some(1),
+                recovery_attempt_count: Some(1),
+                ..VerificationMetricSnapshot::default()
+            },
+            observed_at: "2026-07-03T00:00:00Z".to_string(),
+        }],
+        release_readiness_status: GateStatus::Passing,
     }
 }
 
@@ -404,6 +452,13 @@ fn engineer_two_flow_is_durable_and_queryable() {
                 content_hash: "ckpt-hash".to_string(),
                 created_at: "2026-07-01T00:11:00Z".to_string(),
             }),
+            promotion_bundle: Some(sample_checkpoint_promotion_bundle(
+                "ckpt-1",
+                "job-1",
+                "model-v1",
+                Some("adapter-v1"),
+                WorkloadKind::AdapterSft,
+            )),
             publications: vec![CheckpointPublicationRecord {
                 publication_id: "pub-1".to_string(),
                 checkpoint_id: "ckpt-1".to_string(),
@@ -1993,6 +2048,13 @@ fn artifact_registry_tracks_manifest_transfer_restore_and_retention() {
                 content_hash: "sha256:artifact-1".to_string(),
                 created_at: "2026-07-01T00:11:00Z".to_string(),
             }),
+            promotion_bundle: Some(sample_checkpoint_promotion_bundle(
+                "ckpt-1",
+                "job-1",
+                "model-v1",
+                Some("adapter-v1"),
+                WorkloadKind::AdapterSft,
+            )),
             publications: vec![CheckpointPublicationRecord {
                 publication_id: "ckpt-pub-1".to_string(),
                 checkpoint_id: "ckpt-1".to_string(),
@@ -2382,6 +2444,7 @@ fn role_loss_generates_failover_decision_and_updates_recovery_status() {
                 updated_at: "2026-07-01T00:11:00Z".to_string(),
             },
             lineage: None,
+            promotion_bundle: None,
             publications: Vec::new(),
         })
         .expect("register checkpoint");
@@ -2861,4 +2924,160 @@ fn training_assignment_bundle_round_trips_persisted_job_assignment_and_lease() {
         bundle.lease.session.active_segment_id.as_deref(),
         Some("segment-1")
     );
+}
+
+#[test]
+fn checkpoint_publication_requires_passing_evaluation_bundle() {
+    let control_plane = ControlPlane::open_in_memory().expect("open control plane");
+
+    control_plane
+        .create_network(CreateNetworkRequest {
+            network_id: "net-1".to_string(),
+            name: "prod".to_string(),
+            owner_user_id: "owner-1".to_string(),
+            connectivity: NetworkConnectivity {
+                preferred_path: ConnectivityPath::Direct,
+                attachments: Vec::new(),
+            },
+            scheduling_policy: WorkSchedulingPolicy::default(),
+            transport_policy: TransportPolicy::default(),
+        })
+        .expect("create network");
+    control_plane
+        .publish_model_version(ModelVersion {
+            model_version_id: "model-v1".to_string(),
+            model_family: "llama".to_string(),
+            base_model: "llama-3".to_string(),
+            revision: "r1".to_string(),
+            tokenizer_revision: "tok-r1".to_string(),
+            parameter_count: 8_000_000_000,
+            precision: "bf16".to_string(),
+            sequence_length: 8192,
+            tags: vec!["policy".to_string()],
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+        })
+        .expect("publish model");
+    control_plane
+        .publish_adapter_version(AdapterVersion {
+            adapter_version_id: "adapter-v1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            adapter_kind: "lora".to_string(),
+            rank: 16,
+            alpha: 32,
+            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
+            parameter_count: 8_388_608,
+            created_at: "2026-07-01T00:05:00Z".to_string(),
+        })
+        .expect("publish adapter");
+    control_plane
+        .register_device(RegisterDeviceRequest {
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            name: "worker-1".to_string(),
+            public_key: vec![1, 2, 3, 4],
+            peer_id: "peer-1".to_string(),
+            capabilities: sample_capabilities(),
+            supported_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+            contributed_memory: Some(16 * 1024 * 1024 * 1024),
+        })
+        .expect("register device");
+    control_plane
+        .register_dataset_shard(DatasetShard {
+            dataset_shard_id: "dataset-1".to_string(),
+            dataset_id: "sft-corpus".to_string(),
+            split: "train".to_string(),
+            format: "jsonl".to_string(),
+            sample_count: 4096,
+            size_bytes: 65_536,
+            content_hash: "dataset-hash".to_string(),
+            storage_uri: "s3://zipml/datasets/dataset-1".to_string(),
+            created_at: "2026-07-01T00:07:00Z".to_string(),
+        })
+        .expect("register dataset");
+    authorize_submitter(
+        &control_plane,
+        "net-1",
+        "device-1",
+        &[RoleKind::Learner, RoleKind::CheckpointStore],
+        &[WorkloadKind::AdapterSft],
+    );
+    control_plane
+        .submit_job(SubmitWorkRequest {
+            request_id: "job-1".to_string(),
+            device_id: "device-1".to_string(),
+            network_id: "net-1".to_string(),
+            workload_kind: WorkloadKind::AdapterSft,
+            runtime_family: RuntimeFamily::Sft,
+            runtime_mode: RuntimeMode::FitFirst,
+            ownership_mode: RuntimeOwnershipMode::EmbeddedTrainerBackend,
+            trainer_backend: ExternalTrainerBackend::ZipmlNative,
+            model_version_id: "model-v1".to_string(),
+            adapter_version_id: Some("adapter-v1".to_string()),
+            dataset_shard_ids: vec!["dataset-1".to_string()],
+            replay_trace_ids: Vec::new(),
+            required_roles: vec![RoleKind::Learner, RoleKind::CheckpointStore],
+        })
+        .expect("submit job");
+    control_plane
+        .upsert_work_session(PersistedWorkSessionRecord {
+            session_id: "session-1".to_string(),
+            job_id: "job-1".to_string(),
+            network_id: "net-1".to_string(),
+            model_version_id: "model-v1".to_string(),
+            status: "ready".to_string(),
+            active_segment_id: Some("segment-1".to_string()),
+            state_owner_device_id: "device-1".to_string(),
+            state_transfer_policy: "checkpoint_handoff".to_string(),
+            state_sequence_position: Some(32),
+            last_error: None,
+            updated_at: "2026-07-01T00:08:00Z".to_string(),
+        })
+        .expect("upsert work session");
+
+    let error = control_plane
+        .register_checkpoint(CheckpointRegistration {
+            checkpoint: PersistedCheckpointRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                job_id: "job-1".to_string(),
+                session_id: "session-1".to_string(),
+                model_version_id: "model-v1".to_string(),
+                adapter_version_id: Some("adapter-v1".to_string()),
+                workload_kind: WorkloadKind::AdapterSft,
+                role: RoleKind::Learner,
+                state_sequence_position: Some(32),
+                size_bytes: 8192,
+                content_hash: "ckpt-hash".to_string(),
+                storage_uri: "s3://zipml/checkpoints/ckpt-1".to_string(),
+                artifact_manifest_id: None,
+                storage_tier: Some("warm".to_string()),
+                checksum_algorithm: Some("sha256".to_string()),
+                parallelism_layout: None,
+                restore_compatibility: None,
+                created_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            custody: CheckpointCustodyRecord {
+                checkpoint_id: "ckpt-1".to_string(),
+                custody_device_id: "device-1".to_string(),
+                retention_class: "warm".to_string(),
+                retain_until: Some("2026-08-01T00:00:00Z".to_string()),
+                updated_at: "2026-07-01T00:11:00Z".to_string(),
+            },
+            lineage: None,
+            promotion_bundle: None,
+            publications: vec![CheckpointPublicationRecord {
+                publication_id: "pub-1".to_string(),
+                checkpoint_id: "ckpt-1".to_string(),
+                device_id: "device-1".to_string(),
+                network_id: "net-1".to_string(),
+                status: "published".to_string(),
+                publication_uri: Some("s3://zipml/public/ckpt-1".to_string()),
+                publication_tier: Some("warm".to_string()),
+                created_at: "2026-07-01T00:12:00Z".to_string(),
+            }],
+        })
+        .expect_err("publication should be blocked without evaluation bundle");
+
+    let detail = error.as_detail();
+    assert_eq!(detail.code, ErrorCode::Rejected);
+    assert_eq!(detail.reason, "checkpoint_promotion_bundle_required");
 }

@@ -12,8 +12,8 @@ use shared::{
 };
 
 use crate::agent_backend::AgentEnvironmentBackend;
-use crate::host_agent_backend::HostAgentEnvironmentBackend;
 use crate::agent_verifier::evaluate_agent_session;
+use crate::host_agent_backend::HostAgentEnvironmentBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEnvironmentError {
@@ -102,7 +102,12 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         turn_id: &str,
         user_request: &str,
     ) -> Result<(), AgentEnvironmentError> {
-        if self.session.turns.iter().any(|turn| turn.turn_id == turn_id) {
+        if self
+            .session
+            .turns
+            .iter()
+            .any(|turn| turn.turn_id == turn_id)
+        {
             return Err(AgentEnvironmentError::DuplicateTurn(turn_id.to_string()));
         }
         if self.session.turns.len() >= self.session.contract.max_turn_count as usize {

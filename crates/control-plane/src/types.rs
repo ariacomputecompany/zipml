@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use shared::{
     ArtifactLineageRecord, ArtifactManifestRecord, ArtifactTierLocationRecord,
-    ArtifactTransferSessionRecord, CheckpointPublicationRecord, PersistedCheckpointRecord,
-    RecoveryState, RestoreOperationRecord, RetentionPolicyRecord, RoleKind,
+    ArtifactTransferSessionRecord, CheckpointPromotionEvaluationBundle,
+    CheckpointPublicationRecord, PersistedCheckpointRecord, RecoveryState, RestoreOperationRecord,
+    RetentionPolicyRecord, RoleKind,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub struct CheckpointRegistration {
     pub custody: CheckpointCustodyRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage: Option<ArtifactLineageRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion_bundle: Option<CheckpointPromotionEvaluationBundle>,
     #[serde(default)]
     pub publications: Vec<CheckpointPublicationRecord>,
 }

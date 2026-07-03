@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "name": "evaluation-trust-deterministic",
+  "steps": [
+    { "type": "trace_event", "name": "evaluation-and-trust" },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "evaluation_contracts",
+        "--target-dir",
+        "/tmp/zipml-evaluation-fozzy-target"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "shared",
+        "--test",
+        "evaluation_contracts",
+        "--target-dir",
+        "/tmp/zipml-evaluation-fozzy-target"
+      ],
+      "expect_exit": 0
+    },
+    {
+      "type": "proc_when",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "control-plane",
+        "--test",
+        "control_plane_e2e",
+        "--target-dir",
+        "/tmp/zipml-evaluation-fozzy-target",
+        "checkpoint_publication_requires_passing_evaluation_bundle",
+        "--",
+        "--exact"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "cargo",
+      "args": [
+        "test",
+        "-p",
+        "control-plane",
+        "--test",
+        "control_plane_e2e",
+        "--target-dir",
+        "/tmp/zipml-evaluation-fozzy-target",
+        "checkpoint_publication_requires_passing_evaluation_bundle",
+        "--",
+        "--exact"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}

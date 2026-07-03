@@ -9,27 +9,27 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use shared::{
     canonical_agentic_training_stack_contract, canonical_observability_manifest,
-    canonical_schema_manifest, canonical_workload_support_policy, validate_single_production_path,
-    AdapterVersion, AgenticGateKind, AgenticGateResult, AgenticReplayStatus,
-    AgenticRoleCoverageStatus, AgenticTrainingStatusResponse, ArtifactAccessMode,
-    ArtifactAccessPolicyRecord, ArtifactChunkRecord, ArtifactCleanupRecord, ArtifactLineageRecord,
-    ArtifactManifestRecord, ArtifactTierLocationRecord, ArtifactTransferSessionRecord,
-    AuthorizationDecision, AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus,
-    CheckpointFallbackPlan, CheckpointFallbackReason, CheckpointPublicationRecord,
-    CreateNetworkRequest, CreateNetworkResponse, DataLeaseState, DataRequeueReason,
-    DatasetProgressCursorRecord, DatasetShard, DatasetShardLeaseRecord, DatasetShardState,
-    DeviceConnectivityState, DeviceStatusUpdate, FailoverConfig, FailoverDecision,
-    HeartbeatRequest, HeartbeatResponse, JobAssignmentStatus, JobSchedulerStatusResponse,
-    JobTelemetrySnapshot, ListNetworksResponse, ModelVersion, NetworkConnectivity, NetworkInfo,
-    NetworkSchedulerStatusResponse, PausePlan, PeerConnectivityPolicyRecord,
-    PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord, PersistedWorkSessionRecord,
-    PlannerTelemetrySnapshot, ProviderTelemetrySnapshot, RecoveryEventRecord, RecoveryEventStatus,
-    RecoveryFailureKind, RecoveryRetryStatus, RecoveryRoleState, RecoveryState,
-    RecoveryStateMachineStatus, RecoveryTelemetry, RecoveryTelemetrySnapshot,
-    RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy, ReplayDedupRecordRow,
-    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
-    RestoreOperationRecord, ResumeMode, ResumePlan, RetentionPolicyRecord, RoleGroupStatus,
-    RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, RuntimeFamily,
+    canonical_schema_manifest, canonical_workload_support_policy, checkpoint_promotion_policy_for,
+    evaluate_checkpoint_promotion, validate_single_production_path, AdapterVersion,
+    AgenticGateKind, AgenticGateResult, AgenticReplayStatus, AgenticRoleCoverageStatus,
+    AgenticTrainingStatusResponse, ArtifactAccessMode, ArtifactAccessPolicyRecord,
+    ArtifactChunkRecord, ArtifactCleanupRecord, ArtifactLineageRecord, ArtifactManifestRecord,
+    ArtifactTierLocationRecord, ArtifactTransferSessionRecord, AuthorizationDecision,
+    AuthorizationDeniedReason, AuthorizationRequest, AuthorizationStatus, CheckpointFallbackPlan,
+    CheckpointFallbackReason, CheckpointPublicationRecord, CreateNetworkRequest,
+    CreateNetworkResponse, DataLeaseState, DataRequeueReason, DatasetProgressCursorRecord,
+    DatasetShard, DatasetShardLeaseRecord, DatasetShardState, DeviceConnectivityState,
+    DeviceStatusUpdate, FailoverConfig, FailoverDecision, HeartbeatRequest, HeartbeatResponse,
+    JobAssignmentStatus, JobSchedulerStatusResponse, JobTelemetrySnapshot, ListNetworksResponse,
+    ModelVersion, NetworkConnectivity, NetworkInfo, NetworkSchedulerStatusResponse, PausePlan,
+    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
+    PersistedWorkSessionRecord, PlannerTelemetrySnapshot, ProviderTelemetrySnapshot,
+    RecoveryEventRecord, RecoveryEventStatus, RecoveryFailureKind, RecoveryRetryStatus,
+    RecoveryRoleState, RecoveryState, RecoveryStateMachineStatus, RecoveryTelemetry,
+    RecoveryTelemetrySnapshot, RegisterDeviceRequest, RegisterDeviceResponse, RegroupStrategy,
+    ReplayDedupRecordRow, ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord,
+    ReplayTraceState, RestoreOperationRecord, ResumeMode, ResumePlan, RetentionPolicyRecord,
+    RoleGroupStatus, RoleKind, RolePermissionPolicyRecord, RolloutEngineStatus, RuntimeFamily,
     SchedulerBatchMetrics, SchedulerEventRecord, SchedulerEventStatus, SchedulerJobSummary,
     SchedulerReadinessStatus, SchedulerReadinessThresholds, SchedulerTelemetrySnapshot,
     SecuredResourceKind, SecurityCapability, SensitiveActionAuditEventRecord, SensitiveActionKind,
@@ -1947,6 +1947,47 @@ impl ControlPlane {
     }
 
     pub fn register_checkpoint(&self, registration: CheckpointRegistration) -> Result<()> {
+        if !registration.publications.is_empty() {
+            let bundle = registration.promotion_bundle.as_ref().ok_or_else(|| {
+                ControlPlaneError::rejected(
+                    "checkpoint_promotion_bundle_required",
+                    format!(
+                        "checkpoint {} requires a passing evaluation bundle before publication",
+                        registration.checkpoint.checkpoint_id
+                    ),
+                )
+            })?;
+            if bundle.checkpoint_id != registration.checkpoint.checkpoint_id {
+                return Err(ControlPlaneError::rejected(
+                    "checkpoint_promotion_checkpoint_mismatch",
+                    format!(
+                        "promotion bundle checkpoint {} does not match publication checkpoint {}",
+                        bundle.checkpoint_id, registration.checkpoint.checkpoint_id
+                    ),
+                ));
+            }
+            if bundle.workload_kind != registration.checkpoint.workload_kind {
+                return Err(ControlPlaneError::rejected(
+                    "checkpoint_promotion_workload_mismatch",
+                    format!(
+                        "promotion bundle workload {:?} does not match checkpoint workload {:?}",
+                        bundle.workload_kind, registration.checkpoint.workload_kind
+                    ),
+                ));
+            }
+            let policy = checkpoint_promotion_policy_for(registration.checkpoint.workload_kind);
+            let outcome = evaluate_checkpoint_promotion(bundle, &policy);
+            if !outcome.passed {
+                return Err(ControlPlaneError::rejected(
+                    "checkpoint_promotion_blocked",
+                    format!(
+                        "checkpoint {} failed promotion gate: {}",
+                        registration.checkpoint.checkpoint_id,
+                        outcome.failure_reasons.join("; ")
+                    ),
+                ));
+            }
+        }
         self.ensure_job_exists(&registration.checkpoint.job_id)?;
         self.ensure_device_id_exists(&registration.custody.custody_device_id)?;
         self.ensure_work_session_exists(&registration.checkpoint.session_id)?;
