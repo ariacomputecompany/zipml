@@ -118,7 +118,7 @@ fn rl_runtime_commits_checkpoint_and_publishes_policy() {
     let backend = RecordingBackend::default();
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         false,
     )
@@ -176,7 +176,7 @@ fn rl_runtime_blocks_sync_mode_when_replay_is_stale() {
     let backend = RecordingBackend::default();
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Sync,
         true,
     )
@@ -199,7 +199,7 @@ fn rl_runtime_blocks_hybrid_mode_without_current_policy_anchor() {
     let backend = RecordingBackend::default();
     let mut runtime = build_runtime_with_replay_sequences(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Hybrid,
         &[10, 10],
         &[11],
@@ -227,7 +227,7 @@ fn rl_runtime_hybrid_mode_admits_current_policy_anchor_before_lagged_replay() {
     let backend = RecordingBackend::default();
     let mut runtime = build_runtime_with_replay_sequences(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Hybrid,
         &[11, 10],
         &[11],
@@ -263,7 +263,7 @@ fn rl_runtime_restart_resumes_from_checkpoint_after_publish_failure() {
     };
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         false,
     )
@@ -293,7 +293,7 @@ fn rl_runtime_reports_actor_loss_and_future_policy_skew() {
     let backend = RecordingBackend::default();
     let mut runtime = build_runtime_with_actor_states(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         &[11, 10],
         vec![
@@ -332,7 +332,7 @@ fn rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure() {
     };
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         false,
     )
@@ -366,7 +366,7 @@ fn rl_runtime_failover_reassigns_learner_and_restores_checkpoint() {
     };
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         false,
     )
@@ -406,7 +406,7 @@ fn rl_runtime_failover_requires_checkpoint_for_transfer_resume() {
     };
     let mut runtime = build_runtime(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
         false,
     )
@@ -449,7 +449,7 @@ fn rl_runtime_builds_from_persisted_replay_state() {
     let backend = RecordingBackend::default();
     let runtime = build_runtime_from_persisted_state(
         backend,
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         RlLearnerPolicyMode::Async,
     )
     .expect("runtime should build from persisted replay state");
@@ -470,7 +470,7 @@ fn rl_runtime_builds_from_persisted_replay_state() {
 fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
     let backend = RecordingBackend::default();
     let (job, contract, assignment) =
-        persisted_identity(ExecutionProviderKind::Metal, RlLearnerPolicyMode::Async);
+        persisted_identity(ExecutionProviderKind::Mps, RlLearnerPolicyMode::Async);
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
 
@@ -521,7 +521,7 @@ fn rl_runtime_rejects_persisted_replay_without_actor_binding() {
 fn rl_runtime_rejects_corrupt_persisted_replay_state() {
     let backend = RecordingBackend::default();
     let (job, contract, assignment) =
-        persisted_identity(ExecutionProviderKind::Metal, RlLearnerPolicyMode::Async);
+        persisted_identity(ExecutionProviderKind::Mps, RlLearnerPolicyMode::Async);
     let replay_a = sample_replay_trace("replay-a", "actor-model-v11");
     let replay_b = sample_replay_trace("replay-b", "actor-model-v11");
 
@@ -642,7 +642,7 @@ fn rl_runtime_rejects_replay_without_security_grant() {
         recovery: shared::RlRecoveryPolicy::default(),
     };
     let assignment = learner_assignment(
-        ExecutionProviderKind::Metal,
+        ExecutionProviderKind::Mps,
         job.replay_trace_ids.clone(),
         job.workload_kind,
         job.job_id.clone(),
@@ -1069,8 +1069,9 @@ fn learner_assignment(
         model_family: "llama".to_string(),
         compatibility_class: match provider {
             ExecutionProviderKind::Cpu => ProviderCompatibilityClass::CpuPortable,
-            ExecutionProviderKind::Metal => ProviderCompatibilityClass::MetalFastPath,
+            ExecutionProviderKind::Mps => ProviderCompatibilityClass::MpsFastPath,
             ExecutionProviderKind::Cuda => ProviderCompatibilityClass::CudaFastPath,
+            ExecutionProviderKind::Rocm => ProviderCompatibilityClass::RocmFastPath,
         },
         backend_contract_hash: Some(contract.contract_hash.clone()),
         fast_path_eligible: true,

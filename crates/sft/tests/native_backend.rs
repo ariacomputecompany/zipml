@@ -663,14 +663,14 @@ fn runtime_identity(
         created_at: "2026-07-01T00:00:00Z".to_string(),
         updated_at: "2026-07-01T00:00:00Z".to_string(),
     };
-    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Metal);
+    let contract = BackendContractDescriptor::for_provider(ExecutionProviderKind::Mps);
     let group = RoleGroup {
         group_id: "group-1".to_string(),
         execution_island_id: "island-1".to_string(),
         workload_kind,
         role: RoleKind::Learner,
         model_family: "toy".to_string(),
-        compatibility_class: ProviderCompatibilityClass::MetalFastPath,
+        compatibility_class: ProviderCompatibilityClass::MpsFastPath,
         backend_contract_hash: Some(contract.contract_hash.clone()),
         fast_path_eligible: true,
         protocol_class: ExecutionProtocolClass::ProviderHomogeneousFastRing,

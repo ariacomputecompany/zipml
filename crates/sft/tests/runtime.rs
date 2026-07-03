@@ -456,7 +456,7 @@ fn runtime_identity(
         created_at: "2026-07-01T00:00:00Z".to_string(),
         updated_at: "2026-07-01T00:00:00Z".to_string(),
     };
-    let provider = provider_override.unwrap_or(ExecutionProviderKind::Metal);
+    let provider = provider_override.unwrap_or(ExecutionProviderKind::Mps);
     let mut contract = BackendContractDescriptor::for_provider(provider);
     if workload_kind == WorkloadKind::Sft && provider == ExecutionProviderKind::Cpu {
         contract.supports_full_finetune = false;
@@ -469,8 +469,9 @@ fn runtime_identity(
         model_family: "llama".to_string(),
         compatibility_class: match provider {
             ExecutionProviderKind::Cpu => ProviderCompatibilityClass::CpuPortable,
-            ExecutionProviderKind::Metal => ProviderCompatibilityClass::MetalFastPath,
+            ExecutionProviderKind::Mps => ProviderCompatibilityClass::MpsFastPath,
             ExecutionProviderKind::Cuda => ProviderCompatibilityClass::CudaFastPath,
+            ExecutionProviderKind::Rocm => ProviderCompatibilityClass::RocmFastPath,
         },
         backend_contract_hash: Some(contract.contract_hash.clone()),
         fast_path_eligible: true,

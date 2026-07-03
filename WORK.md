@@ -32,13 +32,6 @@
 - Implement durable host-local runtime state under `~/.zipml` for worker identity, session recovery, queue state, checkpoint lineage, and restart-safe restoration.
 - Implement crash recovery and restart-safe session restoration across worker and host boundaries.
 
-## Checkpointing And Publication
-
-- Standardize checkpoint directory structure and checkpoint metadata for rollout, SFT, preference, and RL runtimes.
-- Persist model state, adapter state, optimizer state, scheduler state, scaler state if present, replay cursor state, dataset cursor state, and environment progress where applicable.
-- Implement retention policies, cleanup policies, and resumable publication for large training artifacts.
-- Implement publication gates so only verified checkpoints can become active promoted candidates.
-
 ## Agent Environment Runtime
 
 - Build first-class environment primitives for filesystem, shell, git, patching, testing, structured tool calls, and strict JSON tasks as native training and rollout environments.
