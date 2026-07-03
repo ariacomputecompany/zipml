@@ -14,6 +14,7 @@ from torch_worker.rollout import RolloutBackend
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 from python.tests.rollout_assets import (
+    write_decoder_only_json_rl_assets,
     write_decoder_only_json_preference_assets,
     write_decoder_only_json_sft_assets,
     write_rollout_assets,
@@ -658,6 +659,26 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
             self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
 
+    def test_rl_health_payload_advertises_decoder_only_training_surface_truthfully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
+            runtime.paths.ensure()
+
+            payload = runtime.health_payload()
+
+            self.assertEqual(payload["capabilities"]["supported_runtime_families"], ["rl"])
+            self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["rl"])
+            self.assertEqual(
+                payload["capabilities"]["supported_model_families"],
+                ["decoder_only_transformer_v1"],
+            )
+            self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertTrue(payload["capabilities"]["supports_training"])
+            self.assertFalse(payload["capabilities"]["supports_generation"])
+            self.assertFalse(payload["capabilities"]["supports_hot_refit"])
+            self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
+
     def test_preference_asset_contract_accepts_decoder_only_policy_and_reference_assets(
         self,
     ) -> None:
@@ -743,6 +764,113 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(
                 sorted(normalized["inventory"]["assets"].keys()),
                 ["model_config", "policy_model", "reference_model", "tokenizer"],
+            )
+
+    def test_rl_asset_contract_accepts_decoder_only_policy_and_reference_assets(self) -> None:
+        from torch_worker.asset_contracts import normalize_rl_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            policy_path = root / "policy.json"
+            reference_path = root / "reference.json"
+            model_state = {
+                "model.embed_tokens.weight": [[0.0] * 8 for _ in range(4)],
+                "model.embed_positions.weight": [[0.0] * 8 for _ in range(16)],
+                "model.norm.weight": [1.0] * 8,
+                "model.layers.0.input_layernorm.weight": [1.0] * 8,
+                "model.layers.0.self_attn.q_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.k_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.v_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.o_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.post_attention_layernorm.weight": [1.0] * 8,
+                "model.layers.0.mlp.gate_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.up_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.down_proj.weight": [[0.0] * 16 for _ in range(8)],
+                "lm_head.weight": [[0.0] * 8 for _ in range(4)],
+                "lm_head.bias": [0.0] * 4,
+            }
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "model_family": "decoder_only_transformer_v1",
+                        "vocab_size": 4,
+                        "hidden_size": 8,
+                        "intermediate_size": 16,
+                        "num_hidden_layers": 1,
+                        "num_attention_heads": 1,
+                        "max_sequence_length": 16,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+            reference_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+
+            normalized = normalize_rl_assets(
+                request={
+                    "identity": {
+                        "job": {
+                            "model_version_id": "model-v1",
+                            "reference_model_version_id": "ref-v1",
+                            "reward_model_version_id": "reward-v1",
+                            "verifier_model_version_id": "verifier-v1",
+                        }
+                    }
+                },
+                assets={
+                    "tokenizer": {
+                        "vocab": ["<pad>", "<bos>", "<eos>", "<unk>"],
+                        "pad_token_id": 0,
+                        "bos_token_id": 1,
+                        "eos_token_id": 2,
+                        "unk_token_id": 3,
+                    },
+                    "model_config": {
+                        "path": str(config_path),
+                        "revision_identity": "cfg-rev",
+                        "tokenizer_revision": "tok-rev",
+                    },
+                    "policy_model": {
+                        "path": str(policy_path),
+                        "revision_identity": "pol-rev",
+                        "model_version_id": "model-v1",
+                    },
+                    "reference_model": {
+                        "path": str(reference_path),
+                        "revision_identity": "ref-rev",
+                        "model_version_id": "ref-v1",
+                    },
+                },
+                config={
+                    "algorithm": "grpo",
+                    "precision": "float32",
+                    "learning_rate_micros": 50000,
+                    "clip_range_micros": 200000,
+                    "value_loss_coef_micros": 0,
+                    "kl_coef_micros": 80000,
+                    "entropy_coef_micros": 0,
+                    "max_grad_norm_micros": 1000000,
+                    "minibatch_target_samples": 8,
+                    "gradient_accumulation_steps": 4,
+                    "reward_normalization_epsilon_micros": 1000,
+                    "off_policy_clip_micros": 250000,
+                    "initial_loss_scale": 128.0,
+                    "artifact_root": str(root / "artifacts"),
+                },
+            )
+
+            self.assertEqual(normalized["manifest"]["execution"]["algorithm"], "grpo")
+            self.assertEqual(
+                sorted(normalized["inventory"]["assets"].keys()),
+                [
+                    "model_config",
+                    "policy_model",
+                    "reference_model",
+                    "reward_model",
+                    "tokenizer",
+                    "verifier_model",
+                ],
             )
 
     def test_health_payload_reports_mocked_backend_targets(self) -> None:
@@ -1001,11 +1129,13 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 (root / "artifacts" / "metrics" / "metrics-1.json").exists()
             )
 
-    def test_rl_session_runs_update_and_publishes_policy(self) -> None:
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_rl_session_runs_real_grpo_update_and_publishes_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
             runtime.paths.ensure()
+            assets = write_decoder_only_json_rl_assets(root / "source-assets", "rl-rev-1")
 
             start = runtime.handle_request(
                 {
@@ -1013,23 +1143,18 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     "method": "start_session",
                     "payload": {
                         "trainer_kind": "rl",
-                        "assets": {
-                            "model_version_id": "model-v1",
-                            "adapter_version_id": "adapter-v1",
-                            "reference_model_version_id": "reference-v1",
-                            "reward_model_version_id": "reward-v1",
-                            "verifier_model_version_id": "verifier-v1",
-                        },
+                        "assets": assets,
                         "config": {
-                            "algorithm": "ppo",
+                            "algorithm": "grpo",
+                            "precision": "float32",
                             "learning_rate_micros": 50000,
                             "clip_range_micros": 200000,
-                            "value_loss_coef_micros": 500000,
+                            "value_loss_coef_micros": 0,
                             "kl_coef_micros": 80000,
-                            "entropy_coef_micros": 10000,
+                            "entropy_coef_micros": 0,
                             "max_grad_norm_micros": 1000000,
-                            "minibatch_target_samples": 8,
-                            "gradient_accumulation_steps": 4,
+                            "minibatch_target_samples": 2,
+                            "gradient_accumulation_steps": 1,
                             "reward_normalization_epsilon_micros": 1000,
                             "off_policy_clip_micros": 250000,
                             "initial_loss_scale": 128.0,
@@ -1040,7 +1165,9 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "job": {
                                     "job_id": "job-rl-1",
                                     "model_version_id": "model-v1",
-                                    "adapter_version_id": "adapter-v1",
+                                    "reference_model_version_id": "ref-model-v1",
+                                    "reward_model_version_id": "reward-v1",
+                                    "verifier_model_version_id": "verifier-v1",
                                 },
                                 "assignment": {"device_id": "device-1"},
                             }
@@ -1066,11 +1193,31 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "admitted_replays": [
                                 {
                                     "replay_trace_id": "replay-a",
-                                    "sample_count": 2,
-                                    "token_count": 128,
-                                    "content_hash": "hash-a",
-                                    "max_logprob_drift_micros": 220000,
-                                    "reward_model_version_id": "reward-v1",
+                                    "routing_provenance": {"expert_count": 2},
+                                    "rollout_samples": [
+                                        {
+                                            "prompt_id": "prompt-1",
+                                            "prompt_text": "hello world",
+                                            "completion_text": "response verified",
+                                            "output_token_count": 2,
+                                            "policy_logprob_micros": -110000,
+                                            "reference_logprob_micros": -120000,
+                                            "reward_score_micros": 900000,
+                                            "verifier_verdict": "pass",
+                                            "route_instability_event": False,
+                                        },
+                                        {
+                                            "prompt_id": "prompt-2",
+                                            "prompt_text": "safe policy",
+                                            "completion_text": "approved",
+                                            "output_token_count": 1,
+                                            "policy_logprob_micros": -90000,
+                                            "reference_logprob_micros": -100000,
+                                            "reward_score_micros": 700000,
+                                            "verifier_verdict": "pass",
+                                            "route_instability_event": False,
+                                        },
+                                    ],
                                 }
                             ],
                         },
@@ -1100,11 +1247,31 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(checkpoint["success"])
             self.assertTrue(
-                (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "state.json").exists()
+                (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "training_state.pt").exists()
             )
             self.assertTrue(
-                (root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "asset_manifest.json").exists()
+                (
+                    root / "artifacts" / "checkpoints" / "rl-ckpt-1" / "asset_manifest.json"
+                ).exists()
             )
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "rl-restore",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "rl-ckpt-1"},
+                            "backend_state_reference": update["payload"][
+                                "backend_state_reference"
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"])
 
             publication = runtime.handle_request(
                 {
@@ -1133,12 +1300,76 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     / "asset_manifest.json"
                 ).exists()
             )
+            self.assertTrue(
+                (root / "artifacts" / "publications" / "pub-7" / "model.pt").exists()
+            )
 
     def test_rl_start_session_rejects_mismatched_model_asset_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
             runtime.paths.ensure()
+            source_root = root / "source-assets"
+            source_root.mkdir(parents=True, exist_ok=True)
+            config_path = source_root / "config.json"
+            policy_path = source_root / "policy.json"
+            reference_path = source_root / "reference.json"
+            model_state = {
+                "model.embed_tokens.weight": [[0.0] * 8 for _ in range(4)],
+                "model.embed_positions.weight": [[0.0] * 8 for _ in range(16)],
+                "model.norm.weight": [1.0] * 8,
+                "model.layers.0.input_layernorm.weight": [1.0] * 8,
+                "model.layers.0.self_attn.q_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.k_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.v_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.o_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.post_attention_layernorm.weight": [1.0] * 8,
+                "model.layers.0.mlp.gate_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.up_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.down_proj.weight": [[0.0] * 16 for _ in range(8)],
+                "lm_head.weight": [[0.0] * 8 for _ in range(4)],
+                "lm_head.bias": [0.0] * 4,
+            }
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "model_family": "decoder_only_transformer_v1",
+                        "vocab_size": 4,
+                        "hidden_size": 8,
+                        "intermediate_size": 16,
+                        "num_hidden_layers": 1,
+                        "num_attention_heads": 1,
+                        "max_sequence_length": 16,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+            reference_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+            assets = {
+                "tokenizer": {
+                    "vocab": ["<pad>", "<bos>", "<eos>", "<unk>"],
+                    "pad_token_id": 0,
+                    "bos_token_id": 1,
+                    "eos_token_id": 2,
+                    "unk_token_id": 3,
+                },
+                "model_config": {
+                    "path": str(config_path),
+                    "revision_identity": "cfg-rev",
+                    "tokenizer_revision": "tok-rev",
+                },
+                "policy_model": {
+                    "path": str(policy_path),
+                    "revision_identity": "pol-rev",
+                    "model_version_id": "model-v2",
+                },
+                "reference_model": {
+                    "path": str(reference_path),
+                    "revision_identity": "ref-rev",
+                    "model_version_id": "ref-model-v1",
+                },
+            }
 
             start = runtime.handle_request(
                 {
@@ -1146,17 +1377,15 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     "method": "start_session",
                     "payload": {
                         "trainer_kind": "rl",
-                        "assets": {
-                            "model_version_id": "model-v2",
-                            "adapter_version_id": None,
-                        },
+                        "assets": assets,
                         "config": {
-                            "algorithm": "ppo",
+                            "algorithm": "grpo",
+                            "precision": "float32",
                             "learning_rate_micros": 50000,
                             "clip_range_micros": 200000,
-                            "value_loss_coef_micros": 500000,
+                            "value_loss_coef_micros": 0,
                             "kl_coef_micros": 80000,
-                            "entropy_coef_micros": 10000,
+                            "entropy_coef_micros": 0,
                             "max_grad_norm_micros": 1000000,
                             "minibatch_target_samples": 8,
                             "gradient_accumulation_steps": 4,
@@ -1170,7 +1399,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "job": {
                                     "job_id": "job-rl-1",
                                     "model_version_id": "model-v1",
-                                    "adapter_version_id": None,
+                                    "reference_model_version_id": "ref-model-v1",
                                 },
                                 "assignment": {"device_id": "device-1"},
                             }

@@ -14,11 +14,8 @@
 
 ## RL Runtime
 
-- Make rollout traces with real sample bodies, rewards, verifier outputs, policy logprobs, reference logprobs, routing provenance, and token accounting the canonical source of RL learner updates.
-- Remove the production dependence on synthetic replay-sample fallback once the real rollout-envelope path is complete.
-- Implement one real production RL algorithm first, with GRPO or PPO as the initial supported algorithm, including advantage computation, KL control, reward normalization, minibatching, optimizer stepping, checkpointing, and policy publication.
-- Implement off-policy correction from captured rollout and reference logprobs rather than proxy-only approximations.
-- Ensure RL checkpoints persist optimizer state, curriculum position, replay admission position, publication state, and recovery state needed for deterministic resume.
+- Run the new decoder-only GRPO RL learner against supported Torch hosts and close out any host-specific execution issues under real rollout samples and model weights.
+- Wire the rollout side to emit the learner handoff envelope directly at the runtime boundary and verify the end-to-end actor-to-learner path on real workers.
 
 ## Deferred Until After First Baseline
 

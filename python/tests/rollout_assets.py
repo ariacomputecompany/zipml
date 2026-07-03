@@ -372,6 +372,10 @@ def write_decoder_only_json_preference_assets(
     }
 
 
+def write_decoder_only_json_rl_assets(root: Path, revision_identity: str) -> dict[str, Any]:
+    return write_decoder_only_json_preference_assets(root, revision_identity)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)

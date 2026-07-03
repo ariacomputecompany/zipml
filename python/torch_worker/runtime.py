@@ -161,13 +161,13 @@ class TrainerWorkerRuntime:
     def _supported_precisions(runtime_family: str) -> list[str]:
         if runtime_family == "rollout":
             return ["float32", "float16", "bfloat16"]
-        if runtime_family in {"sft", "preference"}:
+        if runtime_family in {"sft", "preference", "rl"}:
             return ["float32"]
         return ["float32"]
 
     @staticmethod
     def _supported_model_families(runtime_family: str) -> list[str]:
-        if runtime_family in {"rollout", "sft", "preference"}:
+        if runtime_family in {"rollout", "sft", "preference", "rl"}:
             return ["decoder_only_transformer_v1"]
         return []
 

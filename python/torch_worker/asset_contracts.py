@@ -9,7 +9,7 @@ from .common import atomic_json_write, sha256_json
 from .models import JsonDict
 
 _PRECISIONS = {"float32", "float16", "bfloat16", "fp32", "fp16", "bf16"}
-_RL_ALGORITHMS = {"ppo", "grpo"}
+_RL_ALGORITHMS = {"grpo"}
 _PREFERENCE_METHODS = {"dpo"}
 
 
@@ -429,56 +429,154 @@ def normalize_rl_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -
     if _require_positive_float(config, "initial_loss_scale") <= 0.0:
         raise ValueError("rl initial_loss_scale must be positive")
 
-    model_version_id = _require_string(normalized, "model_version_id")
-    if model_version_id != _require_string(job, "model_version_id"):
-        raise ValueError("rl assets model_version_id does not match job model_version_id")
-    adapter_version_id = _require_optional_string(normalized, "adapter_version_id")
-    if adapter_version_id != _require_optional_string(job, "adapter_version_id"):
-        raise ValueError("rl assets adapter_version_id does not match job adapter_version_id")
+    tokenizer = _require_json_dict(normalized, "tokenizer")
+    model_config = _require_json_dict(normalized, "model_config")
+    policy_model = _require_json_dict(normalized, "policy_model")
+    reference_model = _require_json_dict(normalized, "reference_model")
+    precision = _normalize_precision(_require_string(config, "precision"))
 
+    vocab_value = tokenizer.get("vocab")
+    if not isinstance(vocab_value, list) or not vocab_value:
+        raise ValueError("rl tokenizer vocab must be a non-empty list")
+    vocab = cast(list[object], vocab_value)
+    token_list = [str(token) for token in vocab]
+    if len(set(token_list)) != len(token_list):
+        raise ValueError("rl tokenizer vocab contains duplicate tokens")
+    _validate_special_token(tokenizer, "pad_token_id", len(token_list))
+    _validate_special_token(tokenizer, "bos_token_id", len(token_list))
+    _validate_special_token(tokenizer, "eos_token_id", len(token_list))
+    _validate_special_token(tokenizer, "unk_token_id", len(token_list))
+
+    model_config_path = _require_existing_file(model_config, "path")
+    policy_model_path = _require_existing_file(policy_model, "path")
+    reference_model_path = _require_existing_file(reference_model, "path")
+    model_config_payload = _load_json_object(model_config_path, "rl model_config")
+    if _require_string(model_config_payload, "model_family") != "decoder_only_transformer_v1":
+        raise ValueError("rl model_config model_family must be decoder_only_transformer_v1")
+    max_sequence_length = _require_positive_int(model_config_payload, "max_sequence_length")
+    vocab_size = _require_positive_int(model_config_payload, "vocab_size")
+    if vocab_size != len(token_list):
+        raise ValueError("rl model_config vocab size must equal tokenizer vocab size")
+
+    policy_model_payload = _load_json_object(policy_model_path, "rl policy_model")
+    reference_model_payload = _load_json_object(reference_model_path, "rl reference_model")
+    policy_state = _require_json_dict(policy_model_payload, "state")
+    reference_state = _require_json_dict(reference_model_payload, "state")
+    if not policy_state:
+        raise ValueError("rl policy_model state must be a non-empty object")
+    if not reference_state:
+        raise ValueError("rl reference_model state must be a non-empty object")
+
+    model_version_id = _require_string(job, "model_version_id")
+    reference_model_version_id = _require_string(job, "reference_model_version_id")
+    policy_model_version_id = _require_optional_string(policy_model, "model_version_id")
+    reference_asset_model_version_id = _require_optional_string(
+        reference_model, "model_version_id"
+    )
+    if policy_model_version_id is not None and policy_model_version_id != model_version_id:
+        raise ValueError("rl policy_model asset does not match job model_version_id")
+    if (
+        reference_asset_model_version_id is not None
+        and reference_asset_model_version_id != reference_model_version_id
+    ):
+        raise ValueError(
+            "rl reference_model asset does not match job reference_model_version_id"
+        )
+
+    reward_model_version_id = _require_optional_string(job, "reward_model_version_id")
+    verifier_model_version_id = _require_optional_string(job, "verifier_model_version_id")
+
+    tokenizer_revision = _require_optional_string(model_config, "tokenizer_revision") or sha256_json(
+        tokenizer
+    )
     manifest_assets: JsonDict = {
-        "policy_model": _identity_component(
+        "tokenizer": _component_contract(
+            logical_name="tokenizer",
+            asset_kind="tokenizer",
+            revision_identity=tokenizer_revision,
+            format_name="json",
+            shape={"vocab_size": len(token_list)},
+            payload=tokenizer,
+            storage_uri="inline://tokenizer",
+        ),
+        "model_config": _component_contract(
+            logical_name="model_config",
+            asset_kind="model_config",
+            revision_identity=_require_optional_string(model_config, "revision_identity")
+            or sha256_hex(model_config_path),
+            format_name="json",
+            shape={
+                "model_family": _require_string(model_config_payload, "model_family"),
+                "vocab_size": vocab_size,
+                "hidden_size": _require_positive_int(model_config_payload, "hidden_size"),
+                "num_hidden_layers": _require_positive_int(
+                    model_config_payload, "num_hidden_layers"
+                ),
+                "num_attention_heads": _require_positive_int(
+                    model_config_payload, "num_attention_heads"
+                ),
+                "max_sequence_length": max_sequence_length,
+            },
+            payload=model_config_payload,
+            storage_uri=f"file://{model_config_path}",
+        ),
+        "policy_model": _component_contract(
             logical_name="policy_model",
             asset_kind="policy_model",
-            revision_identity=model_version_id,
-            payload={"model_version_id": model_version_id},
-            storage_uri=f"file://{artifact_root / 'publications' / 'policy_model.json'}",
-        )
+            revision_identity=_require_optional_string(policy_model, "revision_identity")
+            or sha256_hex(policy_model_path),
+            format_name="json",
+            shape={
+                "state_tensors": len(policy_state),
+                "max_sequence_length": max_sequence_length,
+            },
+            payload=policy_model,
+            storage_uri=f"file://{policy_model_path}",
+        ),
+        "reference_model": _component_contract(
+            logical_name="reference_model",
+            asset_kind="reference_model",
+            revision_identity=_require_optional_string(reference_model, "revision_identity")
+            or sha256_hex(reference_model_path),
+            format_name="json",
+            shape={
+                "state_tensors": len(reference_state),
+                "max_sequence_length": max_sequence_length,
+            },
+            payload=reference_model,
+            storage_uri=f"file://{reference_model_path}",
+        ),
     }
-    if adapter_version_id is not None:
-        manifest_assets["adapter"] = _identity_component(
-            logical_name="adapter",
-            asset_kind="adapter_config",
-            revision_identity=adapter_version_id,
-            payload={"adapter_version_id": adapter_version_id},
-            storage_uri=f"file://{artifact_root / 'publications' / 'adapter.json'}",
+    if reward_model_version_id is not None:
+        manifest_assets["reward_model"] = _identity_component(
+            logical_name="reward_model",
+            asset_kind="reward_model",
+            revision_identity=reward_model_version_id,
+            payload={"reward_model_version_id": reward_model_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'reward_model.json'}",
         )
-    for field_name, logical_name, asset_kind in (
-        ("reference_model_version_id", "reference_model", "reference_model"),
-        ("reward_model_version_id", "reward_model", "reward_model"),
-        ("verifier_model_version_id", "verifier_model", "verifier_model"),
-    ):
-        revision_identity = _require_optional_string(normalized, field_name)
-        if revision_identity is None:
-            continue
-        manifest_assets[logical_name] = _identity_component(
-            logical_name=logical_name,
-            asset_kind=asset_kind,
-            revision_identity=revision_identity,
-            payload={field_name: revision_identity},
-            storage_uri=f"file://{artifact_root / 'publications' / f'{logical_name}.json'}",
+    if verifier_model_version_id is not None:
+        manifest_assets["verifier_model"] = _identity_component(
+            logical_name="verifier_model",
+            asset_kind="verifier_model",
+            revision_identity=verifier_model_version_id,
+            payload={"verifier_model_version_id": verifier_model_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'verifier_model.json'}",
         )
 
     normalized["manifest"] = _manifest_contract(
         runtime_family="rl",
         model_version_id=model_version_id,
-        adapter_version_id=adapter_version_id,
+        adapter_version_id=None,
         execution={
             "backend": "pytorch",
             "algorithm": algorithm,
             "artifact_root": str(artifact_root),
             "minibatch_target_samples": int(config["minibatch_target_samples"]),
             "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+            "precision": precision,
+            "max_sequence_length": max_sequence_length,
+            "model_family": "decoder_only_transformer_v1",
         },
         assets=manifest_assets,
     )

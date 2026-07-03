@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .asset_contracts import normalize_rl_assets, persist_asset_contract
-from .common import atomic_json_write, utc_now
+from .common import atomic_json_write, require_torch, utc_now
+from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyTransformerLm
 from .models import (
     JsonDict,
     RlPublishPolicyPayload,
@@ -15,47 +18,57 @@ from .models import (
     RlSessionSnapshot,
     RlSessionState,
     RlStartSessionPayload,
+    RlUpdateSummary,
     RlWriteCheckpointPayload,
     WorkerSession,
 )
-from .rl_kernel import RlKernel
+from .sft_kernel import SftKernel
 
 if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
 
 
+@dataclass(slots=True)
+class _LoadedRlSession:
+    session_id: str
+    assets: JsonDict
+    config: JsonDict
+    tokenizer: JsonDict
+    token_to_id: dict[str, int]
+    model_config: DecoderOnlyTransformerConfig
+    policy_state: dict[str, Any]
+    reference_state: dict[str, Any]
+    policy_model: DecoderOnlyTransformerLm
+    reference_model: DecoderOnlyTransformerLm
+    optimizer: Any
+    device: Any
+    device_kind: str
+    precision: str
+    optimizer_steps: int = 0
+
+
 class RlBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
-        self.kernel = RlKernel()
+        self.kernel = SftKernel()
+        self.loaded_sessions: dict[str, _LoadedRlSession] = {}
 
     def start_session(self, payload: RlStartSessionPayload) -> JsonDict:
         request = payload.request
-        identity = request["identity"]
-        config = payload.config
+        identity = cast(JsonDict, request["identity"])
+        config = copy.deepcopy(payload.config)
         assets = normalize_rl_assets(request, payload.assets, config)
-        job = identity["job"]
-        if job["model_version_id"] != assets["model_version_id"]:
-            raise ValueError(
-                "native rl assets model "
-                f"{assets['model_version_id']} does not match job model "
-                f"{job['model_version_id']}"
-            )
-        if job.get("adapter_version_id") != assets.get("adapter_version_id"):
-            raise ValueError(
-                "native rl assets adapter "
-                f"{assets.get('adapter_version_id')} does not match job adapter "
-                f"{job.get('adapter_version_id')}"
-            )
-        artifact_root = Path(config["artifact_root"])
+        require_torch()
+        job = cast(JsonDict, identity["job"])
+        artifact_root = Path(str(config["artifact_root"]))
         (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
         (artifact_root / "publications").mkdir(parents=True, exist_ok=True)
         persist_asset_contract(artifact_root, assets)
         session = WorkerSession(
             session_id=f"native-rl:{job['job_id']}:{identity['assignment']['device_id']}",
             runtime_family="rl",
-            model_ref=job["model_version_id"],
-            metadata={},
+            model_ref=str(job["model_version_id"]),
+            metadata={"algorithm": str(config["algorithm"]).lower()},
             started_at=utc_now(),
         )
         snapshot = RlSessionSnapshot(
@@ -67,9 +80,19 @@ class RlBackend:
         self.runtime.sessions[session.session_id] = session
         self.runtime.rl_sessions[session.session_id] = RlSessionState(
             session=session,
-            assets=copy.deepcopy(assets),
-            config=copy.deepcopy(config),
+            assets=assets,
+            config=config,
             snapshot=snapshot,
+        )
+        loaded = self._start_decoder_only_session(session, assets, config)
+        self.loaded_sessions[session.session_id] = loaded
+        session.metadata.update(
+            {
+                "model_family": loaded.model_config.model_family,
+                "device_kind": loaded.device_kind,
+                "precision": loaded.precision,
+                "execution_mode": "decoder_only_grpo",
+            }
         )
         return {
             "session_id": session.session_id,
@@ -80,77 +103,50 @@ class RlBackend:
         self, session_id: str | None, payload: RlRestoreCheckpointPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self.require_loaded_session(state.session.session_id)
         checkpoint = payload.checkpoint
-        state_ref = checkpoint["backend_state_reference"]
-        if state_ref in state.checkpoints:
-            persisted = copy.deepcopy(state.checkpoints[state_ref])
-        else:
-            checkpoint_directory = (
-                Path(state.config["artifact_root"])
-                / "checkpoints"
-                / checkpoint["record"]["checkpoint_id"]
-            )
-            manifest_path = checkpoint_directory / "asset_manifest.json"
-            if manifest_path.exists():
-                persisted_manifest = self._read_json(manifest_path)
-                current_manifest = cast(JsonDict, state.assets["manifest"])
-                if (
-                    persisted_manifest["revision_identity"]
-                    != current_manifest["revision_identity"]
-                ):
-                    raise ValueError(
-                        "checkpoint asset manifest revision "
-                        "does not match current rl session assets"
-                    )
-            bundle_path = checkpoint_directory / "state.json"
-            persisted = self._read_json(bundle_path)
-        if persisted["backend_state_reference"] != state_ref:
-            raise ValueError(
-                f"checkpoint {checkpoint['record']['checkpoint_id']} backend reference "
-                f"drifted from {state_ref} to "
-                f"{persisted['backend_state_reference']}"
-            )
-        assets = state.assets
-        if (
-            persisted["model_version_id"] != assets["model_version_id"]
-            or persisted.get("adapter_version_id") != assets.get("adapter_version_id")
-            or persisted.get("reference_model_version_id")
-            != assets.get("reference_model_version_id")
-            or persisted.get("reward_model_version_id")
-            != assets.get("reward_model_version_id")
-            or persisted.get("verifier_model_version_id")
-            != assets.get("verifier_model_version_id")
-        ):
-            raise ValueError(
-                f"checkpoint {checkpoint['record']['checkpoint_id']} assets do not "
-                "match current native rl backend assets"
-            )
-        state.snapshot = RlSessionSnapshot.from_json(cast(JsonDict, persisted["snapshot"]))
-        state.policy_params = [
-            float(value) for value in persisted.get("policy_params", [0.05, 0.1, -0.02, 0.0])
-        ]
-        state.value_params = [
-            float(value) for value in persisted.get("value_params", [1.0, 0.0, 0.0])
-        ]
-        state.policy_first_moment = [
-            float(value) for value in persisted.get("policy_first_moment", [0.0, 0.0, 0.0, 0.0])
-        ]
-        state.policy_second_moment = [
-            float(value) for value in persisted.get("policy_second_moment", [0.0, 0.0, 0.0, 0.0])
-        ]
-        state.value_first_moment = [
-            float(value) for value in persisted.get("value_first_moment", [0.0, 0.0, 0.0])
-        ]
-        state.value_second_moment = [
-            float(value) for value in persisted.get("value_second_moment", [0.0, 0.0, 0.0])
-        ]
-        state.checkpoints[state_ref] = copy.deepcopy(persisted)
-        state.session.checkpoint_path = str(
+        checkpoint_directory = (
             Path(state.config["artifact_root"])
             / "checkpoints"
-            / checkpoint["record"]["checkpoint_id"]
-            / "state.json"
+            / str(cast(JsonDict, checkpoint["record"])["checkpoint_id"])
         )
+        manifest_path = checkpoint_directory / "asset_manifest.json"
+        if manifest_path.exists():
+            persisted_manifest = self._read_json(manifest_path)
+            current_manifest = cast(JsonDict, state.assets["manifest"])
+            if persisted_manifest["revision_identity"] != current_manifest["revision_identity"]:
+                raise ValueError(
+                    "checkpoint asset manifest revision does not match current rl session assets"
+                )
+        persisted = cast(
+            JsonDict,
+            require_torch().load(
+                checkpoint_directory / "training_state.pt",
+                map_location=loaded.device,
+                weights_only=False,
+            ),
+        )
+        loaded.policy_state = self._tensor_state_dict(
+            cast(JsonDict, persisted["policy_state"]),
+            require_torch(),
+            loaded.device,
+            self._precision_dtype(require_torch(), loaded.precision, loaded.device_kind),
+        )
+        loaded.policy_model = DecoderOnlyTransformerLm.from_state(
+            torch_module=require_torch(),
+            config=loaded.model_config,
+            state=loaded.policy_state,
+        )
+        loaded.optimizer = require_torch().optim.AdamW(
+            list(loaded.policy_state.values()),
+            lr=self._learning_rate(state.config),
+            weight_decay=self._weight_decay(state.config),
+        )
+        loaded.optimizer.load_state_dict(persisted["optimizer"])
+        loaded.optimizer_steps = int(persisted["optimizer_steps"])
+        state.snapshot = RlSessionSnapshot.from_json(cast(JsonDict, persisted["snapshot"]))
+        state.session.optimizer_step = loaded.optimizer_steps
+        state.session.checkpoint_path = str(checkpoint_directory / "training_state.pt")
         return {
             "session_id": state.session.session_id,
             "checkpoint_path": state.session.checkpoint_path,
@@ -158,78 +154,157 @@ class RlBackend:
 
     def run_update(self, session_id: str | None, payload: RlRunUpdatePayload) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self.require_loaded_session(state.session.session_id)
         request = payload.request
-        admitted_replays = request["admitted_replays"]
-        samples = self.kernel.replays_to_samples(
-            admitted_replays,
-            int(request["target_policy_sequence"]),
-            int(state.config["off_policy_clip_micros"]),
-        )
+        admitted_replays = cast(list[JsonDict], request["admitted_replays"])
+        samples = self._canonical_samples(admitted_replays, loaded)
         if not samples:
-            raise ValueError(
-                f"native rl backend received no usable samples for {request['update_id']}"
-            )
-        minibatch_target_samples = int(state.config["minibatch_target_samples"])
-        gradient_accumulation_steps = int(state.config["gradient_accumulation_steps"])
-        current_optimizer_step = state.snapshot.optimizer_step
-        current_value_bias = state.snapshot.value_bias
-        minibatch_count = max(1, math.ceil(len(samples) / minibatch_target_samples))
-        optimizer_steps_applied = max(
-            1, math.ceil(minibatch_count / gradient_accumulation_steps)
+            raise ValueError(f"native rl backend received no usable samples for {request['update_id']}")
+
+        reward_groups = self._group_reward_stats(samples)
+        minibatch_target_samples = max(1, int(state.config["minibatch_target_samples"]))
+        gradient_accumulation_steps = max(1, int(state.config["gradient_accumulation_steps"]))
+        clip_range = self._micros_to_float(int(state.config["clip_range_micros"]))
+        kl_coef = self._micros_to_float(int(state.config["kl_coef_micros"]))
+        max_grad_norm = self._micros_to_float(int(state.config["max_grad_norm_micros"]))
+        epsilon = self._micros_to_float(int(state.config["reward_normalization_epsilon_micros"]))
+
+        policy_loss_acc = 0.0
+        kl_penalty_acc = 0.0
+        normalized_advantage_acc = 0.0
+        importance_weight_acc = 0.0
+        off_policy_corrections = 0
+        minibatch_counter = 0
+        optimizer_steps_applied = 0
+
+        for start in range(0, len(samples), minibatch_target_samples):
+            minibatch = samples[start : start + minibatch_target_samples]
+            batch_loss: Any | None = None
+            batch_policy_loss = 0.0
+            batch_kl_penalty = 0.0
+            batch_advantage = 0.0
+            batch_importance = 0.0
+            batch_off_policy_corrections = 0
+            for sample in minibatch:
+                group_mean, group_std = reward_groups[sample["replay_trace_id"]]
+                advantage = (sample["reward"] - group_mean) / max(group_std, epsilon)
+                current_policy_logprob = self._response_logprob(
+                    loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
+                )
+                old_policy_logprob = float(sample["old_policy_logprob"])
+                importance_ratio = require_torch().exp(current_policy_logprob - old_policy_logprob)
+                clipped_ratio = require_torch().clamp(
+                    importance_ratio, 1.0 - clip_range, 1.0 + clip_range
+                )
+                advantage_tensor = require_torch().tensor(
+                    float(advantage), dtype=require_torch().float32, device=loaded.device
+                )
+                surrogate_unclipped = importance_ratio * advantage_tensor
+                surrogate_clipped = clipped_ratio * advantage_tensor
+                surrogate = require_torch().minimum(surrogate_unclipped, surrogate_clipped)
+                if sample["reference_logprob"] is None:
+                    reference_logprob = self._response_logprob(
+                        loaded,
+                        loaded.reference_model,
+                        sample["prompt_text"],
+                        sample["completion_text"],
+                    )
+                else:
+                    reference_logprob = require_torch().tensor(
+                        float(sample["reference_logprob"]),
+                        dtype=require_torch().float32,
+                        device=loaded.device,
+                    )
+                logprob_gap = reference_logprob - current_policy_logprob
+                kl_estimate = require_torch().exp(logprob_gap) - logprob_gap - 1.0
+                sample_loss = -surrogate + (kl_coef * kl_estimate)
+                batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
+                batch_policy_loss += float((-surrogate).detach().item())
+                batch_kl_penalty += float((kl_coef * kl_estimate).detach().item())
+                batch_advantage += float(advantage)
+                batch_importance += float(importance_ratio.detach().item())
+                if abs(float(importance_ratio.detach().item()) - float(clipped_ratio.detach().item())) > 1e-12:
+                    batch_off_policy_corrections += 1
+            if batch_loss is None:
+                continue
+            (batch_loss / len(minibatch)).backward()
+            minibatch_counter += 1
+            policy_loss_acc += batch_policy_loss / len(minibatch)
+            kl_penalty_acc += batch_kl_penalty / len(minibatch)
+            normalized_advantage_acc += batch_advantage / len(minibatch)
+            importance_weight_acc += batch_importance / len(minibatch)
+            off_policy_corrections += batch_off_policy_corrections
+            if (
+                minibatch_counter % gradient_accumulation_steps == 0
+                or start + minibatch_target_samples >= len(samples)
+            ):
+                require_torch().nn.utils.clip_grad_norm_(
+                    list(loaded.policy_state.values()),
+                    max_norm=max_grad_norm,
+                )
+                loaded.optimizer.step()
+                loaded.optimizer.zero_grad(set_to_none=True)
+                loaded.optimizer_steps += 1
+                optimizer_steps_applied += 1
+
+        if minibatch_counter == 0:
+            raise ValueError(f"native rl backend received no trainable samples for {request['update_id']}")
+
+        reward_values = [sample["reward"] for sample in samples]
+        reward_mean = sum(reward_values) / len(reward_values)
+        reward_stddev = self._stddev(reward_values, reward_mean)
+        sequence_count = len(samples)
+        token_count = sum(sample["token_count"] for sample in samples)
+        current_optimizer_step = loaded.optimizer_steps
+        summary = RlUpdateSummary(
+            update_id=str(request["update_id"]),
+            algorithm=str(state.config["algorithm"]),
+            optimizer_step=current_optimizer_step,
+            optimizer_steps_applied=optimizer_steps_applied,
+            admitted_replay_count=len(admitted_replays),
+            sample_count=sequence_count,
+            minibatch_count=math.ceil(sequence_count / minibatch_target_samples),
+            effective_learning_rate=self._learning_rate(state.config),
+            policy_loss=policy_loss_acc / minibatch_counter,
+            value_loss=0.0,
+            kl_penalty=kl_penalty_acc / minibatch_counter,
+            entropy_bonus=0.0,
+            reward_mean=reward_mean,
+            reward_stddev=reward_stddev,
+            normalized_advantage_mean=normalized_advantage_acc / minibatch_counter,
+            importance_weight_mean=importance_weight_acc / minibatch_counter,
+            gradient_norm=0.0,
+            clipped_gradient_norm=max_grad_norm,
+            value_bias=0.0,
+            off_policy_corrections=off_policy_corrections,
         )
-        next_optimizer_step = current_optimizer_step + optimizer_steps_applied
-        summary = self.kernel.summarize_batch(
-            state,
-            request["update_id"],
-            samples,
-            len(admitted_replays),
-            next_optimizer_step,
-            optimizer_steps_applied,
-            current_value_bias,
-        )
-        effective_learning_rate = summary.effective_learning_rate
         snapshot = state.snapshot
-        snapshot.optimizer_momentum = (
-            snapshot.optimizer_momentum * (1.0 - effective_learning_rate)
-            + summary.clipped_gradient_norm * effective_learning_rate
-        )
-        snapshot.value_bias = (
-            snapshot.value_bias * (1.0 - effective_learning_rate)
-            + summary.reward_mean * effective_learning_rate
-        )
-        snapshot.running_reward_mean = (
-            snapshot.running_reward_mean * 0.7 + summary.reward_mean * 0.3
-        )
-        snapshot.running_reward_variance = (
-            snapshot.running_reward_variance * 0.7
-            + (summary.reward_stddev**2) * 0.3
-        )
-        snapshot.running_kl_mean = (
-            snapshot.running_kl_mean * 0.7 + summary.kl_penalty * 0.3
-        )
-        snapshot.loss_scale = max(
-            snapshot.loss_scale * (1.0 - effective_learning_rate), 1.0
-        ) + summary.entropy_bonus * effective_learning_rate
-        snapshot.optimizer_step = next_optimizer_step
+        snapshot.optimizer_step = current_optimizer_step
         snapshot.policy_sequence = int(request["target_policy_sequence"])
         snapshot.processed_replay_count += len(admitted_replays)
-        snapshot.processed_sample_count += len(samples)
-        snapshot.processed_token_count += sum(
-            int(replay["token_count"]) for replay in admitted_replays
+        snapshot.processed_sample_count += sequence_count
+        snapshot.processed_token_count += token_count
+        snapshot.running_reward_mean = (snapshot.running_reward_mean * 0.7) + (reward_mean * 0.3)
+        snapshot.running_reward_variance = (snapshot.running_reward_variance * 0.7) + (
+            (reward_stddev**2) * 0.3
         )
-        state.session.processed_items = snapshot.processed_sample_count
-        state.session.optimizer_step = next_optimizer_step
-        summary.value_bias = snapshot.value_bias
+        snapshot.running_kl_mean = (snapshot.running_kl_mean * 0.7) + (summary.kl_penalty * 0.3)
+        snapshot.value_bias = 0.0
+        snapshot.optimizer_momentum = (snapshot.optimizer_momentum * 0.7) + (
+            summary.importance_weight_mean * 0.3
+        )
         snapshot.last_backend_state_reference = (
             f"native-rl://{state.session.session_id}/policy-"
-            f"{request['target_policy_sequence']}/step-{next_optimizer_step}"
+            f"{request['target_policy_sequence']}/step-{current_optimizer_step}"
         )
         snapshot.last_update = summary
+        state.session.processed_items = snapshot.processed_sample_count
+        state.session.optimizer_step = current_optimizer_step
         return {
-            "committed_step": next_optimizer_step,
+            "committed_step": current_optimizer_step,
             "backend_state_reference": snapshot.last_backend_state_reference,
             "applied_replay_trace_ids": [
-                replay["replay_trace_id"] for replay in admitted_replays
+                str(replay["replay_trace_id"]) for replay in admitted_replays
             ],
         }
 
@@ -237,39 +312,40 @@ class RlBackend:
         self, session_id: str | None, payload: RlWriteCheckpointPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self.require_loaded_session(state.session.session_id)
         checkpoint = payload.checkpoint
-        bundle = {
-            "checkpoint_id": checkpoint["record"]["checkpoint_id"],
-            "session_id": state.session.session_id,
-            "backend_state_reference": checkpoint["backend_state_reference"],
-            "job_id": state.snapshot.job_id,
-            "model_version_id": state.assets["model_version_id"],
-            "adapter_version_id": state.assets.get("adapter_version_id"),
-            "reference_model_version_id": state.assets.get("reference_model_version_id"),
-            "reward_model_version_id": state.assets.get("reward_model_version_id"),
-            "verifier_model_version_id": state.assets.get("verifier_model_version_id"),
-            "policy_sequence": checkpoint["policy_sequence"],
-            "optimizer_step": checkpoint["committed_step"],
-            "policy_params": list(state.policy_params),
-            "value_params": list(state.value_params),
-            "policy_first_moment": list(state.policy_first_moment),
-            "policy_second_moment": list(state.policy_second_moment),
-            "value_first_moment": list(state.value_first_moment),
-            "value_second_moment": list(state.value_second_moment),
-            "snapshot": state.snapshot.to_json(),
-        }
         directory = (
             Path(state.config["artifact_root"])
             / "checkpoints"
-            / checkpoint["record"]["checkpoint_id"]
+            / str(cast(JsonDict, checkpoint["record"])["checkpoint_id"])
         )
         directory.mkdir(parents=True, exist_ok=True)
-        atomic_json_write(directory / "state.json", bundle)
+        require_torch().save(
+            {
+                "model_config": self._decoder_config_to_json(loaded.model_config),
+                "policy_state": self._cpu_state_dict(loaded.policy_state),
+                "optimizer": loaded.optimizer.state_dict(),
+                "optimizer_steps": loaded.optimizer_steps,
+                "precision": loaded.precision,
+                "snapshot": state.snapshot.to_json(),
+            },
+            directory / "training_state.pt",
+        )
+        atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
+        atomic_json_write(
+            directory / "model_config.json",
+            self._decoder_config_to_json(loaded.model_config),
+        )
+        atomic_json_write(directory / "checkpoint.json", checkpoint["record"])
         persist_asset_contract(directory, state.assets)
-        state.checkpoints[checkpoint["backend_state_reference"]] = copy.deepcopy(bundle)
-        state.snapshot.last_checkpoint_id = checkpoint["record"]["checkpoint_id"]
-        state.snapshot.last_backend_state_reference = checkpoint["backend_state_reference"]
-        state.session.checkpoint_path = str(directory / "state.json")
+        state.checkpoints[str(checkpoint["backend_state_reference"])] = {
+            "checkpoint_id": checkpoint["record"]["checkpoint_id"],
+            "backend_state_reference": checkpoint["backend_state_reference"],
+            "snapshot": state.snapshot.to_json(),
+        }
+        state.snapshot.last_checkpoint_id = str(checkpoint["record"]["checkpoint_id"])
+        state.snapshot.last_backend_state_reference = str(checkpoint["backend_state_reference"])
+        state.session.checkpoint_path = str(directory / "training_state.pt")
         return {
             "session_id": state.session.session_id,
             "checkpoint_id": checkpoint["record"]["checkpoint_id"],
@@ -278,25 +354,45 @@ class RlBackend:
 
     def publish_policy(self, session_id: str | None, payload: RlPublishPolicyPayload) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self.require_loaded_session(state.session.session_id)
         publication = payload.publication
-        state.snapshot.policy_sequence = int(publication["policy"]["sequence"])
+        publication_id = str(publication["publication_id"])
+        state.snapshot.policy_sequence = int(cast(JsonDict, publication["policy"])["sequence"])
         state.snapshot.published_policy_count += 1
-        state.snapshot.published_policy_ids.append(publication["publication_id"])
-        bundle = {
-            "publication": publication,
-            "backend_name": "pytorch_rl",
-            "session_id": state.session.session_id,
-        }
-        path = (
-            Path(state.config["artifact_root"])
-            / "publications"
-            / f"{publication['publication_id']}.json"
+        state.snapshot.published_policy_ids.append(publication_id)
+        directory = Path(state.config["artifact_root"]) / "publications" / publication_id
+        directory.mkdir(parents=True, exist_ok=True)
+        require_torch().save(
+            {
+                "model_config": self._decoder_config_to_json(loaded.model_config),
+                "state": self._cpu_state_dict(loaded.policy_state),
+                "precision": loaded.precision,
+                "policy_sequence": state.snapshot.policy_sequence,
+            },
+            directory / "model.pt",
         )
-        atomic_json_write(path, bundle)
-        publication_directory = Path(state.config["artifact_root"]) / "publications" / publication[
-            "publication_id"
-        ]
-        persist_asset_contract(publication_directory, state.assets)
+        atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
+        atomic_json_write(
+            directory / "model_config.json",
+            self._decoder_config_to_json(loaded.model_config),
+        )
+        atomic_json_write(
+            directory / "publication.json",
+            {
+                "publication": publication,
+                "backend_name": "pytorch_rl",
+                "session_id": state.session.session_id,
+            },
+        )
+        persist_asset_contract(directory, state.assets)
+        atomic_json_write(
+            Path(state.config["artifact_root"]) / "publications" / f"{publication_id}.json",
+            {
+                "publication": publication,
+                "backend_name": "pytorch_rl",
+                "session_id": state.session.session_id,
+            },
+        )
         return publication
 
     def require_session(self, session_id: str | None) -> RlSessionState:
@@ -306,6 +402,297 @@ class RlBackend:
         except KeyError as exc:
             raise ValueError(f"unknown rl session_id {session.session_id}") from exc
 
+    def require_loaded_session(self, session_id: str) -> _LoadedRlSession:
+        try:
+            return self.loaded_sessions[session_id]
+        except KeyError as exc:
+            raise ValueError(f"unknown loaded rl session_id {session_id}") from exc
+
+    def _start_decoder_only_session(
+        self,
+        session: WorkerSession,
+        assets: JsonDict,
+        config: JsonDict,
+    ) -> _LoadedRlSession:
+        torch_module = require_torch()
+        device, device_kind, precision, dtype = self._select_device_and_dtype(torch_module)
+        tokenizer = cast(JsonDict, assets["tokenizer"])
+        model_config_asset = cast(JsonDict, assets["model_config"])
+        policy_model_asset = cast(JsonDict, assets["policy_model"])
+        reference_model_asset = cast(JsonDict, assets["reference_model"])
+        model_config = DecoderOnlyTransformerConfig.from_path(
+            self.resolve_storage_path(str(model_config_asset["path"]))
+        )
+        policy_state = self._tensor_state_dict(
+            cast(
+                JsonDict,
+                cast(
+                    JsonDict,
+                    json.loads(
+                        self.resolve_storage_path(str(policy_model_asset["path"])).read_text(
+                            encoding="utf-8"
+                        )
+                    ),
+                )["state"],
+            ),
+            torch_module,
+            device,
+            dtype,
+        )
+        reference_state = self._tensor_state_dict(
+            cast(
+                JsonDict,
+                cast(
+                    JsonDict,
+                    json.loads(
+                        self.resolve_storage_path(str(reference_model_asset["path"])).read_text(
+                            encoding="utf-8"
+                        )
+                    ),
+                )["state"],
+            ),
+            torch_module,
+            device,
+            dtype,
+            requires_grad=False,
+        )
+        policy_model = DecoderOnlyTransformerLm.from_state(
+            torch_module=torch_module,
+            config=model_config,
+            state=policy_state,
+        )
+        reference_model = DecoderOnlyTransformerLm.from_state(
+            torch_module=torch_module,
+            config=model_config,
+            state=reference_state,
+        )
+        optimizer = torch_module.optim.AdamW(
+            list(policy_state.values()),
+            lr=self._learning_rate(config),
+            weight_decay=self._weight_decay(config),
+        )
+        return _LoadedRlSession(
+            session_id=session.session_id,
+            assets=assets,
+            config=config,
+            tokenizer=tokenizer,
+            token_to_id=self.kernel.build_token_to_id(tokenizer),
+            model_config=model_config,
+            policy_state=policy_state,
+            reference_state=reference_state,
+            policy_model=policy_model,
+            reference_model=reference_model,
+            optimizer=optimizer,
+            device=device,
+            device_kind=device_kind,
+            precision=precision,
+        )
+
+    def _canonical_samples(
+        self, admitted_replays: list[JsonDict], loaded: _LoadedRlSession
+    ) -> list[JsonDict]:
+        samples: list[JsonDict] = []
+        for replay in admitted_replays:
+            replay_trace_id = str(replay["replay_trace_id"])
+            rollout_samples = cast(list[JsonDict], replay.get("rollout_samples") or replay.get("samples") or [])
+            if not rollout_samples:
+                raise ValueError(
+                    f"rl replay {replay_trace_id} is missing rollout_samples for canonical learner input"
+                )
+            for sample in rollout_samples:
+                prompt_text = str(sample["prompt_text"])
+                completion_text = str(sample["completion_text"])
+                policy_logprob = self._micros_to_signed_float(int(sample["policy_logprob_micros"]))
+                reference_logprob = (
+                    None
+                    if sample.get("reference_logprob_micros") is None
+                    else self._micros_to_signed_float(int(sample["reference_logprob_micros"]))
+                )
+                reward = self._effective_reward(sample)
+                token_count = int(sample.get("output_token_count") or len(completion_text.split()))
+                if token_count <= 0:
+                    raise ValueError(
+                        f"rl replay {replay_trace_id} sample {sample.get('prompt_id')} has invalid output_token_count"
+                    )
+                response_tokens = self.kernel.encode(loaded.tokenizer, loaded.token_to_id, completion_text)
+                if not response_tokens:
+                    raise ValueError(
+                        f"rl replay {replay_trace_id} sample {sample.get('prompt_id')} has empty completion_text"
+                    )
+                samples.append(
+                    {
+                        "replay_trace_id": replay_trace_id,
+                        "prompt_id": str(sample["prompt_id"]),
+                        "prompt_text": prompt_text,
+                        "completion_text": completion_text,
+                        "old_policy_logprob": policy_logprob,
+                        "reference_logprob": reference_logprob,
+                        "reward": reward,
+                        "token_count": token_count,
+                    }
+                )
+        return samples
+
+    @staticmethod
+    def _effective_reward(sample: JsonDict) -> float:
+        if sample.get("final_reward_micros") is not None:
+            return RlBackend._micros_to_signed_float(int(sample["final_reward_micros"]))
+        reward = RlBackend._micros_to_signed_float(int(sample.get("reward_score_micros") or 0))
+        verdict = str(
+            sample.get("verifier_verdict") or sample.get("verdict") or "pass"
+        ).strip().lower()
+        if verdict == "reject":
+            reward -= 1.0
+        if bool(sample.get("route_instability_event")):
+            reward -= 0.1
+        return reward
+
+    @staticmethod
+    def _group_reward_stats(samples: list[JsonDict]) -> dict[str, tuple[float, float]]:
+        grouped: dict[str, list[float]] = {}
+        for sample in samples:
+            grouped.setdefault(str(sample["replay_trace_id"]), []).append(float(sample["reward"]))
+        output: dict[str, tuple[float, float]] = {}
+        for replay_trace_id, rewards in grouped.items():
+            mean = sum(rewards) / len(rewards)
+            stddev = RlBackend._stddev(rewards, mean)
+            output[replay_trace_id] = (mean, stddev)
+        return output
+
+    def _response_logprob(
+        self,
+        loaded: _LoadedRlSession,
+        model: DecoderOnlyTransformerLm,
+        prompt_text: str,
+        response_text: str,
+    ) -> Any:
+        packed = self._prepare_response_sequence(loaded, prompt_text, response_text)
+        torch_module = require_torch()
+        hidden = model.hidden_states(cast(list[int], packed["input_token_ids"]), loaded.device)
+        logits = hidden.matmul(model.lm_head_weight.transpose(0, 1))
+        if model.lm_head_bias is not None:
+            logits = logits + model.lm_head_bias
+        include_index_tensor = torch_module.tensor(
+            cast(list[int], packed["include_indices"]),
+            dtype=torch_module.int64,
+            device=loaded.device,
+        )
+        selected_logits = logits.index_select(0, include_index_tensor)
+        selected_labels = torch_module.tensor(
+            [cast(list[int], packed["label_token_ids"])[index] for index in cast(list[int], packed["include_indices"])],
+            dtype=torch_module.int64,
+            device=loaded.device,
+        )
+        token_log_probs = torch_module.log_softmax(selected_logits, dim=-1)
+        gathered = token_log_probs.gather(1, selected_labels.unsqueeze(1)).squeeze(1)
+        return gathered.sum()
+
+    def _prepare_response_sequence(
+        self, loaded: _LoadedRlSession, prompt_text: str, response_text: str
+    ) -> JsonDict:
+        tokenizer = loaded.tokenizer
+        prompt_tokens = self.kernel.encode(tokenizer, loaded.token_to_id, prompt_text)
+        response_tokens = self.kernel.encode(tokenizer, loaded.token_to_id, response_text)
+        sequence = [int(tokenizer["bos_token_id"]), *prompt_tokens]
+        response_start = len(sequence)
+        sequence.extend(response_tokens)
+        sequence.append(int(tokenizer["eos_token_id"]))
+        if len(sequence) > loaded.model_config.max_sequence_length:
+            raise ValueError("rl sample exceeds decoder-only model_config max_sequence_length")
+        input_token_ids = sequence[:-1]
+        label_token_ids = sequence[1:]
+        include_indices = [
+            index for index in range(len(input_token_ids)) if index + 1 >= response_start
+        ]
+        return {
+            "input_token_ids": input_token_ids,
+            "label_token_ids": label_token_ids,
+            "include_indices": include_indices,
+        }
+
+    @staticmethod
+    def _tensor_state_dict(
+        raw_state: JsonDict,
+        torch_module: Any,
+        device: Any,
+        dtype: Any,
+        *,
+        requires_grad: bool = True,
+    ) -> dict[str, Any]:
+        output: dict[str, Any] = {}
+        for name, value in raw_state.items():
+            tensor_value = torch_module.tensor(value, dtype=dtype, device=device)
+            if tensor_value.is_floating_point():
+                tensor_value.requires_grad_(requires_grad)
+            output[str(name)] = tensor_value
+        return output
+
+    @staticmethod
+    def _cpu_state_dict(state: dict[str, Any]) -> dict[str, Any]:
+        return {name: tensor.detach().cpu() for name, tensor in state.items()}
+
+    @staticmethod
+    def _decoder_config_to_json(config: DecoderOnlyTransformerConfig) -> JsonDict:
+        return {
+            "model_family": config.model_family,
+            "vocab_size": config.vocab_size,
+            "hidden_size": config.hidden_size,
+            "intermediate_size": config.intermediate_size,
+            "num_hidden_layers": config.num_hidden_layers,
+            "num_attention_heads": config.num_attention_heads,
+            "max_sequence_length": config.max_sequence_length,
+            "layer_norm_epsilon": config.layer_norm_epsilon,
+            "scoring_pooling": config.scoring_pooling,
+        }
+
+    @staticmethod
+    def _select_device_and_dtype(torch_module: Any) -> tuple[Any, str, str, Any]:
+        device = torch_module.device("cpu")
+        return (
+            device,
+            "cpu",
+            "float32",
+            RlBackend._precision_dtype(torch_module, "float32", "cpu"),
+        )
+
+    @staticmethod
+    def _precision_dtype(torch_module: Any, precision: str, device_kind: str) -> Any:
+        if precision == "bf16" and device_kind != "cpu":
+            return torch_module.bfloat16
+        return torch_module.float32
+
+    @staticmethod
+    def _learning_rate(config: JsonDict) -> float:
+        return RlBackend._micros_to_float(int(config["learning_rate_micros"]))
+
+    @staticmethod
+    def _weight_decay(config: JsonDict) -> float:
+        return float(config.get("weight_decay", 0.0))
+
+    @staticmethod
+    def _micros_to_float(value: int) -> float:
+        return max(float(value) / 1_000_000.0, 0.0)
+
+    @staticmethod
+    def _micros_to_signed_float(value: int) -> float:
+        return float(value) / 1_000_000.0
+
+    @staticmethod
+    def _stddev(values: list[float], mean: float) -> float:
+        if len(values) <= 1:
+            return 0.0
+        variance = sum((value - mean) ** 2 for value in values) / len(values)
+        return math.sqrt(max(variance, 0.0))
+
+    @staticmethod
+    def resolve_storage_path(storage_uri: str) -> Path:
+        if storage_uri.startswith("file://"):
+            return Path(storage_uri.removeprefix("file://"))
+        path = Path(storage_uri)
+        if path.is_absolute() or path.exists():
+            return path
+        raise ValueError(f"unsupported rl storage uri {storage_uri}")
+
     @staticmethod
     def _read_json(path: Path) -> JsonDict:
-        return cast(JsonDict, dict(__import__("json").loads(path.read_text(encoding="utf-8"))))
+        return cast(JsonDict, dict(json.loads(path.read_text(encoding="utf-8"))))
