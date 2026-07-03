@@ -2010,6 +2010,9 @@ fn rollout_runtime_policies(actor_device_id: &str) -> Vec<ArtifactAccessPolicyRe
 
 #[test]
 fn pytorch_rollout_backend_runs_against_live_torch_worker() {
+    if !host_has_live_rollout_python_deps() {
+        return;
+    }
     let root = artifact_root("pytorch-live");
     let requests_dir = root.join("requests");
     let responses_dir = root.join("responses");
@@ -2090,6 +2093,8 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     assert!(outcome.telemetry.actor_compute_ms > 0);
     for sample in &outcome.recovery_point.completed_samples {
         assert!(!sample.completion_text.is_empty());
+        assert!(!sample.prompt_text.is_empty());
+        assert!(!sample.completion_token_ids.is_empty());
         assert!(sample.reward.is_some());
         assert!(sample.verifier.is_some());
     }
@@ -2148,6 +2153,9 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
 
 #[test]
 fn pytorch_rollout_backend_rejects_missing_asset_manifest_file() {
+    if !host_has_live_rollout_python_deps() {
+        return;
+    }
     let root = artifact_root("pytorch-live-missing-asset");
     let requests_dir = root.join("requests");
     let responses_dir = root.join("responses");
@@ -2209,6 +2217,9 @@ fn pytorch_rollout_backend_rejects_missing_asset_manifest_file() {
 
 #[test]
 fn pytorch_rollout_backend_fails_logprob_capture_without_reference_asset() {
+    if !host_has_live_rollout_python_deps() {
+        return;
+    }
     let root = artifact_root("pytorch-live-missing-reference");
     let requests_dir = root.join("requests");
     let responses_dir = root.join("responses");
@@ -2289,6 +2300,15 @@ fn artifact_root(scope: &str) -> PathBuf {
         "zipml-rollout-tests-{scope}-{}",
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ))
+}
+
+fn host_has_live_rollout_python_deps() -> bool {
+    let output = Command::new(test_python_bin())
+        .arg("-c")
+        .arg("import torch, safetensors, tokenizers")
+        .output()
+        .expect("probe python rollout deps");
+    output.status.success()
 }
 
 fn rollout_assets(root: &Path, revision_identity: &str) -> PytorchRolloutAssets {

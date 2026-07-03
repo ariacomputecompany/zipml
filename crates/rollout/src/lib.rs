@@ -401,6 +401,8 @@ pub struct GenerationBackendBinding {
 pub struct GeneratedPrompt {
     pub prompt_id: String,
     pub completion_text: String,
+    #[serde(default)]
+    pub completion_token_ids: Vec<u32>,
     pub output_token_count: u32,
     pub policy_logprob_micros: i64,
     pub reference_logprob_micros: Option<i64>,
@@ -640,6 +642,7 @@ impl RolloutGenerationBackend for RolloutTestFixtureBackend {
                         output_token_count,
                         shard.policy.policy_sequence
                     ),
+                    completion_token_ids: vec![1; output_token_count as usize],
                     output_token_count,
                     policy_logprob_micros,
                     reference_logprob_micros,
@@ -2247,7 +2250,9 @@ impl ActorRuntime {
 
                 samples.push(RolloutSampleTrace {
                     prompt_id: prompt.prompt_id.clone(),
+                    prompt_text: prompt.prompt_text.clone(),
                     input_token_count: prompt.input_token_count,
+                    completion_token_ids: generated.completion_token_ids.clone(),
                     output_token_count: generated.output_token_count,
                     total_token_count: prompt.input_token_count + generated.output_token_count,
                     completion_text: generated.completion_text.clone(),
@@ -2915,7 +2920,9 @@ fn content_hash(trace: &RolloutTraceEnvelope) -> String {
     trace.policy_sequence.hash(&mut hasher);
     for sample in &trace.samples {
         sample.prompt_id.hash(&mut hasher);
+        sample.prompt_text.hash(&mut hasher);
         sample.total_token_count.hash(&mut hasher);
+        sample.completion_token_ids.hash(&mut hasher);
         sample.completion_text.hash(&mut hasher);
     }
     format!("{:016x}", hasher.finish())

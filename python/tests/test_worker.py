@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 from torch_worker.rollout import RolloutBackend
@@ -641,7 +642,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             def device(name: str) -> str:
                 return name
 
-        select_device = getattr(RolloutBackend, "_select_device")
+        select_device = cast(Any, RolloutBackend)._select_device
 
         with (
             mock.patch(
@@ -664,7 +665,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             def device(name: str) -> str:
                 return name
 
-        select_device = getattr(RolloutBackend, "_select_device")
+        select_device = cast(Any, RolloutBackend)._select_device
 
         with (
             mock.patch(
@@ -690,7 +691,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             def device(name: str) -> str:
                 return name
 
-        select_device = getattr(RolloutBackend, "_select_device")
+        select_device = cast(Any, RolloutBackend)._select_device
 
         with mock.patch(
             "torch_worker.rollout.available_execution_targets",
@@ -1649,6 +1650,11 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(generate["success"])
             self.assertEqual(len(generate["payload"]["prompts"]), 2)
             self.assertTrue(generate["payload"]["prompts"][0]["completion_text"])
+            self.assertTrue(generate["payload"]["prompts"][0]["completion_token_ids"])
+            self.assertEqual(
+                generate["payload"]["prompts"][0]["output_token_count"],
+                len(generate["payload"]["prompts"][0]["completion_token_ids"]),
+            )
             self.assertEqual(generate["payload"]["scheduler"]["batch_count"], 1)
             self.assertEqual(
                 generate["payload"]["scheduler"]["scheduled_batch_sizes"], [2]

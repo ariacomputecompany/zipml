@@ -1,14 +1,3 @@
-## Rollout Runtime
-
-- Replace the current custom one-sample rollout loop with real batched causal language model generation over loaded model weights.
-- Implement exact per-token policy logprob capture from real forward passes and exact reference-policy logprob capture for KL anchoring.
-- Implement real reward-model and verifier-model execution over generated sequences using loaded model assets rather than bespoke scorer heads.
-- Implement true KV-cache ownership, cache lifecycle management, and cache invalidation on refit or activation changes.
-- Implement continuous batching, decode-step scheduling, queue admission, and overlapping actor execution so rollout throughput scales under mixed prompt lengths and mixed auxiliary scoring roles.
-- Implement real hot weight refresh with activation barriers, cache invalidation, routing-version alignment, and actual tensor replacement rather than metadata-only refresh semantics.
-- Implement routing-aware rollout behavior when routing provenance is present, including router activation, routing replay preservation, and mismatch diagnostics.
-- Preserve deterministic replay by storing the actual generation inputs, outputs, routing data, rewards, verifier outputs, and logprobs needed to reproduce execution.
-
 ## SFT Runtime
 
 - Replace the current toy vocab-matrix SFT kernel with real sequence-model forward and backward execution on supported decoder-only model families.

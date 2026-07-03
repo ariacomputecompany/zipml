@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from .common import atomic_json_write, require_torch, torch_is_available
 from .decoder_only_transformer import (
     DecoderOnlyTransformerConfig,
+    DecoderOnlyTransformerKvCache,
     DecoderOnlyTransformerLm,
     DecoderOnlyTransformerScalarHead,
 )
@@ -260,6 +261,26 @@ class _LoadedRolloutSession:
         self.activation_tensors.clear()
         self.kv_cache_tensors.clear()
         self.routing_cache_tensors.clear()
+
+
+@dataclass(slots=True)
+class _ActiveGenerationState:
+    prompt_id: str
+    prompt_text: str
+    prompt_token_ids: list[int]
+    token_ids: list[int]
+    max_output_tokens: int
+    completion_token_ids: list[int]
+    policy_logprob: float
+    reference_logprob: float
+    policy_cache: DecoderOnlyTransformerKvCache | None
+    reference_cache: DecoderOnlyTransformerKvCache | None
+    route_margin: float | None = None
+
+    def is_finished(self, eos_token_id: int) -> bool:
+        if len(self.completion_token_ids) >= self.max_output_tokens:
+            return True
+        return bool(self.completion_token_ids and self.completion_token_ids[-1] == eos_token_id)
 
 
 class RolloutBackend:
@@ -1247,14 +1268,12 @@ class RolloutBackend:
         self.runtime.persist_rollout_state(state.session.session_id)
         return result
 
-    def _generate_prompt(
+    def _start_generation_state(
         self,
         *,
         loaded: _LoadedRolloutSession,
         prompt: JsonDict,
-        include_reference: bool,
-    ) -> _GenerationRecord:
-        torch_module = require_torch()
+    ) -> _ActiveGenerationState:
         prompt_token_ids = loaded.tokenizer.encode_prompt(str(prompt["prompt_text"]))
         max_output_tokens = max(1, int(prompt["max_output_tokens"]))
         if len(prompt_token_ids) + max_output_tokens > loaded.max_sequence_length:
@@ -1262,38 +1281,76 @@ class RolloutBackend:
                 "rollout prompt exceeds model max_sequence_length: "
                 f"{len(prompt_token_ids) + max_output_tokens} > {loaded.max_sequence_length}"
             )
-        token_ids = list(prompt_token_ids)
-        completion_token_ids: list[int] = []
-        policy_logprob = 0.0
-        reference_logprob = 0.0
-        for _ in range(max_output_tokens):
-            policy_logits = loaded.policy_model.next_logits(token_ids, loaded.device)
-            loaded.activation_tensors = [policy_logits.reshape(1, -1)]
-            policy_log_probs = torch_module.log_softmax(policy_logits.float(), dim=-1)
-            next_token_id = int(torch_module.argmax(policy_log_probs).item())
-            policy_logprob += float(policy_log_probs[next_token_id].item())
-            if include_reference:
-                if loaded.reference_model is None:
-                    raise ValueError(
-                        "rollout asset reference_model is required for reference logprob capture"
-                    )
-                reference_logits = loaded.reference_model.next_logits(token_ids, loaded.device)
-                reference_log_probs = torch_module.log_softmax(reference_logits.float(), dim=-1)
-                reference_logprob += float(reference_log_probs[next_token_id].item())
-            completion_token_ids.append(next_token_id)
-            token_ids.append(next_token_id)
-            loaded.kv_cache_tensors = [
-                torch_module.tensor(token_ids, dtype=torch_module.int64, device=loaded.device)
-            ]
-            if next_token_id == loaded.tokenizer.eos_token_id:
-                break
-        completion_text = loaded.tokenizer.decode_completion(completion_token_ids)
+        return _ActiveGenerationState(
+            prompt_id=str(prompt["prompt_id"]),
+            prompt_text=str(prompt["prompt_text"]),
+            prompt_token_ids=prompt_token_ids,
+            token_ids=list(prompt_token_ids),
+            max_output_tokens=max_output_tokens,
+            completion_token_ids=[],
+            policy_logprob=0.0,
+            reference_logprob=0.0,
+            policy_cache=None,
+            reference_cache=None,
+        )
+
+    def _advance_generation_state(
+        self,
+        *,
+        loaded: _LoadedRolloutSession,
+        state: _ActiveGenerationState,
+        include_reference: bool,
+    ) -> None:
+        torch_module = require_torch()
+        policy_logits, state.policy_cache = loaded.policy_model.next_logits_with_cache(
+            state.token_ids,
+            loaded.device,
+            state.policy_cache,
+        )
+        loaded.activation_tensors = [policy_logits.reshape(1, -1)]
+        policy_log_probs = torch_module.log_softmax(policy_logits.float(), dim=-1)
+        next_token_id = int(torch_module.argmax(policy_log_probs).item())
+        state.policy_logprob += float(policy_log_probs[next_token_id].item())
+        if include_reference:
+            if loaded.reference_model is None:
+                raise ValueError(
+                    "rollout asset reference_model is required for reference logprob capture"
+                )
+            reference_logits, state.reference_cache = (
+                loaded.reference_model.next_logits_with_cache(
+                    state.token_ids,
+                    loaded.device,
+                    state.reference_cache,
+                )
+            )
+            reference_log_probs = torch_module.log_softmax(reference_logits.float(), dim=-1)
+            state.reference_logprob += float(reference_log_probs[next_token_id].item())
+        state.completion_token_ids.append(next_token_id)
+        state.token_ids.append(next_token_id)
+        topk = torch_module.topk(policy_log_probs.reshape(-1), k=min(2, policy_log_probs.numel()))
+        if int(topk.values.numel()) >= 2:
+            state.route_margin = float((topk.values[0] - topk.values[1]).item())
+        kv_tensors = state.policy_cache.tensors()
+        if state.reference_cache is not None:
+            kv_tensors.extend(state.reference_cache.tensors())
+        loaded.kv_cache_tensors = kv_tensors
+
+    def _finalize_generation_state(
+        self,
+        *,
+        loaded: _LoadedRolloutSession,
+        state: _ActiveGenerationState,
+        include_reference: bool,
+    ) -> _GenerationRecord:
+        completion_text = loaded.tokenizer.decode_completion(state.completion_token_ids)
         return _GenerationRecord(
-            completion_token_ids=completion_token_ids,
+            completion_token_ids=list(state.completion_token_ids),
             completion_text=completion_text,
-            policy_logprob_micros=int(round(policy_logprob * 1_000_000.0)),
+            policy_logprob_micros=int(round(state.policy_logprob * 1_000_000.0)),
             reference_logprob_micros=(
-                int(round(reference_logprob * 1_000_000.0)) if include_reference else None
+                int(round(state.reference_logprob * 1_000_000.0))
+                if include_reference
+                else None
             ),
         )
 
@@ -1345,37 +1402,54 @@ class RolloutBackend:
             peak_active_batches = max(peak_active_batches, state.active_batch_count)
             peak_pending_prompt_count = max(peak_pending_prompt_count, len(pending_queue))
             batch_started = time.perf_counter()
-            for prompt in current_batch:
-                generation = self._generate_prompt(
-                    loaded=loaded,
-                    prompt=prompt,
-                    include_reference=shard.get("reference_model_version_id") is not None,
-                )
-                loaded.latest_generations[str(prompt["prompt_id"])] = generation
-                decode_steps += max(
-                    1,
-                    math.ceil(
-                        len(generation.completion_token_ids) / max(1, decode_step_token_budget)
-                    ),
-                )
-                route_instability_event = False
-                if expert_count > 1 and loaded.activation_tensors:
-                    logits = loaded.activation_tensors[-1].reshape(-1).float()
-                    topk = torch_module.topk(logits, k=min(2, logits.shape[0]))
-                    if len(topk.values) == 2:
-                        margin = float((topk.values[0] - topk.values[1]).item())
-                        route_instability_event = margin < 0.05
-                generated_prompts.append(
-                    {
-                        "prompt_id": prompt["prompt_id"],
-                        "completion_text": generation.completion_text,
-                        "output_token_count": len(generation.completion_token_ids),
-                        "policy_logprob_micros": generation.policy_logprob_micros,
-                        "reference_logprob_micros": generation.reference_logprob_micros,
-                        "route_instability_event": route_instability_event,
-                    }
-                )
-                prompt_index += 1
+            active_states = [
+                self._start_generation_state(loaded=loaded, prompt=prompt)
+                for prompt in current_batch
+            ]
+            include_reference = shard.get("reference_model_version_id") is not None
+            while active_states:
+                decode_steps += 1
+                decode_budget = max(1, decode_step_token_budget)
+                next_active_states: list[_ActiveGenerationState] = []
+                for active_state in active_states:
+                    if decode_budget <= 0:
+                        next_active_states.append(active_state)
+                        continue
+                    self._advance_generation_state(
+                        loaded=loaded,
+                        state=active_state,
+                        include_reference=include_reference,
+                    )
+                    decode_budget -= 1
+                    if active_state.is_finished(loaded.tokenizer.eos_token_id):
+                        generation = self._finalize_generation_state(
+                            loaded=loaded,
+                            state=active_state,
+                            include_reference=include_reference,
+                        )
+                        loaded.latest_generations[active_state.prompt_id] = generation
+                        route_instability_event = (
+                            expert_count > 1
+                            and active_state.route_margin is not None
+                            and active_state.route_margin < 0.05
+                        )
+                        generated_prompts.append(
+                            {
+                                "prompt_id": active_state.prompt_id,
+                                "completion_text": generation.completion_text,
+                                "completion_token_ids": list(
+                                    generation.completion_token_ids
+                                ),
+                                "output_token_count": len(generation.completion_token_ids),
+                                "policy_logprob_micros": generation.policy_logprob_micros,
+                                "reference_logprob_micros": generation.reference_logprob_micros,
+                                "route_instability_event": route_instability_event,
+                            }
+                        )
+                        prompt_index += 1
+                    else:
+                        next_active_states.append(active_state)
+                active_states = next_active_states
             batch_elapsed_ms = max(
                 1,
                 int((time.perf_counter() - batch_started) * 1000.0),

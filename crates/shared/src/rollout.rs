@@ -320,7 +320,10 @@ pub struct VerifierAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutSampleTrace {
     pub prompt_id: String,
+    pub prompt_text: String,
     pub input_token_count: u32,
+    #[serde(default)]
+    pub completion_token_ids: Vec<u32>,
     pub output_token_count: u32,
     pub total_token_count: u32,
     pub completion_text: String,

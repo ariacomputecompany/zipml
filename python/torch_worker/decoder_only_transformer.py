@@ -74,6 +74,25 @@ class _TransformerLayer:
     down_proj_weight: Any
 
 
+@dataclass(slots=True)
+class DecoderOnlyTransformerLayerCache:
+    keys: Any
+    values: Any
+
+
+@dataclass(slots=True)
+class DecoderOnlyTransformerKvCache:
+    layers: list[DecoderOnlyTransformerLayerCache]
+    sequence_length: int
+
+    def tensors(self) -> list[Any]:
+        tensors: list[Any] = []
+        for layer in self.layers:
+            tensors.append(layer.keys)
+            tensors.append(layer.values)
+        return tensors
+
+
 class DecoderOnlyTransformerLm:
     def __init__(
         self,
@@ -167,57 +186,175 @@ class DecoderOnlyTransformerLm:
                 total += int(tensor.element_size() * tensor.numel())
         return total
 
-    def hidden_states(self, token_ids: list[int], device: Any) -> Any:
+    def _embed_hidden(self, token_ids: list[int], device: Any) -> Any:
         torch = self.torch
         token_tensor = torch.tensor(token_ids, dtype=torch.int64, device=device)
         positions = torch.arange(len(token_ids), dtype=torch.int64, device=device)
-        hidden = self.embed_tokens_weight.index_select(0, token_tensor) + (
+        return self.embed_tokens_weight.index_select(0, token_tensor) + (
             self.embed_positions_weight.index_select(0, positions)
         )
+
+    def _layer_forward_full(
+        self,
+        hidden: Any,
+        layer: _TransformerLayer,
+        device: Any,
+    ) -> tuple[Any, DecoderOnlyTransformerLayerCache]:
+        torch = self.torch
+        sequence_length = hidden.shape[0]
         head_dim = self.config.head_dim
+        normed = _rms_norm(
+            torch, hidden, layer.input_layernorm_weight, self.config.layer_norm_epsilon
+        )
+        q = normed.matmul(layer.q_proj_weight.transpose(0, 1))
+        k = normed.matmul(layer.k_proj_weight.transpose(0, 1))
+        v = normed.matmul(layer.v_proj_weight.transpose(0, 1))
+        q = q.view(sequence_length, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        k = k.view(sequence_length, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        v = v.view(sequence_length, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        attn_scores = q.matmul(k.transpose(1, 2)) / math.sqrt(head_dim)
+        causal_mask = torch.triu(
+            torch.full(
+                (sequence_length, sequence_length),
+                float("-inf"),
+                dtype=attn_scores.dtype,
+                device=device,
+            ),
+            diagonal=1,
+        )
+        attn_scores = attn_scores + causal_mask.unsqueeze(0)
+        attn_weights = torch.softmax(attn_scores, dim=-1)
+        attn_output = attn_weights.matmul(v).transpose(0, 1).reshape(
+            sequence_length, self.config.hidden_size
+        )
+        hidden = hidden + attn_output.matmul(layer.o_proj_weight.transpose(0, 1))
+        post_norm = _rms_norm(
+            torch,
+            hidden,
+            layer.post_attention_layernorm_weight,
+            self.config.layer_norm_epsilon,
+        )
+        gate = post_norm.matmul(layer.gate_proj_weight.transpose(0, 1))
+        up = post_norm.matmul(layer.up_proj_weight.transpose(0, 1))
+        mlp = torch.nn.functional.silu(gate) * up
+        hidden = hidden + mlp.matmul(layer.down_proj_weight.transpose(0, 1))
+        return hidden, DecoderOnlyTransformerLayerCache(keys=k, values=v)
+
+    def _layer_forward_incremental(
+        self,
+        hidden: Any,
+        layer: _TransformerLayer,
+        cache: DecoderOnlyTransformerLayerCache,
+    ) -> tuple[Any, DecoderOnlyTransformerLayerCache]:
+        torch = self.torch
+        head_dim = self.config.head_dim
+        normed = _rms_norm(
+            torch, hidden, layer.input_layernorm_weight, self.config.layer_norm_epsilon
+        )
+        q = normed.matmul(layer.q_proj_weight.transpose(0, 1))
+        k = normed.matmul(layer.k_proj_weight.transpose(0, 1))
+        v = normed.matmul(layer.v_proj_weight.transpose(0, 1))
+        q = q.view(1, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        next_k = k.view(1, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        next_v = v.view(1, self.config.num_attention_heads, head_dim).transpose(0, 1)
+        keys = torch.cat([cache.keys, next_k], dim=1)
+        values = torch.cat([cache.values, next_v], dim=1)
+        attn_scores = q.matmul(keys.transpose(1, 2)) / math.sqrt(head_dim)
+        attn_weights = torch.softmax(attn_scores, dim=-1)
+        attn_output = attn_weights.matmul(values).transpose(0, 1).reshape(
+            1, self.config.hidden_size
+        )
+        hidden = hidden + attn_output.matmul(layer.o_proj_weight.transpose(0, 1))
+        post_norm = _rms_norm(
+            torch,
+            hidden,
+            layer.post_attention_layernorm_weight,
+            self.config.layer_norm_epsilon,
+        )
+        gate = post_norm.matmul(layer.gate_proj_weight.transpose(0, 1))
+        up = post_norm.matmul(layer.up_proj_weight.transpose(0, 1))
+        mlp = torch.nn.functional.silu(gate) * up
+        hidden = hidden + mlp.matmul(layer.down_proj_weight.transpose(0, 1))
+        return hidden, DecoderOnlyTransformerLayerCache(keys=keys, values=values)
+
+    def prefill_cache(
+        self,
+        token_ids: list[int],
+        device: Any,
+    ) -> tuple[Any, DecoderOnlyTransformerKvCache]:
+        hidden = self._embed_hidden(token_ids, device)
+        layer_caches: list[DecoderOnlyTransformerLayerCache] = []
         for layer in self.layers:
-            normed = _rms_norm(
-                torch, hidden, layer.input_layernorm_weight, self.config.layer_norm_epsilon
+            hidden, layer_cache = self._layer_forward_full(hidden, layer, device)
+            layer_caches.append(layer_cache)
+        hidden = _rms_norm(
+            self.torch,
+            hidden,
+            self.final_norm_weight,
+            self.config.layer_norm_epsilon,
+        )
+        return hidden, DecoderOnlyTransformerKvCache(
+            layers=layer_caches,
+            sequence_length=len(token_ids),
+        )
+
+    def next_logits_with_cache(
+        self,
+        token_ids: list[int],
+        device: Any,
+        cache: DecoderOnlyTransformerKvCache | None,
+    ) -> tuple[Any, DecoderOnlyTransformerKvCache]:
+        if not token_ids:
+            raise ValueError("token_ids must not be empty")
+        if cache is None:
+            hidden, next_cache = self.prefill_cache(token_ids, device)
+        else:
+            if cache.sequence_length != len(token_ids) - 1:
+                raise ValueError(
+                    "kv cache sequence length does not match incremental decode state"
+                )
+            next_token_id = token_ids[-1]
+            position = len(token_ids) - 1
+            torch = self.torch
+            token_tensor = torch.tensor([next_token_id], dtype=torch.int64, device=device)
+            position_tensor = torch.tensor([position], dtype=torch.int64, device=device)
+            hidden = self.embed_tokens_weight.index_select(0, token_tensor) + (
+                self.embed_positions_weight.index_select(0, position_tensor)
             )
-            q = normed.matmul(layer.q_proj_weight.transpose(0, 1))
-            k = normed.matmul(layer.k_proj_weight.transpose(0, 1))
-            v = normed.matmul(layer.v_proj_weight.transpose(0, 1))
-            q = q.view(len(token_ids), self.config.num_attention_heads, head_dim).transpose(0, 1)
-            k = k.view(len(token_ids), self.config.num_attention_heads, head_dim).transpose(0, 1)
-            v = v.view(len(token_ids), self.config.num_attention_heads, head_dim).transpose(0, 1)
-            attn_scores = q.matmul(k.transpose(1, 2)) / math.sqrt(head_dim)
-            causal_mask = torch.triu(
-                torch.full(
-                    (len(token_ids), len(token_ids)),
-                    float("-inf"),
-                    dtype=attn_scores.dtype,
-                    device=device,
-                ),
-                diagonal=1,
-            )
-            attn_scores = attn_scores + causal_mask.unsqueeze(0)
-            attn_weights = torch.softmax(attn_scores, dim=-1)
-            attn_output = attn_weights.matmul(v).transpose(0, 1).reshape(
-                len(token_ids), self.config.hidden_size
-            )
-            hidden = hidden + attn_output.matmul(layer.o_proj_weight.transpose(0, 1))
-            post_norm = _rms_norm(
-                torch,
+            next_layers: list[DecoderOnlyTransformerLayerCache] = []
+            for layer, layer_cache in zip(self.layers, cache.layers, strict=True):
+                hidden, updated_cache = self._layer_forward_incremental(
+                    hidden, layer, layer_cache
+                )
+                next_layers.append(updated_cache)
+            hidden = _rms_norm(
+                self.torch,
                 hidden,
-                layer.post_attention_layernorm_weight,
+                self.final_norm_weight,
                 self.config.layer_norm_epsilon,
             )
-            gate = post_norm.matmul(layer.gate_proj_weight.transpose(0, 1))
-            up = post_norm.matmul(layer.up_proj_weight.transpose(0, 1))
-            mlp = torch.nn.functional.silu(gate) * up
-            hidden = hidden + mlp.matmul(layer.down_proj_weight.transpose(0, 1))
-        return _rms_norm(torch, hidden, self.final_norm_weight, self.config.layer_norm_epsilon)
-
-    def next_logits(self, token_ids: list[int], device: Any) -> Any:
-        hidden = self.hidden_states(token_ids, device)
+            next_cache = DecoderOnlyTransformerKvCache(
+                layers=next_layers,
+                sequence_length=len(token_ids),
+            )
         logits = hidden[-1].matmul(self.lm_head_weight.transpose(0, 1))
         if self.lm_head_bias is not None:
             logits = logits + self.lm_head_bias
+        return logits, next_cache
+
+    def hidden_states(self, token_ids: list[int], device: Any) -> Any:
+        hidden = self._embed_hidden(token_ids, device)
+        for layer in self.layers:
+            hidden, _ = self._layer_forward_full(hidden, layer, device)
+        return _rms_norm(
+            self.torch,
+            hidden,
+            self.final_norm_weight,
+            self.config.layer_norm_epsilon,
+        )
+
+    def next_logits(self, token_ids: list[int], device: Any) -> Any:
+        logits, _ = self.next_logits_with_cache(token_ids, device, None)
         return logits
 
 

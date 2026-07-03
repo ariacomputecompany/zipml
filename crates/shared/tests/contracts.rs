@@ -3901,7 +3901,9 @@ fn rollout_contracts_round_trip() {
     };
     let sample = RolloutSampleTrace {
         prompt_id: "prompt-1".to_string(),
+        prompt_text: "solve this".to_string(),
         input_token_count: 16,
+        completion_token_ids: vec![4, 9, 2],
         output_token_count: 32,
         total_token_count: 48,
         completion_text: "answer".to_string(),
@@ -3996,6 +3998,8 @@ fn rollout_contracts_round_trip() {
     assert_eq!(encoded[1], "ready");
     assert_eq!(encoded[0]["actor_mode"], "training");
     assert_eq!(encoded[2]["samples"][0]["verifier"]["verdict"], "pass");
+    assert_eq!(encoded[2]["samples"][0]["prompt_text"], "solve this");
+    assert_eq!(encoded[2]["samples"][0]["completion_token_ids"][1], 9);
     assert_eq!(
         encoded[3]["completed_samples"][0]["reward"]["score_micros"],
         420_000

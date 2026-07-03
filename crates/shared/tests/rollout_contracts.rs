@@ -46,7 +46,9 @@ fn rollout_contracts_round_trip() {
     };
     let sample = RolloutSampleTrace {
         prompt_id: "prompt-1".to_string(),
+        prompt_text: "solve".to_string(),
         input_token_count: 16,
+        completion_token_ids: vec![4, 9, 2],
         output_token_count: 32,
         total_token_count: 48,
         completion_text: "answer".to_string(),
