@@ -50,15 +50,6 @@
 - Implement teacher-disagreement and verifier-disagreement analysis for synthetic corpora so generated labels are challengeable rather than blindly trusted.
 - Implement checkpoint promotion gates that require passing evaluation bundles before publication.
 
-## Verification And Hardening
-
-- Add Fozzy-backed end-to-end scenarios for real rollout generation, real SFT training, real preference training, real RL learning, and real agent-environment tasks.
-- Add deterministic trace replay for rollout and agent episodes as a required verification path.
-- Add host-backed tests where feasible so the runtime is exercised against real process, filesystem, and transport behavior.
-- Add soak tests for long-running rollout and learner overlap, weight refresh, checkpoint publication, and recovery behavior.
-- Add node-scaling efficiency tests for multi-node rollout and learner throughput so added machines yield measured gains rather than coordination collapse.
-- Add crash, restart, and failover drills across worker and host boundaries.
-
 ## Deferred Until After First Baseline
 
 - After real rollout, real SFT, and one real RL path are running against upstream PyTorch with measured baselines, vendor the required PyTorch source surface into the repo and perform targeted surgery against measured hot paths only.
