@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use shared::{
     EvaluationResult, FailoverDecision, GateEnforcement, GateStatus, ListNetworksResponse,
     NetworkSchedulerStatusResponse, ObservabilityCoverageManifest, PendingStateTransferStatus,
-    PlannerWorkloadResponse, ReleaseReadinessReport, ReplayTrace, RoleAssignment,
-    RoleGroupStatus, SubmitWorkRequest, TopologyResponse, TrainerWorkerHealth,
-    TrainerWorkerMetricsRecord, TrainerWorkerTerminalState, TrainerWorkerTerminalStatus,
-    TrainingJob, VerificationRunRecord, WorkJobStatusResponse, WorkSessionMetadata,
-    WorkerHeartbeat, WorkerLogStatusResponse, WorkerRuntimeStatusResponse,
+    PlannerWorkloadResponse, ReleaseReadinessReport, ReplayTrace, RoleAssignment, RoleGroupStatus,
+    SubmitWorkRequest, TopologyResponse, TrainerWorkerHealth, TrainerWorkerMetricsRecord,
+    TrainerWorkerTerminalState, TrainerWorkerTerminalStatus, TrainingJob, VerificationRunRecord,
+    WorkJobStatusResponse, WorkSessionMetadata, WorkerHeartbeat, WorkerLogStatusResponse,
+    WorkerRuntimeStatusResponse,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -1452,6 +1452,27 @@ pub fn evaluate_rollout_live_readiness(
             "worker framework must be pytorch, got {:?}",
             runtime_health.framework
         ));
+    }
+    if runtime_health.capabilities.process_model
+        != shared::TrainerWorkerProcessModel::SeparateSupervisedProcess
+    {
+        blockers.push(format!(
+            "worker process_model must be separate_supervised_process, got {:?}",
+            runtime_health.capabilities.process_model
+        ));
+    }
+    if !runtime_health
+        .capabilities
+        .supported_runtime_families
+        .contains(&shared::RuntimeFamily::Rollout)
+    {
+        blockers.push(
+            "worker capabilities must advertise rollout support in supported_runtime_families"
+                .to_string(),
+        );
+    }
+    if !runtime_health.capabilities.supports_generation {
+        blockers.push("worker capabilities must advertise generation support".to_string());
     }
 
     let execution = runtime_health.execution.as_ref();

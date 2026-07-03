@@ -51,19 +51,21 @@ use shared::{
     SensitiveActionAuditEvent, SensitiveActionAuditEventRecord, SensitiveActionKind,
     StaleWorkAction, StaleWorkReclamationPlan, StructuredEvent, StructuredEventField,
     TeacherModelProviderKind, TeacherModelRunProvenance, TeacherModelRunProvenanceRecord, Tier,
-    TrainerWorkerBootstrapRequest, TrainerWorkerFramework, TrainerWorkerKind,
-    TrainerWorkerLaunchSpec, TrainerWorkerPayload, TrainerWorkerProtocol,
-    TrainerWorkerRequestPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, TrainerWorkerStartPayload, TrainingJob, TrainingJobRecord,
-    TransportAdmissionRejectionReason, TransportBandwidthDemand, TransportCapabilityTier,
-    TransportClassTelemetry, TransportDataplaneStatus, TransportDropAccounting,
-    TransportDropReason, TransportEnvelope, TransportPathKind, TransportPeerCapabilities,
-    TransportPeerPathStatus, TransportPolicy, TransportQueueDirection, TransportQueueOccupancy,
-    TransportTrafficClass, TrustTier, VerificationMetricSnapshot, VerificationProviderShape,
-    VerificationRunRecord, VerificationRunnerKind, VerifierAttachment, WorkAssignmentRecord,
-    WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
-    WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec,
-    WorkerProcessStatus, WorkerTrustProfile, WorkerTrustRecord, WorkloadKind,
+    TrainerWorkerAssetValidation, TrainerWorkerBootstrapRequest, TrainerWorkerCapabilities,
+    TrainerWorkerExecutionSurface, TrainerWorkerFramework, TrainerWorkerHealth, TrainerWorkerKind,
+    TrainerWorkerLaunchSpec, TrainerWorkerPayload, TrainerWorkerProcessModel,
+    TrainerWorkerProtocol, TrainerWorkerRequestPayload, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainerWorkerStartPayload, TrainingJob,
+    TrainingJobRecord, TransportAdmissionRejectionReason, TransportBandwidthDemand,
+    TransportCapabilityTier, TransportClassTelemetry, TransportDataplaneStatus,
+    TransportDropAccounting, TransportDropReason, TransportEnvelope, TransportPathKind,
+    TransportPeerCapabilities, TransportPeerPathStatus, TransportPolicy, TransportQueueDirection,
+    TransportQueueOccupancy, TransportTrafficClass, TrustTier, VerificationMetricSnapshot,
+    VerificationProviderShape, VerificationRunRecord, VerificationRunnerKind, VerifierAttachment,
+    WorkAssignmentRecord, WorkClaimMode, WorkJobStatusResponse, WorkLeaseRecord,
+    WorkSchedulingPolicy, WorkSegment, WorkerAttestationMode, WorkerHeartbeat, WorkerLogChunk,
+    WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus, WorkerTrustProfile,
+    WorkerTrustRecord, WorkloadKind,
 };
 
 #[test]
@@ -200,6 +202,48 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
         next_offset: 10,
         chunk: "ok\n".to_string(),
     };
+    let health = TrainerWorkerHealth {
+        worker_id: "worker-1".to_string(),
+        backend: ExternalTrainerBackend::PytorchWorker,
+        runtime_family: RuntimeFamily::Rollout,
+        framework: TrainerWorkerFramework::Pytorch,
+        runtime_manager: PythonRuntimeManager::Uv,
+        protocol: TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+        runtime_generation: "runtime-1".to_string(),
+        worker_version: "0.1.0".to_string(),
+        status: "ready".to_string(),
+        torch_version: Some("2.6.0".to_string()),
+        cuda_available: Some(true),
+        capabilities: TrainerWorkerCapabilities {
+            supported_runtime_families: vec![RuntimeFamily::Rollout],
+            supported_worker_kinds: vec![TrainerWorkerKind::Rollout],
+            supported_execution_targets: vec!["cpu".to_string(), "cuda".to_string()],
+            supported_precisions: vec!["float32".to_string(), "bfloat16".to_string()],
+            supported_model_families: vec!["bigram_causal_lm".to_string()],
+            supports_generation: true,
+            supports_training: false,
+            supports_hot_refit: true,
+            supports_checkpoint_import: false,
+            supports_checkpoint_export: false,
+            max_tested_context_length: Some(64),
+            process_model: TrainerWorkerProcessModel::SeparateSupervisedProcess,
+        },
+        execution: Some(TrainerWorkerExecutionSurface {
+            mode: "native_torch".to_string(),
+            synthetic: false,
+            device_kind: Some("cuda".to_string()),
+            device_id: Some("cuda".to_string()),
+            precision: Some("bfloat16".to_string()),
+            active_weight_version_label: Some("weights-1".to_string()),
+            failure_mode: None,
+            asset_validation: Some(TrainerWorkerAssetValidation {
+                validated: true,
+                manifest_identity: Some("manifest-1".to_string()),
+                failure_mode: None,
+            }),
+        }),
+        rollout_runtime: None,
+    };
 
     let json = serde_json::to_value(&spec).expect("serialize worker spec");
     assert_eq!(json["heartbeat_ttl_ms"], 5_000);
@@ -216,6 +260,19 @@ fn worker_runtime_contracts_round_trip_with_stable_json() {
     assert_eq!(
         serde_json::to_value(&chunk).expect("serialize worker log")["next_offset"],
         10
+    );
+    let health_json = serde_json::to_value(&health).expect("serialize worker health");
+    assert_eq!(
+        health_json["capabilities"]["process_model"],
+        "separate_supervised_process"
+    );
+    assert_eq!(
+        health_json["capabilities"]["supported_execution_targets"][1],
+        "cuda"
+    );
+    assert_eq!(
+        health_json["execution"]["asset_validation"]["validated"],
+        true
     );
 
     let bootstrap_request = TrainerWorkerBootstrapRequest {

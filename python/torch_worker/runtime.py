@@ -116,6 +116,7 @@ class TrainerWorkerRuntime:
             "status": status,
             "torch_version": resolved_torch_version,
             "cuda_available": resolved_cuda_available,
+            "capabilities": self._capabilities_payload(),
         }
         if self.runtime_family == "rollout":
             session_id = self.current_session_id()
@@ -133,6 +134,53 @@ class TrainerWorkerRuntime:
             payload["rollout_runtime"] = rollout_runtime_payload
         atomic_json_write(self.paths.health_path, payload)
         return payload
+
+    def _capabilities_payload(self) -> JsonDict:
+        execution_targets = self._supported_execution_targets()
+        runtime_family = self.runtime_family
+        payload: JsonDict = {
+            "supported_runtime_families": [runtime_family],
+            "supported_worker_kinds": [runtime_family],
+            "supported_execution_targets": execution_targets,
+            "supported_precisions": self._supported_precisions(runtime_family),
+            "supported_model_families": self._supported_model_families(runtime_family),
+            "supports_generation": runtime_family == "rollout",
+            "supports_training": runtime_family in {"sft", "preference", "rl"},
+            "supports_hot_refit": runtime_family == "rollout",
+            "supports_checkpoint_import": runtime_family in {"sft", "preference", "rl"},
+            "supports_checkpoint_export": runtime_family in {"sft", "preference", "rl"},
+            "max_tested_context_length": (
+                64 if runtime_family == "rollout" else None
+            ),
+            "process_model": "separate_supervised_process",
+        }
+        return payload
+
+    @staticmethod
+    def _supported_precisions(runtime_family: str) -> list[str]:
+        if runtime_family == "rollout":
+            return ["float32", "float16", "bfloat16"]
+        return ["float32"]
+
+    @staticmethod
+    def _supported_model_families(runtime_family: str) -> list[str]:
+        if runtime_family == "rollout":
+            return ["bigram_causal_lm", "sequence_scorer_head"]
+        if runtime_family == "sft":
+            return ["token_matrix_lm"]
+        if runtime_family == "preference":
+            return ["preference_scalar_head"]
+        if runtime_family == "rl":
+            return ["surrogate_policy_value_head"]
+        return []
+
+    def _supported_execution_targets(self) -> list[str]:
+        targets = ["cpu"]
+        if self.runtime_family == "rollout":
+            if torch_is_available() and cuda_available():
+                targets.append("cuda")
+            return targets
+        return targets
 
     def run(self, poll_interval_ms: int) -> int:
         self.paths.ensure()

@@ -51,14 +51,6 @@
 - Implement off-policy correction from captured rollout and reference logprobs rather than proxy-only approximations.
 - Ensure RL checkpoints persist optimizer state, curriculum position, replay admission position, publication state, and recovery state needed for deterministic resume.
 
-## Worker Protocol And Process Model
-
-- Preserve the current Rust-to-worker RPC seam and turn it into the stable production control contract for all real Python worker execution.
-- Extend the worker handshake so every runtime reports supported backends, dtypes, model families, max tested context length, generation support, training support, refit support, and checkpoint import or export support.
-- Version the worker protocol strictly and fail hard on contract mismatches.
-- Implement worker launch, heartbeat, shutdown, restart, health reporting, and log streaming as first-class runtime behaviors rather than incidental process management.
-- Keep Python out of the Rust process and continue to run trainer and rollout execution in separately supervised worker processes.
-
 ## Rust Control Plane And Scheduling
 
 - Keep the high-hyperparallel control plane in Rust for scheduling, worker supervision, queueing, transport, persistence, placement, batching policy, checkpoint orchestration, and rollout-to-learner overlap.

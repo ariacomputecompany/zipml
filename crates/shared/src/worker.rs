@@ -223,6 +223,12 @@ pub enum TrainerWorkerFramework {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum TrainerWorkerProcessModel {
+    SeparateSupervisedProcess,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum TrainerWorkerProtocol {
     ZipmlTrainerWorkerV1,
 }
@@ -459,6 +465,28 @@ pub struct TrainerWorkerExecutionSurface {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrainerWorkerCapabilities {
+    #[serde(default)]
+    pub supported_runtime_families: Vec<RuntimeFamily>,
+    #[serde(default)]
+    pub supported_worker_kinds: Vec<TrainerWorkerKind>,
+    #[serde(default)]
+    pub supported_execution_targets: Vec<String>,
+    #[serde(default)]
+    pub supported_precisions: Vec<String>,
+    #[serde(default)]
+    pub supported_model_families: Vec<String>,
+    pub supports_generation: bool,
+    pub supports_training: bool,
+    pub supports_hot_refit: bool,
+    pub supports_checkpoint_import: bool,
+    pub supports_checkpoint_export: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tested_context_length: Option<u32>,
+    pub process_model: TrainerWorkerProcessModel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrainerWorkerHealth {
     pub worker_id: String,
     pub backend: ExternalTrainerBackend,
@@ -473,6 +501,7 @@ pub struct TrainerWorkerHealth {
     pub torch_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cuda_available: Option<bool>,
+    pub capabilities: TrainerWorkerCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<TrainerWorkerExecutionSurface>,
     #[serde(skip_serializing_if = "Option::is_none")]

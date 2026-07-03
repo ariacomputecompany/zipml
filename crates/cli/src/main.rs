@@ -7,11 +7,10 @@ use cli::{
     render_doctor, render_evals, render_event_history, render_job_scheduler_status,
     render_job_status, render_networks, render_observability_manifest, render_planner_status,
     render_recovery, render_release_readiness, render_replays, render_role_assignment,
-    render_role_health, render_rollout_live_readiness, render_scheduler_status,
-    render_topology, render_training_job, render_verification_runs, render_worker_log_status,
-    render_worker_runtime_status,
-    AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot, ItemList, OutputFormat,
-    RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
+    render_role_health, render_rollout_live_readiness, render_scheduler_status, render_topology,
+    render_training_job, render_verification_runs, render_worker_log_status,
+    render_worker_runtime_status, AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot,
+    ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
 };
 use control_plane::ControlPlane;
 use shared::{

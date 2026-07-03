@@ -887,6 +887,20 @@ fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Val
       "status": "ready",
       "torch_version": "2.6.0",
       "cuda_available": true,
+      "capabilities": {
+        "supported_runtime_families": ["rollout"],
+        "supported_worker_kinds": ["rollout"],
+        "supported_execution_targets": ["cpu", "cuda"],
+        "supported_precisions": ["float32", "bfloat16"],
+        "supported_model_families": ["bigram_causal_lm", "sequence_scorer_head"],
+        "supports_generation": true,
+        "supports_training": false,
+        "supports_hot_refit": true,
+        "supports_checkpoint_import": false,
+        "supports_checkpoint_export": false,
+        "max_tested_context_length": 64,
+        "process_model": "separate_supervised_process"
+      },
       "execution": {
         "mode": mode,
         "synthetic": synthetic,

@@ -543,6 +543,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             response = json.loads(response_path.read_text(encoding="utf-8"))
             self.assertTrue(response["success"])
             self.assertIn("status", response["payload"])
+            self.assertEqual(
+                response["payload"]["capabilities"]["process_model"],
+                "separate_supervised_process",
+            )
             self.assertFalse(request_path.exists())
 
     def test_handle_request_rejects_protocol_and_generation_mismatch(self) -> None:
@@ -574,6 +578,27 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertFalse(response["success"])
             self.assertEqual(response["error"]["code"], "runtime_generation_mismatch")
+
+    def test_health_payload_advertises_runtime_capabilities_truthfully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
+            runtime.paths.ensure()
+
+            payload = runtime.health_payload()
+
+            self.assertEqual(payload["capabilities"]["supported_runtime_families"], ["rollout"])
+            self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["rollout"])
+            self.assertEqual(payload["capabilities"]["process_model"], "separate_supervised_process")
+            self.assertEqual(payload["capabilities"]["supported_model_families"], [
+                "bigram_causal_lm",
+                "sequence_scorer_head",
+            ])
+            self.assertTrue(payload["capabilities"]["supports_generation"])
+            self.assertFalse(payload["capabilities"]["supports_training"])
+            self.assertTrue(payload["capabilities"]["supports_hot_refit"])
+            self.assertEqual(payload["capabilities"]["max_tested_context_length"], 64)
+            self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
 
     def test_preference_session_runs_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

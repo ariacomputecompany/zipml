@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shared::{
-    NodeIdentity, TrainerWorkerHealth, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
-    TrainerWorkerRpcResponse, TrainerWorkerTerminalState, WorkerHeartbeat, WorkerLogChunk,
-    WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus,
+    ExternalTrainerBackend, NodeIdentity, PythonRuntimeManager, TrainerWorkerFramework,
+    TrainerWorkerHealth, TrainerWorkerProcessModel, TrainerWorkerProtocol, TrainerWorkerRpcMethod,
+    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse, TrainerWorkerTerminalState, WorkerHeartbeat,
+    WorkerLogChunk, WorkerProcessRecord, WorkerProcessSpec, WorkerProcessStatus,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -217,12 +218,19 @@ impl WorkerSupervisor {
             serde_json::json!({}),
             timeout,
         )?;
-        serde_json::from_value(response.payload.ok_or_else(|| {
-            WorkerRuntimeError::InvalidState(
-                "trainer health response payload is missing".to_string(),
-            )
-        })?)
-        .map_err(WorkerRuntimeError::from)
+        let health: TrainerWorkerHealth =
+            serde_json::from_value(response.payload.ok_or_else(|| {
+                WorkerRuntimeError::InvalidState(
+                    "trainer health response payload is missing".to_string(),
+                )
+            })?)
+            .map_err(WorkerRuntimeError::from)?;
+        let managed = self
+            .workers
+            .get(worker_id)
+            .ok_or_else(|| WorkerRuntimeError::UnknownWorker(worker_id.to_string()))?;
+        validate_trainer_health(managed, &health)?;
+        Ok(health)
     }
 
     pub fn shutdown_trainer_worker(
@@ -593,6 +601,81 @@ fn validate_rpc_response(
         return Err(WorkerRuntimeError::InvalidState(format!(
             "trainer rpc runtime generation mismatch for worker {}: expected {}, got {}",
             managed.spec.worker_id, managed.record.runtime_generation, response.runtime_generation
+        )));
+    }
+    Ok(())
+}
+
+fn validate_trainer_health(
+    managed: &ManagedWorker,
+    health: &TrainerWorkerHealth,
+) -> Result<(), WorkerRuntimeError> {
+    let Some(launch) = managed.spec.trainer_launch.as_ref() else {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "worker {} is not a trainer worker",
+            managed.spec.worker_id
+        )));
+    };
+    let expected_protocol = managed
+        .record
+        .trainer_protocol
+        .unwrap_or(TrainerWorkerProtocol::ZipmlTrainerWorkerV1);
+    if health.worker_id != managed.spec.worker_id {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health worker_id mismatch for worker {}: got {}",
+            managed.spec.worker_id, health.worker_id
+        )));
+    }
+    if health.backend != ExternalTrainerBackend::PytorchWorker {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health backend mismatch for worker {}: got {:?}",
+            managed.spec.worker_id, health.backend
+        )));
+    }
+    if health.framework != TrainerWorkerFramework::Pytorch {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health framework mismatch for worker {}: got {:?}",
+            managed.spec.worker_id, health.framework
+        )));
+    }
+    if health.runtime_manager != PythonRuntimeManager::Uv {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health runtime manager mismatch for worker {}: got {:?}",
+            managed.spec.worker_id, health.runtime_manager
+        )));
+    }
+    if health.protocol != expected_protocol {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health protocol mismatch for worker {}: expected {:?}, got {:?}",
+            managed.spec.worker_id, expected_protocol, health.protocol
+        )));
+    }
+    if health.runtime_generation != managed.record.runtime_generation {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health runtime generation mismatch for worker {}: expected {}, got {}",
+            managed.spec.worker_id, managed.record.runtime_generation, health.runtime_generation
+        )));
+    }
+    if health.runtime_family != launch.runtime_family {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health runtime family mismatch for worker {}: expected {:?}, got {:?}",
+            managed.spec.worker_id, launch.runtime_family, health.runtime_family
+        )));
+    }
+    if health.capabilities.process_model != TrainerWorkerProcessModel::SeparateSupervisedProcess {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health process model mismatch for worker {}: got {:?}",
+            managed.spec.worker_id, health.capabilities.process_model
+        )));
+    }
+    if !health
+        .capabilities
+        .supported_runtime_families
+        .contains(&health.runtime_family)
+    {
+        return Err(WorkerRuntimeError::InvalidState(format!(
+            "trainer health capabilities for worker {} do not include runtime family {:?}",
+            managed.spec.worker_id, health.runtime_family
         )));
     }
     Ok(())
@@ -991,6 +1074,18 @@ mod tests {
             health.status.as_str(),
             "ready" | "degraded_missing_torch"
         ));
+        assert_eq!(
+            health.capabilities.process_model,
+            TrainerWorkerProcessModel::SeparateSupervisedProcess
+        );
+        assert!(health
+            .capabilities
+            .supported_runtime_families
+            .contains(&shared::RuntimeFamily::Sft));
+        assert!(health
+            .capabilities
+            .supported_worker_kinds
+            .contains(&shared::TrainerWorkerKind::Sft));
         assert!(fs::read_dir(
             supervisor
                 .home
