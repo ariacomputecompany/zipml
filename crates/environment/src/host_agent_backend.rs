@@ -19,6 +19,13 @@ pub struct HostAgentEnvironmentBackend {
     active_session_id: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct HostAgentTraceRecord {
+    pub recorded_at: String,
+    pub event_kind: String,
+    pub payload: Value,
+}
+
 impl HostAgentEnvironmentBackend {
     pub fn new(
         runtime_root: PathBuf,
@@ -65,6 +72,48 @@ impl HostAgentEnvironmentBackend {
         let raw = fs::read_to_string(self.session_path(session_id))
             .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
         serde_json::from_str(&raw).map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
+    }
+
+    pub fn load_trace(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<HostAgentTraceRecord>, AgentEnvironmentError> {
+        let raw = fs::read_to_string(self.trace_path(session_id))
+            .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<HostAgentTraceRecord>(line)
+                    .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
+            })
+            .collect()
+    }
+
+    pub fn replay_session(
+        &self,
+        session_id: &str,
+    ) -> Result<AgentTaskSession, AgentEnvironmentError> {
+        let trace = self.load_trace(session_id)?;
+        let persisted = trace
+            .iter()
+            .rev()
+            .find(|record| record.event_kind == "session_persisted")
+            .ok_or_else(|| {
+                AgentEnvironmentError::Backend(format!(
+                    "trace for session {session_id} has no session_persisted event"
+                ))
+            })?;
+        let session_value = persisted
+            .payload
+            .get("session")
+            .cloned()
+            .ok_or_else(|| {
+                AgentEnvironmentError::Backend(format!(
+                    "trace for session {session_id} is missing persisted session payload"
+                ))
+            })?;
+        serde_json::from_value(session_value)
+            .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))
     }
 
     fn active_session_id(&self) -> Result<&str, AgentEnvironmentError> {
@@ -158,11 +207,11 @@ impl HostAgentEnvironmentBackend {
         } else {
             String::new()
         };
-        let line = serde_json::to_string(&json!({
-            "recorded_at": now_rfc3339()?,
-            "event_kind": event_kind,
-            "payload": payload,
-        }))
+        let line = serde_json::to_string(&HostAgentTraceRecord {
+            recorded_at: now_rfc3339()?,
+            event_kind: event_kind.to_string(),
+            payload,
+        })
         .map_err(|error| AgentEnvironmentError::Backend(error.to_string()))?;
         existing.push_str(&line);
         existing.push('\n');
@@ -476,6 +525,7 @@ impl AgentEnvironmentBackend for HostAgentEnvironmentBackend {
             json!({
                 "turn_count": session.turns.len(),
                 "persisted_goal_id": session.persisted_goal.as_ref().map(|goal| goal.goal_id.clone()),
+                "session": session,
             }),
         )?;
         Ok(())

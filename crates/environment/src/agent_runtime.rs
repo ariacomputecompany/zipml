@@ -19,6 +19,7 @@ use crate::agent_verifier::evaluate_agent_session;
 pub enum AgentEnvironmentError {
     InvalidContract(String),
     TurnNotFound(String),
+    DuplicateTurn(String),
     JsonOnlyViolation(String),
     Backend(String),
 }
@@ -28,6 +29,7 @@ impl Display for AgentEnvironmentError {
         match self {
             Self::InvalidContract(message) => write!(f, "{message}"),
             Self::TurnNotFound(turn_id) => write!(f, "unknown agent turn {turn_id}"),
+            Self::DuplicateTurn(turn_id) => write!(f, "duplicate agent turn {turn_id}"),
             Self::JsonOnlyViolation(message) => write!(f, "{message}"),
             Self::Backend(message) => write!(f, "{message}"),
         }
@@ -100,6 +102,15 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         turn_id: &str,
         user_request: &str,
     ) -> Result<(), AgentEnvironmentError> {
+        if self.session.turns.iter().any(|turn| turn.turn_id == turn_id) {
+            return Err(AgentEnvironmentError::DuplicateTurn(turn_id.to_string()));
+        }
+        if self.session.turns.len() >= self.session.contract.max_turn_count as usize {
+            return Err(AgentEnvironmentError::InvalidContract(format!(
+                "agent environment exceeded max_turn_count {}",
+                self.session.contract.max_turn_count
+            )));
+        }
         self.session.turns.push(AgentTurnRecord {
             turn_id: turn_id.to_string(),
             user_request: user_request.to_string(),
@@ -122,6 +133,7 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
         invocation: AgentToolInvocation,
     ) -> Result<AgentToolResult, AgentEnvironmentError> {
         let turn_idx = self.turn_index(turn_id)?;
+        self.validate_invocation(&invocation)?;
         self.session.turns[turn_idx]
             .tool_invocations
             .push(invocation.clone());
@@ -185,6 +197,41 @@ impl<B: AgentEnvironmentBackend> AgentEnvironmentRuntime<B> {
 
     pub fn evaluate(&self) -> AgentVerifierOutcome {
         evaluate_agent_session(&self.session, &self.verifier_policy)
+    }
+
+    fn validate_invocation(
+        &self,
+        invocation: &AgentToolInvocation,
+    ) -> Result<(), AgentEnvironmentError> {
+        if !self
+            .session
+            .contract
+            .allowed_tool_kinds
+            .contains(&invocation.tool_kind)
+        {
+            return Err(AgentEnvironmentError::InvalidContract(format!(
+                "tool kind {:?} is outside the environment contract",
+                invocation.tool_kind
+            )));
+        }
+        if self.session.contract.patch_tool_required_for_edits
+            && invocation.mutates_workspace
+            && invocation.tool_kind == AgentToolKind::Shell
+            && !self.session.contract.allow_shell_workspace_mutation
+        {
+            return Err(AgentEnvironmentError::InvalidContract(
+                "workspace mutation must flow through patch or git primitives".to_string(),
+            ));
+        }
+        if self.session.contract.structured_tool_calls_required
+            && invocation.tool_kind == AgentToolKind::StructuredTool
+            && invocation.structured_payload.is_none()
+        {
+            return Err(AgentEnvironmentError::InvalidContract(
+                "structured tool calls require structured_payload".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn turn_index(&self, turn_id: &str) -> Result<usize, AgentEnvironmentError> {
@@ -293,6 +340,16 @@ fn apply_fault(result: &mut AgentToolResult, fault_kind: AgentFaultInjectionKind
             result.success = false;
             result.exit_code = Some(1);
             result.stderr = Some(format!("fault injected: {fault_kind:?}"));
+        }
+        AgentFaultInjectionKind::PartialSideEffect => {
+            result.success = false;
+            result.exit_code = Some(1);
+            result.stderr = Some("fault injected: partial side effect".to_string());
+        }
+        AgentFaultInjectionKind::InterruptedTask => {
+            result.success = false;
+            result.exit_code = Some(130);
+            result.stderr = Some("fault injected: interrupted task".to_string());
         }
         AgentFaultInjectionKind::MalformedJsonOutput => {
             result.success = false;

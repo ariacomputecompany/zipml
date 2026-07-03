@@ -1,11 +1,12 @@
 use environment::{
-    AgentEnvironmentBackend, AgentEnvironmentError, AgentEnvironmentRuntime, AgentInjectedFault,
-    HostAgentEnvironmentBackend,
+    evaluate_agent_session, AgentEnvironmentBackend, AgentEnvironmentError,
+    AgentEnvironmentRuntime, AgentInjectedFault, HostAgentEnvironmentBackend,
 };
 use shared::{
     AgentEnvironmentMode, AgentFaultInjectionKind, AgentGoalState, AgentGoalStatus, AgentTaskClass,
-    AgentTaskScope, AgentTaskTemplate, AgentToolInvocation, AgentToolKind, AgentToolResult,
-    AgentToolUseContract, AgentVerifierPolicy, JsonOnlyPolicy, RoleKind, WorkloadKind,
+    AgentTaskScope, AgentTaskSession, AgentTaskTemplate, AgentToolInvocation, AgentToolKind,
+    AgentToolResult, AgentToolUseContract, AgentTurnRecord, AgentVerifierPolicy, JsonOnlyPolicy,
+    RoleKind, WorkloadKind,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -99,9 +100,9 @@ fn agent_runtime_scores_recovery_and_completion() {
 }
 
 #[test]
-fn agent_runtime_detects_false_finish_wrong_tool_and_schema_violations() {
+fn agent_runtime_detects_false_finish_and_schema_violations() {
     let mut runtime = AgentEnvironmentRuntime::new(
-        contract(),
+        shell_contract(),
         template(),
         verifier_policy(),
         RecordingAgentBackend::default(),
@@ -114,7 +115,7 @@ fn agent_runtime_detects_false_finish_wrong_tool_and_schema_violations() {
     runtime
         .execute_tool(
             "turn-1",
-            invocation("tool-1", AgentToolKind::Shell, None, false, true),
+            invocation("tool-1", AgentToolKind::Shell, None, false, false),
         )
         .expect("shell invocation executes");
     runtime
@@ -131,9 +132,59 @@ fn agent_runtime_detects_false_finish_wrong_tool_and_schema_violations() {
 
     assert!(!outcome.completion.completed);
     assert!(outcome.completion.false_finish_detected);
-    assert!(!outcome.wrong_tool_events.is_empty());
     assert!(!outcome.schema_violations.is_empty());
     assert!(outcome.reward.total_score_micros < 0);
+}
+
+#[test]
+fn verifier_scores_wrong_tool_from_persisted_session_history() {
+    let session = AgentTaskSession {
+        session_id: "session-1".to_string(),
+        contract: contract(),
+        template: template(),
+        turns: vec![AgentTurnRecord {
+            turn_id: "turn-1".to_string(),
+            user_request: "edit with shell".to_string(),
+            tool_invocations: vec![AgentToolInvocation {
+                invocation_id: "tool-1".to_string(),
+                tool_kind: AgentToolKind::Shell,
+                command_label: "shell".to_string(),
+                payload: None,
+                structured_payload: None,
+                expects_json_only: false,
+                mutates_workspace: true,
+                recovery_for_invocation_id: None,
+                submitted_at: "2026-07-02T00:00:01Z".to_string(),
+            }],
+            tool_results: vec![AgentToolResult {
+                invocation_id: "tool-1".to_string(),
+                tool_kind: AgentToolKind::Shell,
+                success: true,
+                exit_code: Some(0),
+                stdout: Some("ok".to_string()),
+                stderr: None,
+                structured_output: None,
+                schema_valid: true,
+                fault_injected: None,
+                completed_at: "2026-07-02T00:00:02Z".to_string(),
+            }],
+            assistant_response: Some("{\"status\":\"complete\"}".to_string()),
+            claimed_complete: true,
+            produced_artifacts: Vec::new(),
+            goal_state: Some(goal_state(AgentGoalStatus::InProgress)),
+            response_json: Some(serde_json::json!({"status": "complete"})),
+            schema_violations: vec!["missing required top-level key artifacts".to_string()],
+        }],
+        persisted_goal: Some(goal_state(AgentGoalStatus::InProgress)),
+        opened_at: "2026-07-02T00:00:00Z".to_string(),
+        updated_at: "2026-07-02T00:00:03Z".to_string(),
+    };
+
+    let outcome = evaluate_agent_session(&session, &verifier_policy());
+
+    assert!(outcome.completion.false_finish_detected);
+    assert!(!outcome.wrong_tool_events.is_empty());
+    assert!(outcome.reward.wrong_tool_penalty_micros > 0);
 }
 
 #[test]
@@ -159,6 +210,61 @@ fn agent_runtime_rejects_cross_repo_template_without_multiple_roots() {
 }
 
 #[test]
+fn agent_runtime_rejects_duplicate_turn_and_turn_budget_overflow() {
+    let mut limited_contract = contract();
+    limited_contract.max_turn_count = 1;
+    let mut runtime = AgentEnvironmentRuntime::new(
+        limited_contract,
+        template(),
+        verifier_policy(),
+        RecordingAgentBackend::default(),
+    )
+    .expect("runtime builds");
+
+    runtime.start_turn("turn-1", "first").expect("first turn");
+    let duplicate = runtime
+        .start_turn("turn-1", "duplicate")
+        .err()
+        .expect("duplicate turn should fail");
+    assert!(matches!(duplicate, AgentEnvironmentError::DuplicateTurn(_)));
+
+    let overflow = runtime
+        .start_turn("turn-2", "overflow")
+        .err()
+        .expect("turn budget should fail");
+    assert!(matches!(
+        overflow,
+        AgentEnvironmentError::InvalidContract(message)
+        if message.contains("max_turn_count")
+    ));
+}
+
+#[test]
+fn agent_runtime_fails_closed_on_disallowed_shell_mutation() {
+    let mut runtime = AgentEnvironmentRuntime::new(
+        shell_contract(),
+        template(),
+        verifier_policy(),
+        RecordingAgentBackend::default(),
+    )
+    .expect("runtime builds");
+    runtime.start_turn("turn-1", "bad shell").expect("start turn");
+
+    let error = runtime
+        .execute_tool(
+            "turn-1",
+            invocation("tool-1", AgentToolKind::Shell, None, false, true),
+        )
+        .err()
+        .expect("shell mutation should be rejected");
+    assert!(matches!(
+        error,
+        AgentEnvironmentError::InvalidContract(message)
+        if message.contains("patch or git primitives")
+    ));
+}
+
+#[test]
 fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
     let workspace = temp_dir("agent-host-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
@@ -178,7 +284,7 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
     let backend =
         HostAgentEnvironmentBackend::new(runtime_root.clone(), workspace_roots).expect("backend");
     let mut runtime =
-        AgentEnvironmentRuntime::new(contract(), template(), verifier_policy(), backend)
+        AgentEnvironmentRuntime::new(host_execution_contract(), template(), verifier_policy(), backend)
             .expect("runtime builds");
 
     runtime.start_turn("turn-1", "inspect file").expect("start turn");
@@ -297,6 +403,76 @@ fn host_backend_executes_filesystem_patch_shell_and_persists_trace() {
 }
 
 #[test]
+fn host_backend_executes_git_and_structured_tool_commands() {
+    let workspace = temp_dir("agent-host-git-workspace");
+    fs::create_dir_all(workspace.join("src")).expect("workspace dir");
+    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
+        .expect("seed source");
+    let runtime_root = temp_dir("agent-host-git-runtime");
+    let mut workspace_roots = BTreeMap::new();
+    workspace_roots.insert("primary".to_string(), workspace.clone());
+    let backend =
+        HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
+    let mut runtime =
+        AgentEnvironmentRuntime::new(
+            host_execution_contract(),
+            template(),
+            verifier_policy(),
+            backend,
+        )
+            .expect("runtime builds");
+
+    runtime.start_turn("turn-1", "git init").expect("start turn");
+    let git_init = runtime
+        .execute_tool(
+            "turn-1",
+            invocation_with_payload(
+                "tool-git",
+                AgentToolKind::Git,
+                serde_json::json!({
+                    "workspace_root": "primary",
+                    "args": ["init"]
+                }),
+                None,
+                false,
+                false,
+            ),
+        )
+        .expect("git init");
+    assert!(git_init.success, "git init failed: {:?}", git_init.stderr);
+
+    runtime
+        .start_turn("turn-2", "structured tool")
+        .expect("start structured turn");
+    let structured = runtime
+        .execute_tool(
+            "turn-2",
+            invocation_with_payload(
+                "tool-structured",
+                AgentToolKind::StructuredTool,
+                serde_json::json!({
+                    "workspace_root": "primary",
+                    "program": "python3",
+                    "args": ["-c", "import json; print(json.dumps({'status':'ok','count':2}))"]
+                }),
+                None,
+                true,
+                false,
+            ),
+        )
+        .expect("structured tool");
+    assert!(structured.success);
+    assert_eq!(
+        structured
+            .structured_output
+            .as_ref()
+            .and_then(|value| value.get("status"))
+            .and_then(serde_json::Value::as_str),
+        Some("ok")
+    );
+}
+
+#[test]
 fn host_backend_resumes_persisted_goal_and_turn_history() {
     let workspace = temp_dir("agent-host-resume-workspace");
     fs::create_dir_all(workspace.join("src")).expect("workspace dir");
@@ -387,6 +563,162 @@ fn host_backend_resumes_persisted_goal_and_turn_history() {
     );
 }
 
+#[test]
+fn host_backend_replays_session_from_trace_records() {
+    let workspace = temp_dir("agent-host-replay-workspace");
+    fs::create_dir_all(workspace.join("src")).expect("workspace dir");
+    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
+        .expect("seed source");
+    let runtime_root = temp_dir("agent-host-replay-runtime");
+    let mut workspace_roots = BTreeMap::new();
+    workspace_roots.insert("primary".to_string(), workspace.clone());
+
+    let backend =
+        HostAgentEnvironmentBackend::new(runtime_root.clone(), workspace_roots).expect("backend");
+    let mut runtime =
+        AgentEnvironmentRuntime::new(contract(), template(), verifier_policy(), backend)
+            .expect("runtime builds");
+
+    runtime
+        .start_turn("turn-1", "read source")
+        .expect("start turn");
+    runtime
+        .execute_tool(
+            "turn-1",
+            invocation_with_payload(
+                "tool-read",
+                AgentToolKind::Filesystem,
+                json_payload(
+                    "read_text",
+                    "primary",
+                    "src/lib.rs",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                None,
+                true,
+                false,
+            ),
+        )
+        .expect("read file");
+    runtime
+        .finish_turn(
+            "turn-1",
+            "{\"status\":\"complete\",\"artifacts\":[\"src/lib.rs\"]}",
+            true,
+            vec!["src/lib.rs".to_string()],
+            Some(goal_state(AgentGoalStatus::Completed)),
+        )
+        .expect("finish turn");
+
+    let trace = runtime
+        .backend()
+        .load_trace("agent-session-agent-contract-1")
+        .expect("load trace");
+    assert!(trace.iter().any(|record| record.event_kind == "session_initialized"));
+    assert!(trace.iter().any(|record| record.event_kind == "tool_invocation"));
+    assert!(trace.iter().any(|record| record.event_kind == "tool_result"));
+    assert!(trace.iter().any(|record| record.event_kind == "session_persisted"));
+
+    let persisted = runtime
+        .backend()
+        .load_session("agent-session-agent-contract-1")
+        .expect("load persisted session");
+    let replayed = runtime
+        .backend()
+        .replay_session("agent-session-agent-contract-1")
+        .expect("replay session");
+    assert_eq!(replayed, persisted);
+}
+
+#[test]
+fn host_backend_fault_injection_preserves_partial_side_effects_and_interruptions() {
+    let workspace = temp_dir("agent-host-fault-workspace");
+    fs::create_dir_all(workspace.join("src")).expect("workspace dir");
+    fs::write(workspace.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n")
+        .expect("seed source");
+    let runtime_root = temp_dir("agent-host-fault-runtime");
+    let mut workspace_roots = BTreeMap::new();
+    workspace_roots.insert("primary".to_string(), workspace.clone());
+
+    let backend =
+        HostAgentEnvironmentBackend::new(runtime_root, workspace_roots).expect("backend");
+    let mut runtime =
+        AgentEnvironmentRuntime::new(host_execution_contract(), template(), verifier_policy(), backend)
+            .expect("runtime builds");
+
+    runtime.inject_fault(AgentInjectedFault {
+        trigger_tool_kind: AgentToolKind::Patch,
+        fault_kind: AgentFaultInjectionKind::PartialSideEffect,
+        remaining_triggers: 1,
+    });
+    runtime
+        .start_turn("turn-1", "patch with partial side effect")
+        .expect("start turn");
+    let patch = runtime
+        .execute_tool(
+            "turn-1",
+            invocation_with_payload(
+                "tool-patch",
+                AgentToolKind::Patch,
+                serde_json::json!({
+                    "workspace_root": "primary",
+                    "patch": concat!(
+                        "diff --git a/src/lib.rs b/src/lib.rs\n",
+                        "--- a/src/lib.rs\n",
+                        "+++ b/src/lib.rs\n",
+                        "@@ -1 +1 @@\n",
+                        "-pub fn value() -> i32 { 1 }\n",
+                        "+pub fn value() -> i32 { 2 }\n",
+                    )
+                }),
+                None,
+                false,
+                true,
+            ),
+        )
+        .expect("patch executes");
+    assert!(!patch.success);
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).expect("patched source"),
+        "pub fn value() -> i32 { 2 }\n"
+    );
+
+    runtime.inject_fault(AgentInjectedFault {
+        trigger_tool_kind: AgentToolKind::Test,
+        fault_kind: AgentFaultInjectionKind::InterruptedTask,
+        remaining_triggers: 1,
+    });
+    runtime
+        .start_turn("turn-2", "run interrupted test")
+        .expect("start test turn");
+    let interrupted = runtime
+        .execute_tool(
+            "turn-2",
+            invocation_with_payload(
+                "tool-test",
+                AgentToolKind::Test,
+                serde_json::json!({
+                    "workspace_root": "primary",
+                    "program": "sh",
+                    "args": ["-c", "exit 0"]
+                }),
+                Some("tool-patch"),
+                false,
+                false,
+            ),
+        )
+        .expect("test executes");
+    assert!(!interrupted.success);
+    assert_eq!(interrupted.exit_code, Some(130));
+    assert_eq!(
+        interrupted.fault_injected,
+        Some(AgentFaultInjectionKind::InterruptedTask)
+    );
+}
+
 fn contract() -> AgentToolUseContract {
     AgentToolUseContract {
         contract_id: "agent-contract-1".to_string(),
@@ -412,6 +744,22 @@ fn contract() -> AgentToolUseContract {
         max_turn_count: 8,
         created_at: "2026-07-02T00:00:00Z".to_string(),
     }
+}
+
+fn shell_contract() -> AgentToolUseContract {
+    let mut contract = contract();
+    contract.allowed_tool_kinds.push(AgentToolKind::Shell);
+    contract
+}
+
+fn host_execution_contract() -> AgentToolUseContract {
+    let mut contract = contract();
+    contract.allowed_tool_kinds.extend([
+        AgentToolKind::Git,
+        AgentToolKind::Test,
+        AgentToolKind::Build,
+    ]);
+    contract
 }
 
 fn template() -> AgentTaskTemplate {

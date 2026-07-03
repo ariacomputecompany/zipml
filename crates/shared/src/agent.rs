@@ -37,6 +37,8 @@ pub enum AgentGoalStatus {
 pub enum AgentFaultInjectionKind {
     ToolTimeout,
     ToolFailure,
+    PartialSideEffect,
+    InterruptedTask,
     MalformedJsonOutput,
     SchemaViolation,
     PatchConflict,

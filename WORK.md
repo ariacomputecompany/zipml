@@ -23,14 +23,6 @@
 - Implement off-policy correction from captured rollout and reference logprobs rather than proxy-only approximations.
 - Ensure RL checkpoints persist optimizer state, curriculum position, replay admission position, publication state, and recovery state needed for deterministic resume.
 
-## Agent Environment Runtime
-
-- Build first-class environment primitives for filesystem, shell, git, patching, testing, structured tool calls, and strict JSON tasks as native training and rollout environments.
-- Record every action, observation, tool output, error, and environment-state delta in a deterministic replay format.
-- Implement resumable goal and task state so long-horizon agent episodes can survive interruption and be continued or scored consistently.
-- Implement fault injection for tool failures, malformed outputs, partial side effects, timeouts, and interrupted tasks so the model is trained on recovery behavior rather than happy-path-only flows.
-- Implement strict JSON and tool-call contract evaluators with parser-enforced failure states and repair-aware scoring.
-
 ## Evaluation And Trust
 
 - Implement exact schema evaluators for strict JSON, tool-call envelopes, and pure-JSON-only modes.
