@@ -50,13 +50,6 @@
 - Implement teacher-disagreement and verifier-disagreement analysis for synthetic corpora so generated labels are challengeable rather than blindly trusted.
 - Implement checkpoint promotion gates that require passing evaluation bundles before publication.
 
-## Observability And Operator Surface
-
-- Extend the CLI and operator tooling to launch, inspect, pause, resume, debug, and audit real rollout, SFT, preference, RL, and agent-environment jobs.
-- Add experiment tracking for train and eval metrics, reward distributions, tool-use failure classes, queue health, checkpoint lineage, and environment failure rates.
-- Add trace inspection tooling for rollout traces, learner updates, preference windows, RL updates, and agent episodes.
-- Add operator diagnostics and runbooks for trainer stalls, rollout backlog, verifier bottlenecks, checkpoint pressure, asset mismatches, and replay corruption.
-
 ## Verification And Hardening
 
 - Add Fozzy-backed end-to-end scenarios for real rollout generation, real SFT training, real preference training, real RL learning, and real agent-environment tasks.
