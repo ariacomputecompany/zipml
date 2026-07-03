@@ -19,6 +19,7 @@ from .decoder_only_transformer import (
 from .models import (
     JsonDict,
     RolloutActivatePolicyPayload,
+    RolloutBuildLearnerHandoffPayload,
     RolloutGenerateBatchPayload,
     RolloutRefreshWeightsPayload,
     RolloutRewardBatchPayload,
@@ -123,6 +124,14 @@ def _sha256(path: Path) -> str:
 
 
 def _empty_generation_cache() -> dict[str, _GenerationRecord]:
+    return {}
+
+
+def _empty_int_dict() -> dict[str, int]:
+    return {}
+
+
+def _empty_string_dict() -> dict[str, str]:
     return {}
 
 
@@ -234,6 +243,8 @@ class _LoadedRolloutSession:
     latest_generations: dict[str, _GenerationRecord] = field(
         default_factory=_empty_generation_cache
     )
+    latest_reward_scores: dict[str, int] = field(default_factory=_empty_int_dict)
+    latest_verifier_verdicts: dict[str, str] = field(default_factory=_empty_string_dict)
     routing_cache_tensors: list[Any] = field(default_factory=_empty_tensor_list)
     activation_tensors: list[Any] = field(default_factory=_empty_tensor_list)
     kv_cache_tensors: list[Any] = field(default_factory=_empty_tensor_list)
@@ -908,6 +919,22 @@ class RolloutBackend:
             for prompt_id, record in persisted_generations.items()
             if isinstance(record, dict)
         }
+        persisted_reward_scores = cast(
+            JsonDict, state.session.metadata.get("latest_reward_scores") or {}
+        )
+        loaded.latest_reward_scores = {
+            str(prompt_id): int(score)
+            for prompt_id, score in persisted_reward_scores.items()
+            if isinstance(score, int)
+        }
+        persisted_verifier_verdicts = cast(
+            JsonDict, state.session.metadata.get("latest_verifier_verdicts") or {}
+        )
+        loaded.latest_verifier_verdicts = {
+            str(prompt_id): str(verdict)
+            for prompt_id, verdict in persisted_verifier_verdicts.items()
+            if isinstance(verdict, str)
+        }
         return loaded
 
     @staticmethod
@@ -919,6 +946,14 @@ class RolloutBackend:
         state.session.metadata["latest_generations"] = {
             prompt_id: record.to_json()
             for prompt_id, record in loaded.latest_generations.items()
+        }
+        state.session.metadata["latest_reward_scores"] = {
+            prompt_id: score
+            for prompt_id, score in loaded.latest_reward_scores.items()
+        }
+        state.session.metadata["latest_verifier_verdicts"] = {
+            prompt_id: verdict
+            for prompt_id, verdict in loaded.latest_verifier_verdicts.items()
         }
 
     def _sync_runtime_state(self, state: RolloutSessionState) -> None:
@@ -1540,10 +1575,12 @@ class RolloutBackend:
         for prompt in payload.prompts:
             token_ids = self._sequence_for_prompt(loaded=loaded, prompt=prompt)
             score = loaded.reward_model.score_sequence(token_ids, loaded.device)
+            score_micros = int(round(score * 1_000_000.0))
+            loaded.latest_reward_scores[str(prompt["prompt_id"])] = score_micros
             results.append(
                 {
                     "prompt_id": prompt["prompt_id"],
-                    "score_micros": int(round(score * 1_000_000.0)),
+                    "score_micros": score_micros,
                 }
             )
         latency_ms = max(1, int((time.perf_counter() - started) * 1000.0))
@@ -1571,10 +1608,12 @@ class RolloutBackend:
         for prompt in payload.prompts:
             token_ids = self._sequence_for_prompt(loaded=loaded, prompt=prompt)
             score = loaded.verifier_model.score_sequence(token_ids, loaded.device)
+            verdict = "pass" if score >= 0.0 else "reject"
+            loaded.latest_verifier_verdicts[str(prompt["prompt_id"])] = verdict
             results.append(
                 {
                     "prompt_id": prompt["prompt_id"],
-                    "verdict": "pass" if score >= 0.0 else "reject",
+                    "verdict": verdict,
                 }
             )
         latency_ms = max(1, int((time.perf_counter() - started) * 1000.0))
@@ -1584,6 +1623,88 @@ class RolloutBackend:
         return {
             "results": results,
             "latency_ms": latency_ms,
+        }
+
+    def build_learner_handoff(
+        self, session_id: str | None, payload: RolloutBuildLearnerHandoffPayload
+    ) -> JsonDict:
+        state = self.require_session(session_id)
+        loaded = self._require_loaded_session(state.session.session_id, state)
+        shard = payload.shard
+        prompts = payload.prompts
+        policy = cast(JsonDict, shard.get("policy") or {})
+        policy_sequence = int(policy["policy_sequence"])
+        rollout_shard_id = str(shard["rollout_shard_id"])
+        segment_id = str(shard.get("segment_id") or rollout_shard_id)
+        replay_trace_id = f"{rollout_shard_id}:{segment_id}:policy-{policy_sequence}"
+        routing_provenance = dict(cast(JsonDict, shard.get("routing_provenance") or {}))
+        rollout_samples: list[JsonDict] = []
+        total_token_count = 0
+        for prompt in prompts:
+            prompt_id = str(prompt["prompt_id"])
+            generation = loaded.latest_generations.get(prompt_id)
+            if generation is None:
+                raise ValueError(
+                    f"rollout learner handoff requires prior generation for prompt_id {prompt_id}"
+                )
+            reward_score_micros = loaded.latest_reward_scores.get(prompt_id)
+            if reward_score_micros is None:
+                raise ValueError(
+                    f"rollout learner handoff requires prior reward score for prompt_id {prompt_id}"
+                )
+            verifier_verdict = loaded.latest_verifier_verdicts.get(prompt_id)
+            if verifier_verdict is None:
+                raise ValueError(
+                    f"rollout learner handoff requires prior verifier verdict for prompt_id {prompt_id}"
+                )
+            route_instability_event = False
+            if isinstance(prompt.get("route_instability_event"), bool):
+                route_instability_event = bool(prompt["route_instability_event"])
+            final_reward_micros = reward_score_micros
+            if verifier_verdict == "reject":
+                final_reward_micros -= 1_000_000
+            if route_instability_event:
+                final_reward_micros -= 100_000
+            output_token_count = len(generation.completion_token_ids)
+            total_token_count += output_token_count
+            rollout_samples.append(
+                {
+                    "prompt_id": prompt_id,
+                    "prompt_text": str(prompt["prompt_text"]),
+                    "completion_text": generation.completion_text,
+                    "completion_token_ids": list(generation.completion_token_ids),
+                    "output_token_count": output_token_count,
+                    "policy_logprob_micros": generation.policy_logprob_micros,
+                    "reference_logprob_micros": generation.reference_logprob_micros,
+                    "reward_score_micros": reward_score_micros,
+                    "verifier_verdict": verifier_verdict,
+                    "route_instability_event": route_instability_event,
+                    "final_reward_micros": final_reward_micros,
+                }
+            )
+        replay = {
+            "replay_trace_id": replay_trace_id,
+            "rollout_shard_id": rollout_shard_id,
+            "segment_id": segment_id,
+            "rollout_session_id": str(shard["rollout_session_id"]),
+            "job_id": str(shard["job_id"]),
+            "actor_device_id": str(shard["actor_device_id"]),
+            "policy_sequence": policy_sequence,
+            "policy_publication_id": str(policy.get("publication_id") or ""),
+            "reference_model_version_id": shard.get("reference_model_version_id"),
+            "reward_model_version_id": shard.get("reward_model_version_id"),
+            "verifier_model_version_id": shard.get("verifier_model_version_id"),
+            "routing_provenance": routing_provenance,
+            "sample_count": len(rollout_samples),
+            "token_count": total_token_count,
+            "rollout_samples": rollout_samples,
+        }
+        self._persist_generation_cache(state, loaded)
+        self._sync_runtime_state(state)
+        self.runtime.persist_rollout_state(state.session.session_id)
+        return {
+            "target_policy_sequence": policy_sequence,
+            "admitted_replays": [replay],
         }
 
     def require_session(self, session_id: str | None) -> RolloutSessionState:

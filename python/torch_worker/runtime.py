@@ -23,6 +23,7 @@ from .models import (
     RlStartSessionPayload,
     RlWriteCheckpointPayload,
     RolloutActivatePolicyPayload,
+    RolloutBuildLearnerHandoffPayload,
     RolloutGenerateBatchPayload,
     RolloutRefreshWeightsPayload,
     RolloutRewardBatchPayload,
@@ -425,6 +426,7 @@ class TrainerWorkerRuntime:
             "generate_rollout_batch": self._generate_rollout_batch,
             "score_rollout_rewards": self._score_rollout_rewards,
             "verify_rollout_batch": self._verify_rollout_batch,
+            "build_rollout_handoff": self._build_rollout_handoff,
             "run_preference_window": self._run_preference_window,
             "run_rl_update": self._run_rl_update,
             "finish_optimizer_step": self._finish_optimizer_step,
@@ -568,6 +570,13 @@ class TrainerWorkerRuntime:
         return self.rollout.verify_batch(
             session_id,
             RolloutVerifyBatchPayload.from_json(trainer_payload),
+        )
+
+    def _build_rollout_handoff(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "rollout")
+        return self.rollout.build_learner_handoff(
+            session_id,
+            RolloutBuildLearnerHandoffPayload.from_json(trainer_payload),
         )
 
     def _run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:

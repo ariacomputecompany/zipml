@@ -15,7 +15,6 @@
 ## RL Runtime
 
 - Run the new decoder-only GRPO RL learner against supported Torch hosts and close out any host-specific execution issues under real rollout samples and model weights.
-- Wire the rollout side to emit the learner handoff envelope directly at the runtime boundary and verify the end-to-end actor-to-learner path on real workers.
 
 ## Deferred Until After First Baseline
 

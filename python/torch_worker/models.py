@@ -514,6 +514,20 @@ class RolloutVerifyBatchPayload:
 
 
 @dataclass(slots=True)
+class RolloutBuildLearnerHandoffPayload:
+    shard: JsonDict
+    prompts: list[JsonDict]
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RolloutBuildLearnerHandoffPayload:
+        prompts = cast(list[JsonDict], payload.get("prompts") or [])
+        return cls(
+            shard=dict(payload["shard"]),
+            prompts=[dict(prompt) for prompt in prompts],
+        )
+
+
+@dataclass(slots=True)
 class RolloutSessionState:
     session: WorkerSession
     assets: JsonDict

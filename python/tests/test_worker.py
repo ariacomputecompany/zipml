@@ -2340,6 +2340,53 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(verify["payload"]["results"][0]["verdict"], "reject")
 
+            handoff = runtime.handle_request(
+                {
+                    "request_id": "req-handoff",
+                    "session_id": session_id,
+                    "method": "build_rollout_handoff",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": {
+                            "rollout_shard_id": "shard-1",
+                            "job_id": "job-1",
+                            "rollout_session_id": "session-1",
+                            "segment_id": "segment-1",
+                            "actor_device_id": "actor-1",
+                            "policy": {
+                                "publication_id": "pub-1",
+                                "policy_sequence": 7,
+                            },
+                            "reference_model_version_id": "ref-v1",
+                            "reward_model_version_id": "reward-v1",
+                            "verifier_model_version_id": "verifier-v1",
+                            "routing_provenance": {"expert_count": 2},
+                        },
+                        "prompts": [
+                            {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello world",
+                                "input_token_count": 24,
+                                "max_output_tokens": 32,
+                            },
+                            {
+                                "prompt_id": "prompt-2",
+                                "prompt_text": "unsafe sample",
+                                "input_token_count": 16,
+                                "max_output_tokens": 24,
+                            },
+                        ],
+                    },
+                }
+            )
+            self.assertTrue(handoff["success"])
+            self.assertEqual(handoff["payload"]["target_policy_sequence"], 7)
+            self.assertEqual(len(handoff["payload"]["admitted_replays"]), 1)
+            replay = handoff["payload"]["admitted_replays"][0]
+            self.assertEqual(replay["sample_count"], 2)
+            self.assertEqual(len(replay["rollout_samples"]), 2)
+            self.assertIn("final_reward_micros", replay["rollout_samples"][0])
+
             refit_weights_path = root / "artifacts" / "weights-refit.safetensors"
             expected_hash = write_rollout_asset(
                 refit_weights_path,
@@ -2377,6 +2424,189 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertEqual(refit["payload"]["refreshed_weight_label"], "weights-8")
+
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
+    def test_rollout_handoff_feeds_rl_runtime_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rollout_runtime = make_runtime(root, worker_id="trainer-rollout", runtime_family="rollout")
+            rollout_runtime.paths.ensure()
+
+            start = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-start-rollout",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "request": {
+                            "identity": {
+                                "network_id": "net-1",
+                                "actor_device_id": "actor-1",
+                                "role": "actor",
+                                "workload_kind": "rl_rollout",
+                            },
+                            "config": {
+                                "actor_device_id": "actor-1",
+                                "actor_mode": "training",
+                                "tokens_per_second": 1500,
+                                "fixed_overhead_ms_per_batch": 15,
+                            },
+                            "started_at": "2026-07-02T00:00:00Z",
+                        },
+                        "assets": rollout_asset_manifest(root, "manifest-rollout-v4"),
+                        "config": {"artifact_root": str(root / "rollout-artifacts")},
+                    },
+                }
+            )
+            self.assertTrue(start["success"])
+            rollout_session_id = start["payload"]["session_id"]
+
+            activate = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-activate-rollout",
+                    "session_id": rollout_session_id,
+                    "method": "activate_rollout_policy",
+                    "payload": rollout_activate_payload(),
+                }
+            )
+            self.assertTrue(activate["success"])
+
+            prompts = [
+                {
+                    "prompt_id": "prompt-1",
+                    "prompt_text": "hello world",
+                    "input_token_count": 24,
+                    "max_output_tokens": 32,
+                },
+                {
+                    "prompt_id": "prompt-2",
+                    "prompt_text": "unsafe sample",
+                    "input_token_count": 16,
+                    "max_output_tokens": 24,
+                },
+            ]
+            shard = rollout_shard_payload(reference=True, reward=True, verifier=True)
+
+            generate = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-generate-rollout",
+                    "session_id": rollout_session_id,
+                    "method": "generate_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": shard,
+                        "prompts": prompts,
+                    },
+                }
+            )
+            self.assertTrue(generate["success"])
+
+            reward = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-reward-rollout",
+                    "session_id": rollout_session_id,
+                    "method": "score_rollout_rewards",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": shard,
+                        "prompts": prompts,
+                    },
+                }
+            )
+            self.assertTrue(reward["success"])
+
+            verify = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-verify-rollout",
+                    "session_id": rollout_session_id,
+                    "method": "verify_rollout_batch",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": shard,
+                        "prompts": prompts,
+                    },
+                }
+            )
+            self.assertTrue(verify["success"])
+
+            handoff = rollout_runtime.handle_request(
+                {
+                    "request_id": "req-handoff-rollout",
+                    "session_id": rollout_session_id,
+                    "method": "build_rollout_handoff",
+                    "payload": {
+                        "trainer_kind": "rollout",
+                        "shard": shard,
+                        "prompts": prompts,
+                    },
+                }
+            )
+            self.assertTrue(handoff["success"])
+            admitted_replays = handoff["payload"]["admitted_replays"]
+            self.assertEqual(len(admitted_replays), 1)
+
+            rl_root = root / "rl"
+            rl_runtime = make_runtime(rl_root, worker_id="worker-rl", runtime_family="rl")
+            rl_runtime.paths.ensure()
+            rl_assets = write_decoder_only_json_rl_assets(rl_root / "source-assets", "rl-rev-live")
+            rl_start = rl_runtime.handle_request(
+                {
+                    "request_id": "req-start-rl",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "assets": rl_assets,
+                        "config": {
+                            "algorithm": "grpo",
+                            "precision": "float32",
+                            "learning_rate_micros": 50000,
+                            "clip_range_micros": 200000,
+                            "value_loss_coef_micros": 0,
+                            "kl_coef_micros": 80000,
+                            "entropy_coef_micros": 0,
+                            "max_grad_norm_micros": 1000000,
+                            "minibatch_target_samples": 2,
+                            "gradient_accumulation_steps": 1,
+                            "reward_normalization_epsilon_micros": 1000,
+                            "off_policy_clip_micros": 250000,
+                            "initial_loss_scale": 128.0,
+                            "artifact_root": str(rl_root / "artifacts"),
+                        },
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-rl-live-1",
+                                    "model_version_id": "model-v1",
+                                    "reference_model_version_id": "ref-model-v1",
+                                    "reward_model_version_id": "reward-v1",
+                                    "verifier_model_version_id": "verifier-v1",
+                                },
+                                "assignment": {"device_id": "device-1"},
+                            }
+                        },
+                    },
+                }
+            )
+            self.assertTrue(rl_start["success"])
+            rl_session_id = rl_start["payload"]["session_id"]
+
+            rl_update = rl_runtime.handle_request(
+                {
+                    "request_id": "req-update-rl",
+                    "session_id": rl_session_id,
+                    "method": "run_rl_update",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "request": {
+                            "update_id": "update-live-1",
+                            "target_policy_sequence": handoff["payload"]["target_policy_sequence"],
+                            "admitted_replays": admitted_replays,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(rl_update["success"])
+            self.assertEqual(rl_update["payload"]["committed_step"], 1)
 
     @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_scheduler_tracks_internal_batching_and_queue_depth(self) -> None:
