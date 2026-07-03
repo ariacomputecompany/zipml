@@ -9,10 +9,15 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+from torch_worker.asset_contracts import normalize_preference_assets
 from torch_worker.rollout import RolloutBackend
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
-from python.tests.rollout_assets import write_decoder_only_json_sft_assets, write_rollout_assets
+from python.tests.rollout_assets import (
+    write_decoder_only_json_preference_assets,
+    write_decoder_only_json_sft_assets,
+    write_rollout_assets,
+)
 
 LIVE_ROLLOUT_DEPS = all(
     importlib.util.find_spec(module_name) is not None
@@ -631,6 +636,115 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(payload["capabilities"]["max_tested_context_length"], None)
             self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
 
+    def test_preference_health_payload_advertises_decoder_only_training_surface_truthfully(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-pref", runtime_family="preference")
+            runtime.paths.ensure()
+
+            payload = runtime.health_payload()
+
+            self.assertEqual(payload["capabilities"]["supported_runtime_families"], ["preference"])
+            self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["preference"])
+            self.assertEqual(
+                payload["capabilities"]["supported_model_families"],
+                ["decoder_only_transformer_v1"],
+            )
+            self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertTrue(payload["capabilities"]["supports_training"])
+            self.assertFalse(payload["capabilities"]["supports_generation"])
+            self.assertFalse(payload["capabilities"]["supports_hot_refit"])
+            self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
+
+    def test_preference_asset_contract_accepts_decoder_only_policy_and_reference_assets(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            policy_path = root / "policy.json"
+            reference_path = root / "reference.json"
+            model_state = {
+                "model.embed_tokens.weight": [[0.0] * 8 for _ in range(4)],
+                "model.embed_positions.weight": [[0.0] * 8 for _ in range(16)],
+                "model.norm.weight": [1.0] * 8,
+                "model.layers.0.input_layernorm.weight": [1.0] * 8,
+                "model.layers.0.self_attn.q_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.k_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.v_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.self_attn.o_proj.weight": [[0.0] * 8 for _ in range(8)],
+                "model.layers.0.post_attention_layernorm.weight": [1.0] * 8,
+                "model.layers.0.mlp.gate_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.up_proj.weight": [[0.0] * 8 for _ in range(16)],
+                "model.layers.0.mlp.down_proj.weight": [[0.0] * 16 for _ in range(8)],
+                "lm_head.weight": [[0.0] * 8 for _ in range(4)],
+                "lm_head.bias": [0.0] * 4,
+            }
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "model_family": "decoder_only_transformer_v1",
+                        "vocab_size": 4,
+                        "hidden_size": 8,
+                        "intermediate_size": 16,
+                        "num_hidden_layers": 1,
+                        "num_attention_heads": 1,
+                        "max_sequence_length": 16,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+            reference_path.write_text(json.dumps({"state": model_state}), encoding="utf-8")
+
+            normalized = normalize_preference_assets(
+                request={
+                    "seed": {
+                        "job": {
+                            "model_version_id": "model-v1",
+                            "reference_model_version_id": "ref-v1",
+                        },
+                        "contract": {"method": "dpo"},
+                    }
+                },
+                assets={
+                    "tokenizer": {
+                        "vocab": ["<pad>", "<bos>", "<eos>", "<unk>"],
+                        "pad_token_id": 0,
+                        "bos_token_id": 1,
+                        "eos_token_id": 2,
+                        "unk_token_id": 3,
+                    },
+                    "model_config": {
+                        "path": str(config_path),
+                        "revision_identity": "cfg-rev",
+                        "tokenizer_revision": "tok-rev",
+                    },
+                    "policy_model": {
+                        "path": str(policy_path),
+                        "revision_identity": "pol-rev",
+                        "model_version_id": "model-v1",
+                    },
+                    "reference_model": {
+                        "path": str(reference_path),
+                        "revision_identity": "ref-rev",
+                        "model_version_id": "ref-v1",
+                    },
+                },
+                config={
+                    "precision": "float32",
+                    "artifact_root": str(root / "artifacts"),
+                },
+            )
+
+            self.assertEqual(normalized["manifest"]["execution"]["method"], "dpo")
+            self.assertEqual(
+                sorted(normalized["inventory"]["assets"].keys()),
+                ["model_config", "policy_model", "reference_model", "tokenizer"],
+            )
+
     def test_health_payload_reports_mocked_backend_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -729,11 +843,13 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(device_kind, "rocm")
         self.assertEqual(device_name, "cuda:2")
 
-    def test_preference_session_runs_window_and_writes_metrics(self) -> None:
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_preference_session_runs_real_dpo_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-pref", runtime_family="preference")
             runtime.paths.ensure()
+            assets = write_decoder_only_json_preference_assets(root / "source-assets", "pref-rev-1")
 
             start = runtime.handle_request(
                 {
@@ -741,18 +857,27 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     "method": "start_session",
                     "payload": {
                         "trainer_kind": "preference",
-                        "artifact_root": str(root / "artifacts"),
                         "request": {
                             "seed": {
                                 "job": {
                                     "job_id": "job-pref-1",
                                     "model_version_id": "model-v1",
+                                    "reference_model_version_id": "ref-model-v1",
                                 },
                                 "contract": {
                                     "method": "dpo",
                                     "version_binding": {"binding_id": "bind-1"},
                                 },
                             }
+                        },
+                        "assets": assets,
+                        "config": {
+                            "artifact_root": str(root / "artifacts"),
+                            "learning_rate": 0.01,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "beta": 0.1,
+                            "precision": "float32",
                         },
                     },
                 }
@@ -780,12 +905,9 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "examples": [
                                     {
                                         "example_id": "ex-1",
-                                        "chosen_logprob_micros": 2200000,
-                                        "rejected_logprob_micros": 1700000,
-                                        "reference_chosen_logprob_micros": 2050000,
-                                        "reference_rejected_logprob_micros": 1820000,
-                                        "chosen_token_count": 32,
-                                        "rejected_token_count": 28,
+                                        "prompt_text": "hello world",
+                                        "chosen_text": "response verified",
+                                        "rejected_text": "blocked",
                                         "chosen_is_desirable": True,
                                         "preference_weight_micros": 1000000,
                                     }
@@ -797,6 +919,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(result["success"])
             self.assertEqual(result["payload"]["window_result"]["pair_count"], 1)
+            self.assertEqual(result["payload"]["optimizer_steps_completed"], 1)
 
             checkpoint = runtime.handle_request(
                 {
@@ -820,7 +943,29 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(checkpoint["success"])
             self.assertTrue(
-                (root / "artifacts" / "checkpoints" / "pref-ckpt-1" / "state.json").exists()
+                (root / "artifacts" / "checkpoints" / "pref-ckpt-1" / "training_state.pt").exists()
+            )
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "pref-restore",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "preference",
+                        "checkpoint": {
+                            "checkpoint_record": {"checkpoint_id": "pref-ckpt-1"},
+                            "backend_state_reference": result["payload"][
+                                "backend_state_reference"
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"])
+            self.assertEqual(
+                restore["payload"]["checkpoint_path"],
+                str(root / "artifacts" / "checkpoints" / "pref-ckpt-1" / "training_state.pt"),
             )
 
             metrics = runtime.handle_request(
@@ -838,8 +983,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "window_id": "window-1",
                             "optimizer_steps_completed": 1,
                             "windows_committed": 1,
-                            "mean_loss_micros": 10,
-                            "mean_reward_margin_micros": 2,
+                            "mean_loss_micros": result["payload"]["window_result"]["loss_micros"],
+                            "mean_reward_margin_micros": result["payload"]["window_result"][
+                                "reward_margin_micros"
+                            ],
                             "chosen_rate_micros": 1000000,
                             "backend_state_reference": result["payload"][
                                 "backend_state_reference"

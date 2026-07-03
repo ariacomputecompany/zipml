@@ -76,14 +76,6 @@ def _default_rollout_asset_inventory() -> JsonDict:
     return {}
 
 
-def _default_preference_params() -> list[float]:
-    return [1.0, 0.0, 0.0]
-
-
-def _default_preference_moments() -> list[float]:
-    return [0.0, 0.0, 0.0]
-
-
 def _default_rl_policy_params() -> list[float]:
     return [0.05, 0.1, -0.02, 0.0]
 
@@ -359,13 +351,15 @@ class SftPublishExportPayload:
 @dataclass(slots=True)
 class PreferenceStartSessionPayload:
     request: JsonDict
-    artifact_root: str
+    assets: JsonDict
+    config: JsonDict
 
     @classmethod
     def from_json(cls, payload: JsonDict) -> PreferenceStartSessionPayload:
         return cls(
             request=dict(payload["request"]),
-            artifact_root=str(payload["artifact_root"]),
+            assets=dict(payload["assets"]),
+            config=dict(payload["config"]),
         )
 
 
@@ -777,16 +771,10 @@ class SftGradientState:
 class PreferenceSessionState:
     session: WorkerSession
     artifact_root: Path
+    assets: JsonDict
+    config: JsonDict
     method: str
-    model_params: list[float] = field(default_factory=_default_preference_params)
-    optimizer_first_moment_vec: list[float] = field(default_factory=_default_preference_moments)
-    optimizer_second_moment_vec: list[float] = field(default_factory=_default_preference_moments)
-    pending_gradient_vec: list[float] = field(default_factory=_default_preference_moments)
     optimizer_steps: int = 0
-    policy_bias: float = 0.0
-    first_moment: float = 0.0
-    second_moment: float = 0.0
-    pending_gradient: float = 0.0
     windows_processed: int = 0
     checkpoint_registry: dict[str, JsonDict] = field(default_factory=_empty_checkpoint_registry)
 

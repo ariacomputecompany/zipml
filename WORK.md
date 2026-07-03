@@ -10,10 +10,7 @@
 
 ## Preference Runtime
 
-- Replace the current simplified preference path with real chosen and rejected forward passes against the live policy and reference model runtimes.
-- Implement DPO as the first production preference algorithm on top of the real sequence-model execution path.
-- Add ORPO and KTO only after DPO is stable, verified, and running through the same model and asset substrate.
-- Reuse the same tokenizer, batching, checkpoint, backend-selection, and device-capability layers used by SFT so preference training does not diverge into a separate runtime shape.
+- Run the new decoder-only DPO preference runtime against supported Torch hosts and close out any host-specific execution issues found under real policy/reference weights.
 
 ## RL Runtime
 
@@ -25,5 +22,6 @@
 
 ## Deferred Until After First Baseline
 
+- Add ORPO and KTO only after the real DPO preference path is stable, verified, and baselined.
 - After real rollout, real SFT, and one real RL path are running against upstream PyTorch with measured baselines, vendor the required PyTorch source surface into the repo and perform targeted surgery against measured hot paths only.
 - Keep future pluggable backend expansion possible at the contract level, but do not widen the runtime seam beyond the immediate `cpu`, `cuda`, `rocm`, and `mps` execution targets right now.
