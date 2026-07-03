@@ -12,7 +12,7 @@ from unittest import mock
 from torch_worker.rollout import RolloutBackend
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
-from python.tests.rollout_assets import write_rollout_assets
+from python.tests.rollout_assets import write_decoder_only_json_sft_assets, write_rollout_assets
 
 LIVE_ROLLOUT_DEPS = all(
     importlib.util.find_spec(module_name) is not None
@@ -609,6 +609,27 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(payload["capabilities"]["supports_hot_refit"])
             self.assertEqual(payload["capabilities"]["max_tested_context_length"], 64)
             self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
+
+    def test_sft_health_payload_advertises_decoder_only_training_surface_truthfully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
+            runtime.paths.ensure()
+
+            payload = runtime.health_payload()
+
+            self.assertEqual(payload["capabilities"]["supported_runtime_families"], ["sft"])
+            self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["sft"])
+            self.assertEqual(
+                payload["capabilities"]["supported_model_families"],
+                ["decoder_only_transformer_v1"],
+            )
+            self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertTrue(payload["capabilities"]["supports_training"])
+            self.assertFalse(payload["capabilities"]["supports_generation"])
+            self.assertFalse(payload["capabilities"]["supports_hot_refit"])
+            self.assertEqual(payload["capabilities"]["max_tested_context_length"], None)
+            self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
 
     def test_health_payload_reports_mocked_backend_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1422,6 +1443,169 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 (root / "artifacts" / "exports" / "export-1" / "tokenizer.json").exists()
             )
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    def test_decoder_only_sft_session_runs_real_weighted_checkpoint_restore_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
+            runtime.paths.ensure()
+            asset_root = root / "source-assets"
+            assets = write_decoder_only_json_sft_assets(asset_root, "rev-sft-1")
+            dataset_path = root / "samples.jsonl"
+            dataset_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"prompt": "hello world", "response": "response verified"}),
+                        json.dumps({"prompt": "safe policy", "response": "approved"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            start_response = runtime.handle_request(
+                {
+                    "request_id": "req-start",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-1",
+                                    "model_version_id": "model-v1",
+                                },
+                                "update_mode": "full_weight",
+                            }
+                        },
+                        "assets": assets,
+                        "config": {
+                            "learning_rate": 0.01,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "warmup_steps": 1,
+                            "precision": "float32",
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                    },
+                }
+            )
+            self.assertTrue(start_response["success"])
+            session_id = str(start_response["payload"]["session_id"])
+            session = runtime.sessions[session_id]
+            self.assertEqual(session.metadata["execution_mode"], "decoder_only_full_weight")
+            self.assertEqual(session.metadata["model_family"], "decoder_only_transformer_v1")
+            self.assertEqual(session.metadata["precision"], "float32")
+
+            micro_batch = runtime.handle_request(
+                {
+                    "request_id": "req-batch",
+                    "session_id": session_id,
+                    "method": "run_micro_batch",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "slice": {
+                            "window_id": "window-1",
+                            "dataset_shard_id": "dataset-a",
+                            "storage_uri": str(dataset_path),
+                            "start_sample": 0,
+                            "sample_count": 2,
+                            "micro_batch_index": 0,
+                            "gradient_accumulation_step": 1,
+                            "optimizer_step": 1,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(micro_batch["success"])
+            self.assertEqual(micro_batch["payload"]["samples_processed"], 2)
+
+            finish = runtime.handle_request(
+                {
+                    "request_id": "req-finish",
+                    "session_id": session_id,
+                    "method": "finish_optimizer_step",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "window_id": "window-1",
+                        "optimizer_step": 1,
+                    },
+                }
+            )
+            self.assertTrue(finish["success"])
+            self.assertEqual(finish["payload"]["optimizer_step_completed"], 1)
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "req-checkpoint",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-1"},
+                            "publication": {"publication_id": "pub-1"},
+                            "artifact_manifest": {"manifest_id": "manifest-1"},
+                            "tier_locations": [],
+                            "transfer_session": {"transfer_session_id": "xfer-1"},
+                            "retention_policy": {"policy_id": "policy-1"},
+                            "artifact_lineage": {"lineage_id": "lineage-1"},
+                            "optimizer_state_shards": [],
+                            "resume_cursor": {"positions": []},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"])
+            checkpoint_dir = root / "artifacts" / "checkpoints" / "ckpt-1"
+            self.assertTrue((checkpoint_dir / "training_state.pt").exists())
+            self.assertTrue((checkpoint_dir / "model_config.json").exists())
+            self.assertTrue((checkpoint_dir / "tokenizer.json").exists())
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "req-restore",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-1"},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"])
+            self.assertEqual(
+                restore["payload"]["checkpoint_path"],
+                str(checkpoint_dir / "training_state.pt"),
+            )
+
+            export = runtime.handle_request(
+                {
+                    "request_id": "req-export",
+                    "session_id": session_id,
+                    "method": "publish_export",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "export": {
+                            "publication_id": "pub-1",
+                            "artifact_id": "export-1",
+                            "artifact_kind": "merged_model",
+                            "model_version_id": "model-v1",
+                            "checkpoint_id": "ckpt-1",
+                            "publication_assets": [],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(export["success"])
+            export_dir = root / "artifacts" / "exports" / "export-1"
+            self.assertTrue((export_dir / "model.pt").exists())
+            self.assertTrue((export_dir / "model_config.json").exists())
+            self.assertTrue((export_dir / "tokenizer.json").exists())
+            self.assertTrue((export_dir / "asset_manifest.json").exists())
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
     def test_sft_start_session_rejects_shape_invalid_assets(self) -> None:

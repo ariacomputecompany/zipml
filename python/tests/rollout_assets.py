@@ -287,6 +287,41 @@ def write_rollout_assets(
     return manifest
 
 
+def write_decoder_only_json_sft_assets(root: Path, revision_identity: str) -> dict[str, Any]:
+    torch, _, _ = _require_deps()
+    root.mkdir(parents=True, exist_ok=True)
+    tokenizer = {
+        "vocab": list(VOCAB),
+        "pad_token_id": 0,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "unk_token_id": 3,
+    }
+    (root / "tokenizer.json").write_text(json.dumps(tokenizer, indent=2), encoding="utf-8")
+    _write_config(root / "config.json", revision_identity)
+    policy_state = {
+        name: tensor.detach().cpu().tolist()
+        for name, tensor in _policy_tensors(torch, "base").items()
+    }
+    (root / "policy-model.json").write_text(
+        json.dumps({"state": policy_state}, indent=2),
+        encoding="utf-8",
+    )
+    return {
+        "tokenizer": tokenizer,
+        "model_config": {
+            "path": str(root / "config.json"),
+            "revision_identity": revision_identity,
+            "tokenizer_revision": revision_identity,
+        },
+        "policy_model": {
+            "path": str(root / "policy-model.json"),
+            "revision_identity": revision_identity,
+            "model_version_id": "model-v1",
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)

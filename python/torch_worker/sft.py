@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from .asset_contracts import normalize_sft_assets, persist_asset_contract
 from .common import atomic_json_write, require_torch, utc_now
+from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyTransformerLm
 from .models import (
     JsonDict,
     SftFinishOptimizerStepPayload,
@@ -25,62 +28,76 @@ if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
 
 
+@dataclass(slots=True)
+class _LoadedDecoderOnlySftSession:
+    session_id: str
+    assets: JsonDict
+    config: JsonDict
+    tokenizer: JsonDict
+    token_to_id: dict[str, int]
+    model_config: DecoderOnlyTransformerConfig
+    state: dict[str, Any]
+    model: DecoderOnlyTransformerLm
+    optimizer: Any
+    device: Any
+    device_kind: str
+    precision: str
+    scheduler_step: int = 0
+    dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
+
+
 class SftBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
         self.kernel = SftKernel()
+        self.loaded_decoder_sessions: dict[str, _LoadedDecoderOnlySftSession] = {}
 
     def start_session(self, payload: SftStartSessionPayload) -> JsonDict:
         require_torch()
         request = payload.request
         identity = request["identity"]
-        job = identity["job"]
-        update_mode = identity["update_mode"]
+        job = cast(JsonDict, identity["job"])
+        update_mode = str(identity["update_mode"])
         assets = normalize_sft_assets(request, payload.assets, payload.config)
         config = copy.deepcopy(payload.config)
         artifact_root = Path(str(config["artifact_root"]))
         (artifact_root / "checkpoints").mkdir(parents=True, exist_ok=True)
         (artifact_root / "exports").mkdir(parents=True, exist_ok=True)
 
-        if job["model_version_id"] != assets["model"]["model_version_id"]:
-            raise ValueError(
-                "model asset "
-                f"{assets['model']['model_version_id']} does not match job model "
-                f"{job['model_version_id']}"
-            )
-        if update_mode == "adapter":
-            adapter_id = job.get("adapter_version_id")
-            configured = assets.get("adapter")
-            if not adapter_id:
-                raise ValueError("adapter job missing adapter id")
-            if configured is None:
-                raise ValueError("adapter asset not configured")
-            if configured["adapter_version_id"] != adapter_id:
-                raise ValueError(
-                    "adapter asset "
-                    f"{configured['adapter_version_id']} does not match job adapter "
-                    f"{adapter_id}"
-                )
-
         session = WorkerSession(
             session_id=f"{job['job_id']}:pytorch_sft",
             runtime_family="sft",
-            model_ref=job["model_version_id"],
+            model_ref=str(job["model_version_id"]),
             metadata={"update_mode": update_mode},
             started_at=utc_now(),
         )
-        trainer_state = self.kernel.initial_state(update_mode, assets)
-        gradients = self.kernel.empty_gradients(assets, trainer_state)
         self.runtime.sessions[session.session_id] = session
-        self.runtime.sft_sessions[session.session_id] = SftSessionState(
-            session=session,
-            assets=assets,
-            config=config,
-            trainer_state=trainer_state,
-            gradients=gradients,
-            token_to_id=self.kernel.build_token_to_id(assets["tokenizer"]),
-            base_weights=tensor(assets["model"]["base_weights"]),
-        )
+
+        if self._is_decoder_only_assets(assets):
+            loaded = self._start_decoder_only_session(session, assets, config, update_mode)
+            self.loaded_decoder_sessions[session.session_id] = loaded
+            session.metadata.update(
+                {
+                    "model_family": loaded.model_config.model_family,
+                    "device_kind": loaded.device_kind,
+                    "precision": loaded.precision,
+                    "execution_mode": "decoder_only_full_weight",
+                }
+            )
+        else:
+            trainer_state = self.kernel.initial_state(update_mode, assets)
+            gradients = self.kernel.empty_gradients(assets, trainer_state)
+            self.runtime.sft_sessions[session.session_id] = SftSessionState(
+                session=session,
+                assets=assets,
+                config=config,
+                trainer_state=trainer_state,
+                gradients=gradients,
+                token_to_id=self.kernel.build_token_to_id(assets["tokenizer"]),
+                base_weights=tensor(assets["model"]["base_weights"]),
+            )
+            session.metadata["execution_mode"] = "legacy_matrix"
+
         persist_asset_contract(artifact_root, assets)
         return {
             "session_id": session.session_id,
@@ -91,7 +108,31 @@ class SftBackend:
     def restore_checkpoint(
         self, session_id: str | None, payload: SftRestoreCheckpointPayload
     ) -> JsonDict:
-        state = self.require_session(session_id)
+        session = self.runtime.require_session(session_id)
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            checkpoint = payload.checkpoint
+            directory = Path(loaded.config["artifact_root"]) / "checkpoints" / checkpoint["record"][
+                "checkpoint_id"
+            ]
+            asset_contract_path = directory / "asset_manifest.json"
+            if asset_contract_path.exists():
+                persisted_contract = json.loads(asset_contract_path.read_text(encoding="utf-8"))
+                current_contract = loaded.assets["manifest"]
+                if persisted_contract["revision_identity"] != current_contract["revision_identity"]:
+                    raise ValueError(
+                        "checkpoint asset manifest revision does not match current sft session assets"
+                    )
+            checkpoint_path = directory / "training_state.pt"
+            self._restore_decoder_only_checkpoint(loaded, checkpoint_path)
+            session.checkpoint_path = str(checkpoint_path)
+            session.optimizer_step = loaded.scheduler_step
+            return {
+                "session_id": session.session_id,
+                "checkpoint_path": str(checkpoint_path),
+            }
+
+        state = self.require_legacy_session(session_id)
         checkpoint = payload.checkpoint
         checkpoint_path = (
             Path(state.config["artifact_root"])
@@ -117,13 +158,32 @@ class SftBackend:
             "checkpoint_path": str(checkpoint_path),
         }
 
-    def run_micro_batch(self, session_id: str | None, payload: SftRunMicroBatchPayload) -> JsonDict:
-        state = self.require_session(session_id)
+    def run_micro_batch(
+        self, session_id: str | None, payload: SftRunMicroBatchPayload
+    ) -> JsonDict:
+        session = self.runtime.require_session(session_id)
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            slice_payload = payload.batch_slice
+            start = int(slice_payload["start_sample"])
+            count = int(slice_payload["sample_count"])
+            end = start + count
+            dataset = self._load_decoder_dataset(loaded, str(slice_payload["storage_uri"]))
+            samples = dataset[start:end]
+            if len(samples) != count:
+                raise ValueError(
+                    f"dataset slice {start}..{end} is out of range for {slice_payload['storage_uri']}"
+                )
+            self._accumulate_decoder_only_micro_batch(loaded, samples)
+            session.processed_items += count
+            return {"samples_processed": count}
+
+        state = self.require_legacy_session(session_id)
         slice_payload = payload.batch_slice
         start = int(slice_payload["start_sample"])
         count = int(slice_payload["sample_count"])
         end = start + count
-        dataset = self.load_dataset(state, slice_payload["storage_uri"])
+        dataset = self.load_legacy_dataset(state, str(slice_payload["storage_uri"]))
         samples = dataset[start:end]
         if len(samples) != count:
             raise ValueError(
@@ -142,7 +202,20 @@ class SftBackend:
     def finish_optimizer_step(
         self, session_id: str | None, payload: SftFinishOptimizerStepPayload
     ) -> JsonDict:
-        state = self.require_session(session_id)
+        session = self.runtime.require_session(session_id)
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            self._finish_decoder_only_optimizer_step(loaded)
+            session.optimizer_step = loaded.scheduler_step
+            return {
+                "optimizer_step_completed": int(payload.optimizer_step),
+                "backend_state_reference": (
+                    f"{payload.window_id}:optimizer_step:{payload.optimizer_step}"
+                ),
+                "durable_state_size_bytes": self._decoder_durable_state_size_bytes(loaded),
+            }
+
+        state = self.require_legacy_session(session_id)
         self.kernel.apply_optimizer_step(state.config, state.trainer_state, state.gradients)
         state.gradients = self.kernel.empty_gradients(state.assets, state.trainer_state)
         state.session.optimizer_step = state.trainer_state.optimizer.step
@@ -162,7 +235,25 @@ class SftBackend:
     def write_checkpoint(
         self, session_id: str | None, payload: SftWriteCheckpointPayload
     ) -> JsonDict:
-        state = self.require_session(session_id)
+        session = self.runtime.require_session(session_id)
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            checkpoint = payload.checkpoint
+            checkpoint_id = str(checkpoint["record"]["checkpoint_id"])
+            directory = Path(loaded.config["artifact_root"]) / "checkpoints" / checkpoint_id
+            directory.mkdir(parents=True, exist_ok=True)
+            self._write_decoder_only_checkpoint(loaded, directory)
+            self._write_checkpoint_sidecars(directory, checkpoint)
+            persist_asset_contract(directory, loaded.assets)
+            checkpoint_path = directory / "training_state.pt"
+            session.checkpoint_path = str(checkpoint_path)
+            return {
+                "session_id": session.session_id,
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_path": str(checkpoint_path),
+            }
+
+        state = self.require_legacy_session(session_id)
         checkpoint = payload.checkpoint
         checkpoint_id = checkpoint["record"]["checkpoint_id"]
         directory = Path(state.config["artifact_root"]) / "checkpoints" / checkpoint_id
@@ -174,28 +265,7 @@ class SftBackend:
                 "state": self.kernel.state_to_json(state.trainer_state),
             },
         )
-        for name, content in [
-            ("checkpoint.json", checkpoint["record"]),
-            ("checkpoint_publication.json", checkpoint["publication"]),
-            ("resume_cursor.json", checkpoint["resume_cursor"]),
-            ("manifest.json", checkpoint["artifact_manifest"]),
-            ("tier_locations.json", checkpoint["tier_locations"]),
-            ("optimizer_shards.json", checkpoint["optimizer_state_shards"]),
-            ("transfer_session.json", checkpoint["transfer_session"]),
-            ("retention_policy.json", checkpoint["retention_policy"]),
-            ("artifact_lineage.json", checkpoint["artifact_lineage"]),
-        ]:
-            atomic_json_write(directory / name, content)
-        atomic_json_write(
-            directory / "checkpoint_envelope.json",
-            {
-                "checkpoint_id": checkpoint_id,
-                "manifest_id": checkpoint["artifact_manifest"]["manifest_id"],
-                "transfer_session_id": checkpoint["transfer_session"]["transfer_session_id"],
-                "retention_policy_id": checkpoint["retention_policy"]["policy_id"],
-                "lineage_id": checkpoint["artifact_lineage"]["lineage_id"],
-            },
-        )
+        self._write_checkpoint_sidecars(directory, checkpoint)
         persist_asset_contract(directory, state.assets)
         state.session.checkpoint_path = str(directory / "state.json")
         return {
@@ -205,7 +275,61 @@ class SftBackend:
         }
 
     def publish_export(self, session_id: str | None, payload: SftPublishExportPayload) -> JsonDict:
-        state = self.require_session(session_id)
+        session = self.runtime.require_session(session_id)
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            export = payload.export
+            directory = Path(loaded.config["artifact_root"]) / "exports" / export["artifact_id"]
+            directory.mkdir(parents=True, exist_ok=True)
+            torch_module = require_torch()
+            torch_module.save(
+                {
+                    "model_config": self._decoder_config_to_json(loaded.model_config),
+                    "state": self._cpu_state_dict(loaded.state),
+                    "precision": loaded.precision,
+                    "checkpoint_id": export["checkpoint_id"],
+                },
+                directory / "model.pt",
+            )
+            atomic_json_write(
+                directory / "export.json",
+                {
+                    "publication_id": export["publication_id"],
+                    "artifact_id": export["artifact_id"],
+                    "artifact_kind": export["artifact_kind"],
+                    "model_version_id": export["model_version_id"],
+                    "adapter_version_id": export.get("adapter_version_id"),
+                    "checkpoint_id": export["checkpoint_id"],
+                    "precision": loaded.precision,
+                    "model_format": "torch_state_dict",
+                },
+            )
+            persist_asset_contract(directory, loaded.assets)
+            atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
+            atomic_json_write(
+                directory / "model_config.json",
+                self._decoder_config_to_json(loaded.model_config),
+            )
+            publication_repo = export.get("publication_repo")
+            if publication_repo is not None:
+                atomic_json_write(directory / "publication_repo.json", publication_repo)
+                atomic_json_write(
+                    directory / "export_envelope.json",
+                    {
+                        "artifact_id": export["artifact_id"],
+                        "merged_export_version_id": export.get("merged_model_version_id")
+                        or export["artifact_id"],
+                        "repo_id": publication_repo["repo_id"],
+                        "revision": publication_repo["revision"],
+                    },
+                )
+            atomic_json_write(directory / "publication_assets.json", export["publication_assets"])
+            return {
+                "artifact_id": export["artifact_id"],
+                "publication_id": export["publication_id"],
+            }
+
+        state = self.require_legacy_session(session_id)
         export = payload.export
         directory = Path(state.config["artifact_root"]) / "exports" / export["artifact_id"]
         directory.mkdir(parents=True, exist_ok=True)
@@ -247,19 +371,338 @@ class SftBackend:
             "publication_id": export["publication_id"],
         }
 
-    def require_session(self, session_id: str | None) -> SftSessionState:
+    def require_legacy_session(self, session_id: str | None) -> SftSessionState:
         session = self.runtime.require_session(session_id)
         try:
             return self.runtime.sft_sessions[session.session_id]
         except KeyError as exc:
             raise ValueError(f"unknown sft session_id {session.session_id}") from exc
 
-    def load_dataset(self, state: SftSessionState, storage_uri: str) -> list[dict[str, str]]:
+    def load_legacy_dataset(
+        self, state: SftSessionState, storage_uri: str
+    ) -> list[dict[str, str]]:
         path = self.resolve_storage_path(storage_uri)
         if path not in state.dataset_cache:
             lines = path.read_text(encoding="utf-8").splitlines()
             state.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
         return state.dataset_cache[path]
+
+    def _start_decoder_only_session(
+        self,
+        session: WorkerSession,
+        assets: JsonDict,
+        config: JsonDict,
+        update_mode: str,
+    ) -> _LoadedDecoderOnlySftSession:
+        if update_mode != "full_weight":
+            raise ValueError(
+                "decoder-only pytorch sft currently supports full_weight update_mode only"
+            )
+        torch_module = require_torch()
+        requested_precision = str(config.get("precision") or "float32")
+        device, device_kind, precision, dtype = self._select_device_and_dtype(
+            torch_module, requested_precision
+        )
+        tokenizer = cast(JsonDict, assets["tokenizer"])
+        model_config_asset = cast(JsonDict, assets["model_config"])
+        policy_model_asset = cast(JsonDict, assets["policy_model"])
+        model_config = DecoderOnlyTransformerConfig.from_path(
+            self.resolve_storage_path(str(model_config_asset["path"]))
+        )
+        state_payload = cast(
+            JsonDict,
+            json.loads(
+                self.resolve_storage_path(str(policy_model_asset["path"])).read_text(
+                    encoding="utf-8"
+                )
+            ),
+        )
+        raw_state = cast(JsonDict, state_payload["state"])
+        state = self._tensor_state_dict(raw_state, torch_module, device, dtype)
+        model = DecoderOnlyTransformerLm.from_state(
+            torch_module=torch_module,
+            config=model_config,
+            state=state,
+        )
+        optimizer = torch_module.optim.AdamW(
+            list(state.values()),
+            lr=float(config["learning_rate"]),
+            weight_decay=float(config["weight_decay"]),
+        )
+        return _LoadedDecoderOnlySftSession(
+            session_id=session.session_id,
+            assets=assets,
+            config=config,
+            tokenizer=tokenizer,
+            token_to_id=self.kernel.build_token_to_id(tokenizer),
+            model_config=model_config,
+            state=state,
+            model=model,
+            optimizer=optimizer,
+            device=device,
+            device_kind=device_kind,
+            precision=precision,
+        )
+
+    def _load_decoder_dataset(
+        self, loaded: _LoadedDecoderOnlySftSession, storage_uri: str
+    ) -> list[dict[str, str]]:
+        path = self.resolve_storage_path(storage_uri)
+        if path not in loaded.dataset_cache:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            loaded.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
+        return loaded.dataset_cache[path]
+
+    def _accumulate_decoder_only_micro_batch(
+        self,
+        loaded: _LoadedDecoderOnlySftSession,
+        samples: list[dict[str, str]],
+    ) -> None:
+        torch_module = require_torch()
+        total_loss: Any | None = None
+        total_supervised_tokens = 0
+        for sample in samples:
+            packed = self._prepare_decoder_sample(loaded, sample)
+            if not packed["response_mask"]:
+                continue
+            input_ids = cast(list[int], packed["input_token_ids"])
+            labels = cast(list[int], packed["label_token_ids"])
+            response_mask = cast(list[bool], packed["response_mask"])
+            hidden = loaded.model.hidden_states(input_ids, loaded.device)
+            logits = hidden.matmul(loaded.model.lm_head_weight.transpose(0, 1))
+            if loaded.model.lm_head_bias is not None:
+                logits = logits + loaded.model.lm_head_bias
+            include_indices = [
+                index for index, include in enumerate(response_mask) if include
+            ]
+            if not include_indices:
+                continue
+            include_index_tensor = torch_module.tensor(
+                include_indices, dtype=torch_module.int64, device=loaded.device
+            )
+            selected_logits = logits.index_select(0, include_index_tensor)
+            selected_labels = torch_module.tensor(
+                [labels[index] for index in include_indices],
+                dtype=torch_module.int64,
+                device=loaded.device,
+            )
+            loss = torch_module.nn.functional.cross_entropy(
+                selected_logits,
+                selected_labels,
+                reduction="sum",
+            )
+            total_loss = loss if total_loss is None else total_loss + loss
+            total_supervised_tokens += len(include_indices)
+        if total_loss is None or total_supervised_tokens == 0:
+            return
+        (total_loss / total_supervised_tokens).backward()
+
+    def _finish_decoder_only_optimizer_step(
+        self, loaded: _LoadedDecoderOnlySftSession
+    ) -> None:
+        torch_module = require_torch()
+        next_step = loaded.scheduler_step + 1
+        learning_rate = self._scheduled_learning_rate(
+            float(loaded.config["learning_rate"]),
+            int(loaded.config["warmup_steps"]),
+            next_step,
+        )
+        for group in loaded.optimizer.param_groups:
+            group["lr"] = learning_rate
+        torch_module.nn.utils.clip_grad_norm_(
+            list(loaded.state.values()),
+            max_norm=float(loaded.config["max_grad_norm"]),
+        )
+        loaded.optimizer.step()
+        loaded.optimizer.zero_grad(set_to_none=True)
+        loaded.scheduler_step = next_step
+
+    def _write_decoder_only_checkpoint(
+        self, loaded: _LoadedDecoderOnlySftSession, directory: Path
+    ) -> None:
+        torch_module = require_torch()
+        torch_module.save(
+            {
+                "model_config": self._decoder_config_to_json(loaded.model_config),
+                "state": self._cpu_state_dict(loaded.state),
+                "optimizer": loaded.optimizer.state_dict(),
+                "scheduler_step": loaded.scheduler_step,
+                "precision": loaded.precision,
+            },
+            directory / "training_state.pt",
+        )
+        atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
+        atomic_json_write(
+            directory / "model_config.json",
+            self._decoder_config_to_json(loaded.model_config),
+        )
+
+    def _restore_decoder_only_checkpoint(
+        self, loaded: _LoadedDecoderOnlySftSession, checkpoint_path: Path
+    ) -> None:
+        torch_module = require_torch()
+        persisted = cast(
+            JsonDict,
+            torch_module.load(checkpoint_path, map_location=loaded.device, weights_only=False),
+        )
+        loaded.state = self._tensor_state_dict(
+            cast(JsonDict, persisted["state"]),
+            torch_module,
+            loaded.device,
+            self._precision_dtype(torch_module, loaded.precision, loaded.device_kind),
+        )
+        loaded.model = DecoderOnlyTransformerLm.from_state(
+            torch_module=torch_module,
+            config=loaded.model_config,
+            state=loaded.state,
+        )
+        loaded.optimizer = torch_module.optim.AdamW(
+            list(loaded.state.values()),
+            lr=float(loaded.config["learning_rate"]),
+            weight_decay=float(loaded.config["weight_decay"]),
+        )
+        loaded.optimizer.load_state_dict(persisted["optimizer"])
+        loaded.scheduler_step = int(persisted["scheduler_step"])
+
+    def _decoder_durable_state_size_bytes(
+        self, loaded: _LoadedDecoderOnlySftSession
+    ) -> int:
+        torch_module = require_torch()
+        buffer = io.BytesIO()
+        torch_module.save(
+            {
+                "state": self._cpu_state_dict(loaded.state),
+                "optimizer": loaded.optimizer.state_dict(),
+                "scheduler_step": loaded.scheduler_step,
+            },
+            buffer,
+        )
+        return int(buffer.tell())
+
+    def _prepare_decoder_sample(
+        self, loaded: _LoadedDecoderOnlySftSession, sample: dict[str, str]
+    ) -> JsonDict:
+        tokenizer = loaded.tokenizer
+        prompt_tokens = self.kernel.encode(
+            tokenizer,
+            loaded.token_to_id,
+            str(sample["prompt"]),
+        )
+        response_tokens = self.kernel.encode(
+            tokenizer,
+            loaded.token_to_id,
+            str(sample["response"]),
+        )
+        sequence = [int(tokenizer["bos_token_id"]), *prompt_tokens]
+        response_start = len(sequence)
+        sequence.extend(response_tokens)
+        sequence.append(int(tokenizer["eos_token_id"]))
+        if len(sequence) > loaded.model_config.max_sequence_length:
+            raise ValueError(
+                "sft sample exceeds decoder-only model_config max_sequence_length"
+            )
+        input_token_ids = sequence[:-1]
+        label_token_ids = sequence[1:]
+        response_mask = [
+            index + 1 >= response_start for index in range(len(input_token_ids))
+        ]
+        return {
+            "input_token_ids": input_token_ids,
+            "label_token_ids": label_token_ids,
+            "response_mask": response_mask,
+        }
+
+    @staticmethod
+    def _write_checkpoint_sidecars(directory: Path, checkpoint: JsonDict) -> None:
+        for name, content in [
+            ("checkpoint.json", checkpoint["record"]),
+            ("checkpoint_publication.json", checkpoint["publication"]),
+            ("resume_cursor.json", checkpoint["resume_cursor"]),
+            ("manifest.json", checkpoint["artifact_manifest"]),
+            ("tier_locations.json", checkpoint["tier_locations"]),
+            ("optimizer_shards.json", checkpoint["optimizer_state_shards"]),
+            ("transfer_session.json", checkpoint["transfer_session"]),
+            ("retention_policy.json", checkpoint["retention_policy"]),
+            ("artifact_lineage.json", checkpoint["artifact_lineage"]),
+        ]:
+            atomic_json_write(directory / name, content)
+        atomic_json_write(
+            directory / "checkpoint_envelope.json",
+            {
+                "checkpoint_id": checkpoint["record"]["checkpoint_id"],
+                "manifest_id": checkpoint["artifact_manifest"]["manifest_id"],
+                "transfer_session_id": checkpoint["transfer_session"]["transfer_session_id"],
+                "retention_policy_id": checkpoint["retention_policy"]["policy_id"],
+                "lineage_id": checkpoint["artifact_lineage"]["lineage_id"],
+            },
+        )
+
+    @staticmethod
+    def _is_decoder_only_assets(assets: JsonDict) -> bool:
+        return (
+            isinstance(assets.get("model_config"), dict)
+            and isinstance(assets.get("policy_model"), dict)
+        )
+
+    @staticmethod
+    def _tensor_state_dict(
+        raw_state: JsonDict,
+        torch_module: Any,
+        device: Any,
+        dtype: Any,
+    ) -> dict[str, Any]:
+        output: dict[str, Any] = {}
+        for name, value in raw_state.items():
+            tensor_value = torch_module.tensor(value, dtype=dtype, device=device)
+            if tensor_value.is_floating_point():
+                tensor_value.requires_grad_(True)
+            output[str(name)] = tensor_value
+        return output
+
+    @staticmethod
+    def _cpu_state_dict(state: dict[str, Any]) -> dict[str, Any]:
+        return {name: tensor.detach().cpu() for name, tensor in state.items()}
+
+    @staticmethod
+    def _decoder_config_to_json(config: DecoderOnlyTransformerConfig) -> JsonDict:
+        return {
+            "model_family": config.model_family,
+            "vocab_size": config.vocab_size,
+            "hidden_size": config.hidden_size,
+            "intermediate_size": config.intermediate_size,
+            "num_hidden_layers": config.num_hidden_layers,
+            "num_attention_heads": config.num_attention_heads,
+            "max_sequence_length": config.max_sequence_length,
+            "layer_norm_epsilon": config.layer_norm_epsilon,
+            "scoring_pooling": config.scoring_pooling,
+        }
+
+    @staticmethod
+    def _scheduled_learning_rate(
+        base_learning_rate: float, warmup_steps: int, step: int
+    ) -> float:
+        if warmup_steps <= 0:
+            return base_learning_rate
+        warmup_scale = min(step / warmup_steps, 1.0)
+        return base_learning_rate * warmup_scale
+
+    @staticmethod
+    def _select_device_and_dtype(
+        torch_module: Any, requested_precision: str
+    ) -> tuple[Any, str, str, Any]:
+        device = torch_module.device("cpu")
+        return (
+            device,
+            "cpu",
+            "float32",
+            SftBackend._precision_dtype(torch_module, "float32", "cpu"),
+        )
+
+    @staticmethod
+    def _precision_dtype(torch_module: Any, precision: str, device_kind: str) -> Any:
+        if precision == "bf16" and device_kind != "cpu":
+            return torch_module.bfloat16
+        return torch_module.float32
 
     @staticmethod
     def resolve_storage_path(storage_uri: str) -> Path:

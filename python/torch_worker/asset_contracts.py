@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import cast
 
@@ -17,7 +18,6 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
     job = _require_json_dict(identity, "job")
     update_mode = _require_string(identity, "update_mode")
     tokenizer = _require_json_dict(normalized, "tokenizer")
-    model = _require_json_dict(normalized, "model")
     precision = _normalize_precision(_require_string(config, "precision"))
     artifact_root = _artifact_root(config)
 
@@ -32,6 +32,21 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
     _validate_special_token(tokenizer, "bos_token_id", len(token_list))
     _validate_special_token(tokenizer, "eos_token_id", len(token_list))
     _validate_special_token(tokenizer, "unk_token_id", len(token_list))
+
+    if isinstance(normalized.get("model_config"), dict) and isinstance(
+        normalized.get("policy_model"), dict
+    ):
+        return _normalize_decoder_only_sft_assets(
+            normalized=normalized,
+            job=job,
+            update_mode=update_mode,
+            tokenizer=tokenizer,
+            token_list=token_list,
+            precision=precision,
+            artifact_root=artifact_root,
+        )
+
+    model = _require_json_dict(normalized, "model")
 
     if _require_string(model, "model_version_id") != _require_string(job, "model_version_id"):
         raise ValueError("sft model asset does not match job model_version_id")
@@ -75,7 +90,7 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
         format_name="json",
         shape={"vocab_size": len(token_list)},
         payload=tokenizer,
-        storage_uri=f"file://{artifact_root / 'exports' / 'tokenizer.json'}",
+        storage_uri="inline://tokenizer",
     )
     model_contract = _component_contract(
         logical_name="model",
@@ -120,6 +135,112 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
             "max_sequence_length": sequence_length,
             "artifact_root": str(artifact_root),
             "update_mode": update_mode,
+        },
+        assets=manifest_assets,
+    )
+    normalized["inventory"] = {
+        "validated": True,
+        "manifest_identity": normalized["manifest"]["revision_identity"],
+        "assets": manifest_assets,
+    }
+    return normalized
+
+
+def _normalize_decoder_only_sft_assets(
+    *,
+    normalized: JsonDict,
+    job: JsonDict,
+    update_mode: str,
+    tokenizer: JsonDict,
+    token_list: list[str],
+    precision: str,
+    artifact_root: Path,
+) -> JsonDict:
+    model_config = _require_json_dict(normalized, "model_config")
+    policy_model = _require_json_dict(normalized, "policy_model")
+    if update_mode != "full_weight":
+        raise ValueError("decoder-only sft assets require update_mode full_weight")
+
+    model_config_path = _require_existing_file(model_config, "path")
+    policy_model_path = _require_existing_file(policy_model, "path")
+    model_config_payload = _load_json_object(model_config_path, "sft model_config")
+    if _require_string(model_config_payload, "model_family") != "decoder_only_transformer_v1":
+        raise ValueError("sft model_config model_family must be decoder_only_transformer_v1")
+    max_sequence_length = _require_positive_int(model_config_payload, "max_sequence_length")
+    vocab_size = _require_positive_int(model_config_payload, "vocab_size")
+    if vocab_size != len(token_list):
+        raise ValueError("sft model_config vocab size must equal tokenizer vocab size")
+
+    policy_model_payload = _load_json_object(policy_model_path, "sft policy_model")
+    state = _require_json_dict(policy_model_payload, "state")
+    if not state:
+        raise ValueError("sft policy_model state must be a non-empty object")
+
+    job_model_version_id = _require_string(job, "model_version_id")
+    policy_model_version_id = _require_optional_string(policy_model, "model_version_id")
+    if policy_model_version_id is not None and policy_model_version_id != job_model_version_id:
+        raise ValueError("sft policy_model asset does not match job model_version_id")
+
+    tokenizer_revision = _require_optional_string(model_config, "tokenizer_revision") or sha256_json(
+        tokenizer
+    )
+    tokenizer_contract = _component_contract(
+        logical_name="tokenizer",
+        asset_kind="tokenizer",
+        revision_identity=tokenizer_revision,
+        format_name="json",
+        shape={"vocab_size": len(token_list)},
+        payload=tokenizer,
+        storage_uri=f"file://{artifact_root / 'exports' / 'tokenizer.json'}",
+    )
+    model_config_contract = _component_contract(
+        logical_name="model_config",
+        asset_kind="model_config",
+        revision_identity=_require_optional_string(model_config, "revision_identity")
+        or sha256_hex(model_config_path),
+        format_name="json",
+        shape={
+            "model_family": _require_string(model_config_payload, "model_family"),
+            "vocab_size": vocab_size,
+            "hidden_size": _require_positive_int(model_config_payload, "hidden_size"),
+            "num_hidden_layers": _require_positive_int(model_config_payload, "num_hidden_layers"),
+            "num_attention_heads": _require_positive_int(
+                model_config_payload, "num_attention_heads"
+            ),
+            "max_sequence_length": max_sequence_length,
+        },
+        payload=model_config_payload,
+        storage_uri=f"file://{model_config_path}",
+    )
+    policy_model_contract = _component_contract(
+        logical_name="policy_model",
+        asset_kind="policy_model",
+        revision_identity=_require_optional_string(policy_model, "revision_identity")
+        or sha256_hex(policy_model_path),
+        format_name="json",
+        shape={
+            "state_tensors": len(state),
+            "max_sequence_length": max_sequence_length,
+        },
+        payload=policy_model,
+        storage_uri=f"file://{policy_model_path}",
+    )
+    manifest_assets: JsonDict = {
+        "tokenizer": tokenizer_contract,
+        "model_config": model_config_contract,
+        "policy_model": policy_model_contract,
+    }
+    normalized["manifest"] = _manifest_contract(
+        runtime_family="sft",
+        model_version_id=job_model_version_id,
+        adapter_version_id=None,
+        execution={
+            "backend": "pytorch",
+            "precision": precision,
+            "max_sequence_length": max_sequence_length,
+            "artifact_root": str(artifact_root),
+            "update_mode": update_mode,
+            "model_family": "decoder_only_transformer_v1",
         },
         assets=manifest_assets,
     )
@@ -294,6 +415,21 @@ def _artifact_root(config: JsonDict) -> Path:
     return Path(_require_string(config, "artifact_root"))
 
 
+def _require_existing_file(payload: JsonDict, key: str) -> Path:
+    raw_value = _require_string(payload, key)
+    path = Path(raw_value.removeprefix("file://")) if raw_value.startswith("file://") else Path(raw_value)
+    if not path.exists() or not path.is_file():
+        raise ValueError(f"{key} must reference an existing file")
+    return path
+
+
+def _load_json_object(path: Path, label: str) -> JsonDict:
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return cast(JsonDict, loaded)
+
+
 def _normalize_precision(precision: str) -> str:
     normalized = precision.strip().lower()
     if normalized not in _PRECISIONS:
@@ -377,3 +513,9 @@ def _require_positive_float(payload: JsonDict, key: str) -> float:
     if result <= 0.0:
         raise ValueError(f"{key} must be positive")
     return result
+
+
+def sha256_hex(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
