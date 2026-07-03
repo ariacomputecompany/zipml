@@ -23,15 +23,6 @@
 - Implement off-policy correction from captured rollout and reference logprobs rather than proxy-only approximations.
 - Ensure RL checkpoints persist optimizer state, curriculum position, replay admission position, publication state, and recovery state needed for deterministic resume.
 
-## Rust Control Plane And Scheduling
-
-- Keep the high-hyperparallel control plane in Rust for scheduling, worker supervision, queueing, transport, persistence, placement, batching policy, checkpoint orchestration, and rollout-to-learner overlap.
-- Implement backend-aware placement and admission for heterogeneous fleets so CUDA, ROCm, MPS, and CPU nodes are assigned intentionally by capability and workload type.
-- Implement bounded rollout-to-learner queues, learner-drain backpressure, queue-health metrics, and starvation detection.
-- Implement native placement constraints for learner, actor, reward, verifier, and environment roles across colocated and disaggregated layouts.
-- Implement durable host-local runtime state under `~/.zipml` for worker identity, session recovery, queue state, checkpoint lineage, and restart-safe restoration.
-- Implement crash recovery and restart-safe session restoration across worker and host boundaries.
-
 ## Agent Environment Runtime
 
 - Build first-class environment primitives for filesystem, shell, git, patching, testing, structured tool calls, and strict JSON tasks as native training and rollout environments.
