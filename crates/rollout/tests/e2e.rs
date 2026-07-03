@@ -8,9 +8,9 @@ use rollout::{
     ActorAssignment, ActorRuntime, ActorRuntimeConfig, BatchExecutionPolicy,
     DistributedRolloutCoordinator, ExecutionControl, ExecutionDisposition, FailoverAssignment,
     ParityProbeClient, PytorchRolloutAssets, PytorchRolloutBackend, PytorchRolloutConfig,
-    RewardModelClient, RewardResult, RolloutAssetFileSpec, RolloutAssetManifest, RolloutError,
-    RolloutGenerationBackend, RolloutRuntimeIdentity, RolloutRuntimeSecurity,
-    TrainerWorkerControlPlane, VerifierClient, VerifierResult,
+    RewardModelClient, RewardResult, RolloutError, RolloutGenerationBackend,
+    RolloutRuntimeIdentity, RolloutRuntimeSecurity, TrainerWorkerControlPlane, VerifierClient,
+    VerifierResult,
 };
 use shared::{
     ActorMode, ArtifactAccessPolicyRecord, CheckpointFallbackPlan, CheckpointFallbackReason,
@@ -2018,7 +2018,7 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     fs::create_dir_all(&requests_dir).expect("requests dir");
     fs::create_dir_all(&responses_dir).expect("responses dir");
     fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
-    let manifest = rollout_asset_manifest(&root, "manifest-rollout-live");
+    let assets = rollout_assets(&root, "manifest-rollout-live");
 
     let runtime_generation = "runtime-gen-rollout-live-test";
     let mut child = spawn_rollout_worker(
@@ -2031,10 +2031,7 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     );
 
     let backend = PytorchRolloutBackend::new(
-        PytorchRolloutAssets {
-            framework: "pytorch_test_fixture".to_string(),
-            manifest: Some(manifest),
-        },
+        assets,
         PytorchRolloutConfig {
             artifact_root: root.clone(),
         },
@@ -2065,7 +2062,14 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .iter()
         .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
 
-    let shard = rollout_shard("actor-live", 4, 17);
+    let mut shard = rollout_shard("actor-live", 4, 17);
+    for (index, prompt) in shard.prompts.iter_mut().enumerate() {
+        prompt.prompt_text = if index % 2 == 0 {
+            "hello world".to_string()
+        } else {
+            "unsafe sample".to_string()
+        };
+    }
     let outcome = actor
         .execute_shard(
             &shard,
@@ -2085,9 +2089,7 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     assert_eq!(outcome.recovery_point.completed_samples.len(), 4);
     assert!(outcome.telemetry.actor_compute_ms > 0);
     for sample in &outcome.recovery_point.completed_samples {
-        assert!(sample
-            .completion_text
-            .contains("pytorch-rollout-test-fixture"));
+        assert!(!sample.completion_text.is_empty());
         assert!(sample.reward.is_some());
         assert!(sample.verifier.is_some());
     }
@@ -2122,7 +2124,7 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .any(|region| region.region == RolloutMemoryRegion::Weights && region.resident));
 
     let live_weights = root.join("weights-live.safetensors");
-    write_rollout_asset(&live_weights, "manifest-rollout-live");
+    let live_hash = write_rollout_asset(&live_weights, "manifest-rollout-live", "refit");
     let mut refit_request = refit_request(RolloutWeightRefitMethod::FromDisk, 17, "live");
     refit_request.policy.update_group_backend = Some("pytorch_rollout".to_string());
     if let shared::RolloutWeightRefitSource::FromDisk {
@@ -2131,7 +2133,7 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
     } = &mut refit_request.source
     {
         *storage_uri = format!("file://{}", live_weights.display());
-        *content_hash = "hash-live".to_string();
+        *content_hash = live_hash;
     }
     let refit = actor
         .apply_weight_refit(&shard, &refit_request, 14)
@@ -2154,9 +2156,14 @@ fn pytorch_rollout_backend_rejects_missing_asset_manifest_file() {
     fs::create_dir_all(&requests_dir).expect("requests dir");
     fs::create_dir_all(&responses_dir).expect("responses dir");
     fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
-    let mut manifest = rollout_asset_manifest(&root, "manifest-rollout-missing");
+    let mut assets = rollout_assets(&root, "manifest-rollout-missing");
     fs::remove_file(root.join("policy-model.safetensors")).expect("remove policy asset");
-    manifest.policy_model.path = "policy-model.safetensors".to_string();
+    assets
+        .manifest
+        .as_mut()
+        .expect("manifest")
+        .policy_model
+        .path = "policy-model.safetensors".to_string();
 
     let runtime_generation = "runtime-gen-rollout-missing-asset";
     let mut child = spawn_rollout_worker(
@@ -2169,10 +2176,7 @@ fn pytorch_rollout_backend_rejects_missing_asset_manifest_file() {
     );
 
     let mut backend = PytorchRolloutBackend::new(
-        PytorchRolloutAssets {
-            framework: "pytorch_test_fixture".to_string(),
-            manifest: Some(manifest),
-        },
+        assets,
         PytorchRolloutConfig {
             artifact_root: root.clone(),
         },
@@ -2213,8 +2217,8 @@ fn pytorch_rollout_backend_fails_logprob_capture_without_reference_asset() {
     fs::create_dir_all(&requests_dir).expect("requests dir");
     fs::create_dir_all(&responses_dir).expect("responses dir");
     fs::create_dir_all(&checkpoints_dir).expect("checkpoints dir");
-    let mut manifest = rollout_asset_manifest(&root, "manifest-rollout-reference");
-    manifest.reference_model = None;
+    let mut assets = rollout_assets(&root, "manifest-rollout-reference");
+    assets.manifest.as_mut().expect("manifest").reference_model = None;
 
     let runtime_generation = "runtime-gen-rollout-reference";
     let mut child = spawn_rollout_worker(
@@ -2227,10 +2231,7 @@ fn pytorch_rollout_backend_fails_logprob_capture_without_reference_asset() {
     );
 
     let mut backend = PytorchRolloutBackend::new(
-        PytorchRolloutAssets {
-            framework: "pytorch_test_fixture".to_string(),
-            manifest: Some(manifest),
-        },
+        assets,
         PytorchRolloutConfig {
             artifact_root: root.clone(),
         },
@@ -2254,7 +2255,11 @@ fn pytorch_rollout_backend_fails_logprob_capture_without_reference_asset() {
             },
         )
         .expect("session start");
-    backend.activate_policy(&binding, &publication(17), &RolloutRoutingProvenance::default());
+    backend.activate_policy(
+        &binding,
+        &publication(17),
+        &RolloutRoutingProvenance::default(),
+    );
     let shard = rollout_shard("actor-live", 1, 17);
 
     let error = backend
@@ -2286,47 +2291,64 @@ fn artifact_root(scope: &str) -> PathBuf {
     ))
 }
 
-fn write_rollout_asset(path: &Path, revision_identity: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("asset parent dir");
-    }
-    fs::write(
-        path,
-        format!("revision_identity={revision_identity}\nasset={}\n", path.display()),
-    )
-    .expect("write rollout asset");
+fn rollout_assets(root: &Path, revision_identity: &str) -> PytorchRolloutAssets {
+    fs::create_dir_all(root).expect("asset root");
+    let manifest_json = root.join("rollout-assets.json");
+    let status = Command::new(test_python_bin())
+        .arg("-m")
+        .arg("python.tests.rollout_assets")
+        .arg("--root")
+        .arg(root)
+        .arg("--revision")
+        .arg(revision_identity)
+        .arg("--manifest-json")
+        .arg(&manifest_json)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .status()
+        .expect("run rollout asset builder");
+    assert!(status.success(), "rollout asset builder should succeed");
+    let payload = fs::read_to_string(&manifest_json).expect("read rollout asset manifest json");
+    serde_json::from_str(&payload).expect("deserialize rollout assets")
 }
 
-fn rollout_asset_manifest(root: &Path, revision_identity: &str) -> RolloutAssetManifest {
-    write_rollout_asset(&root.join("tokenizer.json"), revision_identity);
-    write_rollout_asset(&root.join("policy-model.safetensors"), revision_identity);
-    write_rollout_asset(&root.join("reference-model.safetensors"), revision_identity);
-    write_rollout_asset(&root.join("reward-model.safetensors"), revision_identity);
-    write_rollout_asset(&root.join("verifier-model.safetensors"), revision_identity);
-    RolloutAssetManifest {
-        revision_identity: revision_identity.to_string(),
-        tokenizer: RolloutAssetFileSpec {
-            path: "tokenizer.json".to_string(),
-            revision_identity: revision_identity.to_string(),
-        },
-        policy_model: RolloutAssetFileSpec {
-            path: "policy-model.safetensors".to_string(),
-            revision_identity: revision_identity.to_string(),
-        },
-        adapter: None,
-        reference_model: Some(RolloutAssetFileSpec {
-            path: "reference-model.safetensors".to_string(),
-            revision_identity: revision_identity.to_string(),
-        }),
-        reward_model: Some(RolloutAssetFileSpec {
-            path: "reward-model.safetensors".to_string(),
-            revision_identity: revision_identity.to_string(),
-        }),
-        verifier_model: Some(RolloutAssetFileSpec {
-            path: "verifier-model.safetensors".to_string(),
-            revision_identity: revision_identity.to_string(),
-        }),
-    }
+fn write_rollout_asset(path: &Path, revision_identity: &str, policy_variant: &str) -> String {
+    let source_root = path
+        .parent()
+        .expect("refit asset parent")
+        .join("refit-builder");
+    let manifest_json = source_root.join("rollout-assets.json");
+    fs::create_dir_all(&source_root).expect("refit builder dir");
+    let status = Command::new(test_python_bin())
+        .arg("-m")
+        .arg("python.tests.rollout_assets")
+        .arg("--root")
+        .arg(&source_root)
+        .arg("--revision")
+        .arg(revision_identity)
+        .arg("--policy-variant")
+        .arg(policy_variant)
+        .arg("--omit-reference")
+        .arg("--omit-reward")
+        .arg("--omit-verifier")
+        .arg("--manifest-json")
+        .arg(&manifest_json)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .status()
+        .expect("run refit asset builder");
+    assert!(status.success(), "refit asset builder should succeed");
+    let built_policy = source_root.join("policy-model.safetensors");
+    fs::copy(&built_policy, path).expect("copy refit policy asset");
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("compute sha256");
+    assert!(output.status.success(), "sha256sum should succeed");
+    String::from_utf8(output.stdout)
+        .expect("sha256 output utf8")
+        .split_whitespace()
+        .next()
+        .expect("sha256 digest token")
+        .to_string()
 }
 
 fn spawn_rollout_worker(
@@ -2339,16 +2361,18 @@ fn spawn_rollout_worker(
 ) -> std::process::Child {
     let worker_log = fs::File::create(root.join("torch-worker.log")).expect("log");
     let worker_err = worker_log.try_clone().expect("log clone");
-    let python_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../python")
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let python_root = repo_root
+        .join("python")
         .canonicalize()
         .expect("python root");
-    Command::new("python3")
+    let python_bin = test_python_bin();
+    Command::new(&python_bin)
         .arg("-m")
         .arg("torch_worker")
         .arg("--poll-interval-ms")
         .arg("20")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .current_dir(&repo_root)
         .env("PYTHONPATH", &python_root)
         .env("ZIPML_HOME", root)
         .env("ZIPML_NODE_ID", "node-test")
@@ -2361,9 +2385,15 @@ fn spawn_rollout_worker(
         .env("ZIPML_WORKER_CONTROL_DIR", control_dir)
         .env("ZIPML_WORKER_REQUESTS_DIR", requests_dir)
         .env("ZIPML_WORKER_RESPONSES_DIR", responses_dir)
-        .env("ZIPML_WORKER_HEARTBEAT_PATH", control_dir.join("heartbeat.json"))
+        .env(
+            "ZIPML_WORKER_HEARTBEAT_PATH",
+            control_dir.join("heartbeat.json"),
+        )
         .env("ZIPML_WORKER_HEALTH_PATH", control_dir.join("health.json"))
-        .env("ZIPML_WORKER_METRICS_PATH", control_dir.join("metrics.json"))
+        .env(
+            "ZIPML_WORKER_METRICS_PATH",
+            control_dir.join("metrics.json"),
+        )
         .env(
             "ZIPML_WORKER_TERMINAL_STATE_PATH",
             control_dir.join("terminal-state.json"),
@@ -2374,4 +2404,21 @@ fn spawn_rollout_worker(
         .stderr(Stdio::from(worker_err))
         .spawn()
         .expect("spawn torch worker")
+}
+
+fn test_python_bin() -> PathBuf {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    env::var("ZIPML_PYTHON_BIN")
+        .map(PathBuf::from)
+        .ok()
+        .filter(|path| path.exists())
+        .or_else(|| {
+            [
+                repo_root.join(".venv/bin/python"),
+                repo_root.join(".venv-cpu-3/bin/python"),
+            ]
+            .into_iter()
+            .find(|path| path.exists())
+        })
+        .unwrap_or_else(|| PathBuf::from("python3"))
 }

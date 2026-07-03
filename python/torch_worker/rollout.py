@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
-from .common import torch_is_available
+from .common import require_torch, torch_is_available
 from .models import (
     JsonDict,
     RolloutActivatePolicyPayload,
@@ -22,6 +25,19 @@ from .torch_ops import cuda_available, torch_version
 
 if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
+
+
+def _coerce_bool(payload: JsonDict, key: str, default: bool) -> bool:
+    value = payload.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    return default
 
 
 def _coerce_int(payload: JsonDict, key: str, default: int) -> int:
@@ -52,25 +68,337 @@ def _require_json_dict(payload: JsonDict, key: str) -> JsonDict:
     return cast(JsonDict, value)
 
 
+def _require_tokenizers_module() -> Any:
+    try:
+        import tokenizers  # type: ignore
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "tokenizers is required for pytorch rollout worker execution"
+        ) from exc
+    return tokenizers
+
+
+def _require_safetensors_module() -> Any:
+    try:
+        import safetensors  # type: ignore
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "safetensors is required for pytorch rollout worker execution"
+        ) from exc
+    return safetensors
+
+
+def _shape_list(tensor: Any) -> list[int]:
+    return [int(dimension) for dimension in tensor.shape]
+
+
+def _tensor_bytes(tensor: Any) -> int:
+    return int(tensor.element_size() * tensor.numel())
+
+
+def _metadata_int(metadata: dict[str, str], key: str) -> int:
+    try:
+        return int(metadata[key])
+    except KeyError as exc:
+        raise ValueError(f"rollout safetensors metadata missing {key}") from exc
+    except ValueError as exc:
+        raise ValueError(f"rollout safetensors metadata {key} must be an integer") from exc
+
+
+def _metadata_string(metadata: dict[str, str], key: str) -> str:
+    value = metadata.get(key, "").strip()
+    if not value:
+        raise ValueError(f"rollout safetensors metadata missing {key}")
+    return value
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(slots=True)
+class _ResolvedAsset:
+    name: str
+    path: Path
+    revision_identity: str
+    content_hash: str
+    metadata: JsonDict
+    tensor_shapes: JsonDict
+
+    def inventory_entry(self) -> JsonDict:
+        return {
+            "path": str(self.path),
+            "revision_identity": self.revision_identity,
+            "content_hash": self.content_hash,
+            "metadata": dict(self.metadata),
+            "tensor_shapes": dict(self.tensor_shapes),
+        }
+
+
+@dataclass(slots=True)
+class _TokenizerHandle:
+    tokenizer: Any
+    bos_token_id: int
+    eos_token_id: int
+    pad_token_id: int
+    unk_token_id: int
+
+    @property
+    def vocab_size(self) -> int:
+        return int(self.tokenizer.get_vocab_size())
+
+    def encode_prompt(self, prompt_text: str) -> list[int]:
+        encoding = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        ids = [int(token_id) for token_id in encoding.ids]
+        return [self.bos_token_id, *ids]
+
+    def decode_completion(self, token_ids: list[int]) -> str:
+        filtered = [
+            token_id
+            for token_id in token_ids
+            if token_id not in {self.bos_token_id, self.eos_token_id, self.pad_token_id}
+        ]
+        return str(self.tokenizer.decode(filtered, skip_special_tokens=True))
+
+
+@dataclass(slots=True)
+class _LiveModelConfig:
+    asset_kind: str
+    vocab_size: int
+    hidden_size: int
+    max_sequence_length: int
+    revision_identity: str
+
+
+class _BigramLanguageModel:
+    def __init__(
+        self,
+        *,
+        torch_module: Any,
+        embedding_weight: Any,
+        lm_head_weight: Any,
+        lm_head_bias: Any,
+    ) -> None:
+        self.torch = torch_module
+        self.embedding_weight = embedding_weight
+        self.lm_head_weight = lm_head_weight
+        self.lm_head_bias = lm_head_bias
+
+    @classmethod
+    def from_state(
+        cls,
+        *,
+        torch_module: Any,
+        state: dict[str, Any],
+    ) -> _BigramLanguageModel:
+        required = {
+            "embedding.weight",
+            "lm_head.weight",
+            "lm_head.bias",
+        }
+        missing = sorted(required - set(state))
+        if missing:
+            raise ValueError(f"rollout model state missing tensors: {', '.join(missing)}")
+        return cls(
+            torch_module=torch_module,
+            embedding_weight=state["embedding.weight"],
+            lm_head_weight=state["lm_head.weight"],
+            lm_head_bias=state["lm_head.bias"],
+        )
+
+    def parameter_bytes(self) -> int:
+        return sum(
+            _tensor_bytes(tensor)
+            for tensor in (
+                self.embedding_weight,
+                self.lm_head_weight,
+                self.lm_head_bias,
+            )
+        )
+
+    def next_logits(self, token_ids: list[int], device: Any) -> Any:
+        last_token_id = token_ids[-1]
+        token_tensor = self.torch.tensor([last_token_id], dtype=self.torch.int64, device=device)
+        embedded = self.embedding_weight.index_select(0, token_tensor)
+        logits = embedded.matmul(self.lm_head_weight.transpose(0, 1)) + self.lm_head_bias
+        return logits.squeeze(0)
+
+
+class _SequenceScorerModel:
+    def __init__(
+        self,
+        *,
+        torch_module: Any,
+        embedding_weight: Any,
+        head_weight: Any,
+        head_bias: Any,
+        asset_kind: str,
+    ) -> None:
+        self.torch = torch_module
+        self.embedding_weight = embedding_weight
+        self.head_weight = head_weight
+        self.head_bias = head_bias
+        self.asset_kind = asset_kind
+
+    @classmethod
+    def from_state(
+        cls,
+        *,
+        torch_module: Any,
+        state: dict[str, Any],
+        asset_kind: str,
+    ) -> _SequenceScorerModel:
+        if asset_kind == "reward_model":
+            head_prefix = "reward_head"
+        elif asset_kind == "verifier_model":
+            head_prefix = "verifier_head"
+        else:
+            raise ValueError(f"unsupported scorer asset kind {asset_kind}")
+        required = {
+            "embedding.weight",
+            f"{head_prefix}.weight",
+            f"{head_prefix}.bias",
+        }
+        missing = sorted(required - set(state))
+        if missing:
+            raise ValueError(f"rollout model state missing tensors: {', '.join(missing)}")
+        return cls(
+            torch_module=torch_module,
+            embedding_weight=state["embedding.weight"],
+            head_weight=state[f"{head_prefix}.weight"],
+            head_bias=state[f"{head_prefix}.bias"],
+            asset_kind=asset_kind,
+        )
+
+    def parameter_bytes(self) -> int:
+        return sum(
+            _tensor_bytes(tensor)
+            for tensor in (
+                self.embedding_weight,
+                self.head_weight,
+                self.head_bias,
+            )
+        )
+
+    def score_sequence(self, token_ids: list[int], device: Any) -> float:
+        token_tensor = self.torch.tensor(token_ids, dtype=self.torch.int64, device=device)
+        embedded = self.embedding_weight.index_select(0, token_tensor)
+        pooled = embedded.mean(dim=0)
+        score = pooled.matmul(self.head_weight.transpose(0, 1)) + self.head_bias
+        return float(score.reshape(-1)[0].item())
+
+
+@dataclass(slots=True)
+class _GenerationRecord:
+    completion_token_ids: list[int]
+    completion_text: str
+    policy_logprob_micros: int
+    reference_logprob_micros: int | None
+
+    def to_json(self) -> JsonDict:
+        return {
+            "completion_token_ids": list(self.completion_token_ids),
+            "completion_text": self.completion_text,
+            "policy_logprob_micros": self.policy_logprob_micros,
+            "reference_logprob_micros": self.reference_logprob_micros,
+        }
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> _GenerationRecord:
+        return cls(
+            completion_token_ids=[
+                int(token_id) for token_id in cast(list[object], payload["completion_token_ids"])
+            ],
+            completion_text=str(payload["completion_text"]),
+            policy_logprob_micros=int(payload["policy_logprob_micros"]),
+            reference_logprob_micros=(
+                None
+                if payload.get("reference_logprob_micros") is None
+                else int(payload["reference_logprob_micros"])
+            ),
+        )
+
+
+@dataclass(slots=True)
+class _LoadedRolloutSession:
+    session_id: str
+    tokenizer: _TokenizerHandle
+    device: Any
+    device_kind: str
+    device_name: str
+    dtype: Any
+    precision: str
+    max_sequence_length: int
+    policy_asset: _ResolvedAsset
+    reference_asset: _ResolvedAsset | None
+    reward_asset: _ResolvedAsset | None
+    verifier_asset: _ResolvedAsset | None
+    adapter_asset: _ResolvedAsset | None
+    policy_model: _BigramLanguageModel
+    reference_model: _BigramLanguageModel | None
+    reward_model: _SequenceScorerModel | None
+    verifier_model: _SequenceScorerModel | None
+    asset_root: Path
+    allow_cpu_fallback: bool
+    latest_generations: dict[str, _GenerationRecord] = field(default_factory=dict)
+    routing_cache_tensors: list[Any] = field(default_factory=list)
+    activation_tensors: list[Any] = field(default_factory=list)
+    kv_cache_tensors: list[Any] = field(default_factory=list)
+
+    def weights_bytes(self) -> int:
+        total = self.policy_model.parameter_bytes()
+        if self.reference_model is not None:
+            total += self.reference_model.parameter_bytes()
+        if self.reward_model is not None:
+            total += self.reward_model.parameter_bytes()
+        if self.verifier_model is not None:
+            total += self.verifier_model.parameter_bytes()
+        return total
+
+    def kv_cache_bytes(self) -> int:
+        return sum(_tensor_bytes(tensor) for tensor in self.kv_cache_tensors)
+
+    def activations_bytes(self) -> int:
+        return sum(_tensor_bytes(tensor) for tensor in self.activation_tensors)
+
+    def routing_cache_bytes(self) -> int:
+        return sum(_tensor_bytes(tensor) for tensor in self.routing_cache_tensors)
+
+    def clear_transient_tensors(self) -> None:
+        self.activation_tensors.clear()
+        self.kv_cache_tensors.clear()
+        self.routing_cache_tensors.clear()
+
+
 class RolloutBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
+        self.loaded_sessions: dict[str, _LoadedRolloutSession] = {}
 
     @staticmethod
     def _framework_name(assets: JsonDict) -> str:
         return str(assets.get("framework", "pytorch")).strip().lower()
 
     @staticmethod
-    def _set_region_resident(
-        state: RolloutSessionState, region: str, resident: bool
+    def _set_region_state(
+        state: RolloutSessionState,
+        region: str,
+        *,
+        resident: bool,
+        bytes_reserved: int | None,
     ) -> None:
         region_state = dict(state.memory_regions.get(region) or {})
         region_state["resident"] = resident
-        region_state.setdefault("bytes_reserved", None)
+        region_state["bytes_reserved"] = bytes_reserved
         state.memory_regions[region] = region_state
 
     def inspect_runtime(self, session_id: str | None) -> JsonDict:
         state = self.require_session(session_id)
+        self._sync_runtime_state(state)
         return {
             "binding": dict(state.binding),
             "lifecycle_state": state.lifecycle_state,
@@ -121,22 +449,77 @@ class RolloutBackend:
         return asset_root / candidate
 
     @staticmethod
-    def _read_asset_revision_identity(path: Path) -> str | None:
+    def _decode_asset_revision_identity(path: Path) -> str | None:
+        if path.suffix == ".safetensors":
+            safetensors = _require_safetensors_module()
+            with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
+                metadata = dict(handle.metadata() or {})
+            value = metadata.get("revision_identity")
+            return None if value is None else str(value).strip() or None
+        if path.suffix == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                for key in ("zipml_revision_identity", "revision_identity"):
+                    value = payload.get(key)
+                    if value is not None and str(value).strip():
+                        return str(value).strip()
+            sidecar = path.with_suffix(f"{path.suffix}.revision")
+            if sidecar.exists():
+                value = sidecar.read_text(encoding="utf-8").strip()
+                return value or None
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.startswith("revision_identity="):
                     value = line.partition("=")[2].strip()
                     return value or None
         except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"asset {path} is not UTF-8 readable for rollout fixture validation"
-            ) from exc
+            raise ValueError(f"asset {path} is not readable for rollout validation") from exc
         return None
+
+    @classmethod
+    def _read_asset_metadata(
+        cls, asset_name: str, path: Path, revision_identity: str
+    ) -> _ResolvedAsset:
+        content_hash = _sha256(path)
+        if path.suffix == ".safetensors":
+            torch_module = require_torch()
+            safetensors = _require_safetensors_module()
+            with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
+                metadata = dict(handle.metadata() or {})
+                tensor_shapes: JsonDict = {
+                    key: _shape_list(handle.get_tensor(key)) for key in handle.keys()
+                }
+            metadata.setdefault("asset_name", asset_name)
+            metadata.setdefault("framework", "pt")
+            metadata.setdefault("observed_device", "cpu")
+            if metadata.get("revision_identity", "").strip() != revision_identity:
+                raise ValueError(
+                    "rollout asset "
+                    f"{asset_name} revision mismatch: expected {revision_identity}, "
+                    f"found {metadata.get('revision_identity') or 'missing'}"
+                )
+            _ = torch_module
+            return _ResolvedAsset(
+                name=asset_name,
+                path=path,
+                revision_identity=revision_identity,
+                content_hash=content_hash,
+                metadata=cast(JsonDict, metadata),
+                tensor_shapes=tensor_shapes,
+            )
+        return _ResolvedAsset(
+            name=asset_name,
+            path=path,
+            revision_identity=revision_identity,
+            content_hash=content_hash,
+            metadata={},
+            tensor_shapes={},
+        )
 
     @classmethod
     def _resolve_asset_spec(
         cls, asset_root: Path, asset_name: str, spec: JsonDict
-    ) -> JsonDict:
+    ) -> _ResolvedAsset:
         location = _optional_string(spec, "path")
         if location is None:
             raise ValueError(f"rollout asset spec {asset_name} is missing path")
@@ -148,17 +531,14 @@ class RolloutBackend:
         path = cls._resolve_asset_path(asset_root, location)
         if not path.exists():
             raise ValueError(f"rollout asset {asset_name} missing at {path}")
-        observed_revision_identity = cls._read_asset_revision_identity(path)
+        observed_revision_identity = cls._decode_asset_revision_identity(path)
         if observed_revision_identity != revision_identity:
             raise ValueError(
                 "rollout asset "
                 f"{asset_name} revision mismatch: expected {revision_identity}, "
                 f"found {observed_revision_identity or 'missing'}"
             )
-        return {
-            "path": str(path),
-            "revision_identity": revision_identity,
-        }
+        return cls._read_asset_metadata(asset_name, path, revision_identity)
 
     @classmethod
     def _resolve_asset_inventory(cls, assets: JsonDict, asset_root: Path) -> JsonDict:
@@ -166,14 +546,23 @@ class RolloutBackend:
         manifest_identity = _optional_string(manifest, "revision_identity")
         if manifest_identity is None:
             raise ValueError("rollout asset manifest missing revision_identity")
+        execution = cast(JsonDict, assets.get("execution") or {})
         inventory: JsonDict = {
             "manifest_identity": manifest_identity,
+            "execution": {
+                "device": _optional_string(execution, "device"),
+                "dtype": _optional_string(execution, "dtype"),
+                "max_sequence_length": execution.get("max_sequence_length"),
+                "allow_cpu_fallback": _coerce_bool(
+                    execution, "allow_cpu_fallback", False
+                ),
+            },
             "tokenizer": cls._resolve_asset_spec(
                 asset_root, "tokenizer", _require_json_dict(manifest, "tokenizer")
-            ),
+            ).inventory_entry(),
             "policy_model": cls._resolve_asset_spec(
                 asset_root, "policy_model", _require_json_dict(manifest, "policy_model")
-            ),
+            ).inventory_entry(),
         }
         for optional_name in (
             "adapter",
@@ -190,7 +579,7 @@ class RolloutBackend:
                 )
             inventory[optional_name] = cls._resolve_asset_spec(
                 asset_root, optional_name, cast(JsonDict, optional_spec)
-            )
+            ).inventory_entry()
         return inventory
 
     @staticmethod
@@ -208,32 +597,472 @@ class RolloutBackend:
             raise ValueError(f"rollout asset {asset_name} is required but not available")
         return cast(JsonDict, asset)
 
-    @staticmethod
-    def _sha256(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
     @classmethod
     def _validate_assets(cls, assets: JsonDict, asset_root: Path) -> tuple[JsonDict, JsonDict]:
         inventory = cls._resolve_asset_inventory(assets, asset_root)
         return cls._asset_validation_from_inventory(inventory), inventory
 
+    @staticmethod
+    def _torch_dtype(precision: str, torch_module: Any) -> Any:
+        normalized = precision.strip().lower()
+        if normalized in {"fp32", "float32"}:
+            return torch_module.float32
+        if normalized in {"fp16", "float16"}:
+            return torch_module.float16
+        if normalized in {"bf16", "bfloat16"}:
+            return torch_module.bfloat16
+        raise ValueError(f"unsupported rollout precision {precision!r}")
+
+    @staticmethod
+    def _normalize_precision(precision: str | None) -> str:
+        if precision is None:
+            return "float32"
+        normalized = precision.strip().lower()
+        if normalized == "fp32":
+            return "float32"
+        if normalized == "fp16":
+            return "float16"
+        if normalized == "bf16":
+            return "bfloat16"
+        return normalized
+
+    @staticmethod
+    def _select_device(
+        *,
+        requested_device: str | None,
+        allow_cpu_fallback: bool,
+        torch_module: Any,
+    ) -> tuple[Any, str, str]:
+        requested = None if requested_device is None else requested_device.strip().lower()
+        if requested in {None, "", "auto"}:
+            if bool(torch_module.cuda.is_available()):
+                return torch_module.device("cuda"), "cuda", "cuda"
+            return torch_module.device("cpu"), "cpu", "cpu"
+        if requested.startswith("cuda"):
+            if not bool(torch_module.cuda.is_available()):
+                if allow_cpu_fallback:
+                    return torch_module.device("cpu"), "cpu", "cpu"
+                raise ValueError("rollout asset execution requested CUDA but CUDA is unavailable")
+            return torch_module.device(requested), "cuda", requested
+        if requested == "cpu":
+            return torch_module.device("cpu"), "cpu", "cpu"
+        raise ValueError(f"unsupported rollout execution device {requested_device!r}")
+
+    @staticmethod
+    def _asset_from_inventory_entry(name: str, entry: JsonDict) -> _ResolvedAsset:
+        metadata = cast(JsonDict, entry.get("metadata") or {})
+        tensor_shapes = cast(JsonDict, entry.get("tensor_shapes") or {})
+        return _ResolvedAsset(
+            name=name,
+            path=Path(str(entry["path"])),
+            revision_identity=str(entry["revision_identity"]),
+            content_hash=str(entry["content_hash"]),
+            metadata=dict(metadata),
+            tensor_shapes=dict(tensor_shapes),
+        )
+
+    def _load_tokenizer(self, asset: _ResolvedAsset) -> _TokenizerHandle:
+        tokenizers = _require_tokenizers_module()
+        tokenizer = tokenizers.Tokenizer.from_file(str(asset.path))
+        special_tokens = {
+            "bos_token_id": tokenizer.token_to_id("<bos>"),
+            "eos_token_id": tokenizer.token_to_id("<eos>"),
+            "pad_token_id": tokenizer.token_to_id("<pad>"),
+            "unk_token_id": tokenizer.token_to_id("<unk>"),
+        }
+        missing = [name for name, token_id in special_tokens.items() if token_id is None]
+        if missing:
+            raise ValueError(
+                "rollout tokenizer is missing required special tokens: "
+                + ", ".join(missing)
+            )
+        return _TokenizerHandle(
+            tokenizer=tokenizer,
+            bos_token_id=int(special_tokens["bos_token_id"]),
+            eos_token_id=int(special_tokens["eos_token_id"]),
+            pad_token_id=int(special_tokens["pad_token_id"]),
+            unk_token_id=int(special_tokens["unk_token_id"]),
+        )
+
+    def _load_state_dict(
+        self,
+        *,
+        asset: _ResolvedAsset,
+        device: Any,
+        dtype: Any,
+        expected_asset_kind: str,
+    ) -> tuple[_LiveModelConfig, dict[str, Any]]:
+        safetensors = _require_safetensors_module()
+        with safetensors.safe_open(asset.path, framework="pt", device="cpu") as handle:
+            metadata = dict(handle.metadata() or {})
+            tensors = {key: handle.get_tensor(key).to(device=device, dtype=dtype) for key in handle.keys()}
+        asset_kind = _metadata_string(metadata, "asset_kind")
+        if asset_kind != expected_asset_kind:
+            raise ValueError(
+                f"rollout asset {asset.name} expected {expected_asset_kind}, found {asset_kind}"
+            )
+        config = _LiveModelConfig(
+            asset_kind=asset_kind,
+            vocab_size=_metadata_int(metadata, "vocab_size"),
+            hidden_size=_metadata_int(metadata, "hidden_size"),
+            max_sequence_length=_metadata_int(metadata, "max_sequence_length"),
+            revision_identity=_metadata_string(metadata, "revision_identity"),
+        )
+        return config, tensors
+
+    def _apply_adapter(
+        self,
+        *,
+        base_state: dict[str, Any],
+        adapter_asset: _ResolvedAsset,
+        device: Any,
+        dtype: Any,
+    ) -> dict[str, Any]:
+        safetensors = _require_safetensors_module()
+        with safetensors.safe_open(adapter_asset.path, framework="pt", device="cpu") as handle:
+            metadata = dict(handle.metadata() or {})
+            asset_kind = _metadata_string(metadata, "asset_kind")
+            if asset_kind != "adapter":
+                raise ValueError(
+                    f"rollout adapter asset expected adapter, found {asset_kind}"
+                )
+            target = _metadata_string(metadata, "target_asset")
+            if target != "policy_model":
+                raise ValueError(
+                    f"rollout adapter asset targets unsupported base asset {target}"
+                )
+            updated_state = {name: tensor.clone() for name, tensor in base_state.items()}
+            for key in handle.keys():
+                if not key.startswith("delta."):
+                    raise ValueError(
+                        f"rollout adapter tensor {key} must be prefixed with delta."
+                    )
+                target_key = key.removeprefix("delta.")
+                if target_key not in updated_state:
+                    raise ValueError(
+                        f"rollout adapter tensor {key} targets missing base tensor {target_key}"
+                    )
+                updated_state[target_key] = (
+                    updated_state[target_key]
+                    + handle.get_tensor(key).to(device=device, dtype=dtype)
+                )
+        return updated_state
+
+    def _load_policy_runtime(
+        self,
+        *,
+        asset: _ResolvedAsset,
+        adapter_asset: _ResolvedAsset | None,
+        device: Any,
+        dtype: Any,
+    ) -> tuple[_LiveModelConfig, _BigramLanguageModel]:
+        config, state = self._load_state_dict(
+            asset=asset,
+            device=device,
+            dtype=dtype,
+            expected_asset_kind="policy_model",
+        )
+        if adapter_asset is not None:
+            state = self._apply_adapter(
+                base_state=state,
+                adapter_asset=adapter_asset,
+                device=device,
+                dtype=dtype,
+            )
+        torch_module = require_torch()
+        return config, _BigramLanguageModel.from_state(torch_module=torch_module, state=state)
+
+    def _load_reference_runtime(
+        self,
+        *,
+        asset: _ResolvedAsset,
+        device: Any,
+        dtype: Any,
+    ) -> tuple[_LiveModelConfig, _BigramLanguageModel]:
+        config, state = self._load_state_dict(
+            asset=asset,
+            device=device,
+            dtype=dtype,
+            expected_asset_kind="reference_model",
+        )
+        torch_module = require_torch()
+        return config, _BigramLanguageModel.from_state(torch_module=torch_module, state=state)
+
+    def _load_reward_runtime(
+        self,
+        *,
+        asset: _ResolvedAsset,
+        device: Any,
+        dtype: Any,
+    ) -> tuple[_LiveModelConfig, _SequenceScorerModel]:
+        config, state = self._load_state_dict(
+            asset=asset,
+            device=device,
+            dtype=dtype,
+            expected_asset_kind="reward_model",
+        )
+        torch_module = require_torch()
+        return config, _SequenceScorerModel.from_state(
+            torch_module=torch_module,
+            state=state,
+            asset_kind="reward_model",
+        )
+
+    def _load_verifier_runtime(
+        self,
+        *,
+        asset: _ResolvedAsset,
+        device: Any,
+        dtype: Any,
+    ) -> tuple[_LiveModelConfig, _SequenceScorerModel]:
+        config, state = self._load_state_dict(
+            asset=asset,
+            device=device,
+            dtype=dtype,
+            expected_asset_kind="verifier_model",
+        )
+        torch_module = require_torch()
+        return config, _SequenceScorerModel.from_state(
+            torch_module=torch_module,
+            state=state,
+            asset_kind="verifier_model",
+        )
+
+    def _load_runtime_from_inventory(
+        self, session_id: str, state: RolloutSessionState
+    ) -> _LoadedRolloutSession:
+        inventory = state.asset_inventory
+        execution = cast(JsonDict, inventory.get("execution") or {})
+        torch_module = require_torch()
+        requested_precision = (
+            _optional_string(execution, "dtype")
+            or _optional_string(state.config, "precision")
+            or _optional_string(state.config, "precision_recipe")
+            or "float32"
+        )
+        precision = self._normalize_precision(requested_precision)
+        dtype = self._torch_dtype(precision, torch_module)
+        allow_cpu_fallback = _coerce_bool(execution, "allow_cpu_fallback", False)
+        device, device_kind, device_name = self._select_device(
+            requested_device=_optional_string(execution, "device"),
+            allow_cpu_fallback=allow_cpu_fallback,
+            torch_module=torch_module,
+        )
+        tokenizer_asset = self._asset_from_inventory_entry(
+            "tokenizer", cast(JsonDict, inventory["tokenizer"])
+        )
+        policy_asset = self._asset_from_inventory_entry(
+            "policy_model", cast(JsonDict, inventory["policy_model"])
+        )
+        adapter_entry = inventory.get("adapter")
+        adapter_asset = (
+            None
+            if not isinstance(adapter_entry, dict)
+            else self._asset_from_inventory_entry("adapter", cast(JsonDict, adapter_entry))
+        )
+        tokenizer = self._load_tokenizer(tokenizer_asset)
+        policy_config, policy_model = self._load_policy_runtime(
+            asset=policy_asset,
+            adapter_asset=adapter_asset,
+            device=device,
+            dtype=dtype,
+        )
+        if policy_config.vocab_size != tokenizer.vocab_size:
+            raise ValueError(
+                "rollout tokenizer vocab_size does not match policy model vocab_size"
+            )
+        max_sequence_length = policy_config.max_sequence_length
+        if execution.get("max_sequence_length") is not None:
+            declared_limit = _coerce_int(execution, "max_sequence_length", max_sequence_length)
+            if declared_limit != max_sequence_length:
+                raise ValueError(
+                    "rollout asset execution max_sequence_length does not match policy "
+                    f"model metadata: expected {max_sequence_length}, found {declared_limit}"
+                )
+        reference_model: _BigramLanguageModel | None = None
+        reference_asset: _ResolvedAsset | None = None
+        if isinstance(inventory.get("reference_model"), dict):
+            reference_asset = self._asset_from_inventory_entry(
+                "reference_model", cast(JsonDict, inventory["reference_model"])
+            )
+            reference_config, reference_model = self._load_reference_runtime(
+                asset=reference_asset,
+                device=device,
+                dtype=dtype,
+            )
+            if (
+                reference_config.vocab_size != policy_config.vocab_size
+                or reference_config.hidden_size != policy_config.hidden_size
+                or reference_config.max_sequence_length != policy_config.max_sequence_length
+            ):
+                raise ValueError(
+                    "reference_model metadata is incompatible with policy_model metadata"
+                )
+        reward_model: _SequenceScorerModel | None = None
+        reward_asset: _ResolvedAsset | None = None
+        if isinstance(inventory.get("reward_model"), dict):
+            reward_asset = self._asset_from_inventory_entry(
+                "reward_model", cast(JsonDict, inventory["reward_model"])
+            )
+            reward_config, reward_model = self._load_reward_runtime(
+                asset=reward_asset,
+                device=device,
+                dtype=dtype,
+            )
+            if reward_config.vocab_size != policy_config.vocab_size:
+                raise ValueError(
+                    "reward_model metadata is incompatible with policy_model metadata"
+                )
+        verifier_model: _SequenceScorerModel | None = None
+        verifier_asset: _ResolvedAsset | None = None
+        if isinstance(inventory.get("verifier_model"), dict):
+            verifier_asset = self._asset_from_inventory_entry(
+                "verifier_model", cast(JsonDict, inventory["verifier_model"])
+            )
+            verifier_config, verifier_model = self._load_verifier_runtime(
+                asset=verifier_asset,
+                device=device,
+                dtype=dtype,
+            )
+            if verifier_config.vocab_size != policy_config.vocab_size:
+                raise ValueError(
+                    "verifier_model metadata is incompatible with policy_model metadata"
+                )
+        loaded = _LoadedRolloutSession(
+            session_id=session_id,
+            tokenizer=tokenizer,
+            device=device,
+            device_kind=device_kind,
+            device_name=device_name,
+            dtype=dtype,
+            precision=precision,
+            max_sequence_length=max_sequence_length,
+            policy_asset=policy_asset,
+            reference_asset=reference_asset,
+            reward_asset=reward_asset,
+            verifier_asset=verifier_asset,
+            adapter_asset=adapter_asset,
+            policy_model=policy_model,
+            reference_model=reference_model,
+            reward_model=reward_model,
+            verifier_model=verifier_model,
+            asset_root=Path(str(self.runtime.rollout_sessions[session_id].config["artifact_root"])),
+            allow_cpu_fallback=allow_cpu_fallback,
+        )
+        persisted_generations = cast(
+            JsonDict, state.session.metadata.get("latest_generations") or {}
+        )
+        loaded.latest_generations = {
+            prompt_id: _GenerationRecord.from_json(cast(JsonDict, record))
+            for prompt_id, record in persisted_generations.items()
+            if isinstance(record, dict)
+        }
+        return loaded
+
+    @staticmethod
+    def _persist_generation_cache(
+        state: RolloutSessionState, loaded: _LoadedRolloutSession | None
+    ) -> None:
+        if loaded is None:
+            return
+        state.session.metadata["latest_generations"] = {
+            prompt_id: record.to_json()
+            for prompt_id, record in loaded.latest_generations.items()
+        }
+
+    def _sync_runtime_state(self, state: RolloutSessionState) -> None:
+        loaded = self.loaded_sessions.get(state.session.session_id)
+        if loaded is None:
+            self._set_region_state(state, "weights", resident=False, bytes_reserved=0)
+            if state.lifecycle_state == "ready":
+                state.lifecycle_state = "waiting_for_policy"
+            return
+        self._set_region_state(
+            state,
+            "weights",
+            resident=True,
+            bytes_reserved=loaded.weights_bytes(),
+        )
+        self._set_region_state(
+            state,
+            "kv_cache",
+            resident=loaded.kv_cache_bytes() > 0,
+            bytes_reserved=loaded.kv_cache_bytes(),
+        )
+        self._set_region_state(
+            state,
+            "activations",
+            resident=loaded.activations_bytes() > 0,
+            bytes_reserved=loaded.activations_bytes(),
+        )
+        self._set_region_state(
+            state,
+            "routing_cache",
+            resident=loaded.routing_cache_bytes() > 0,
+            bytes_reserved=loaded.routing_cache_bytes(),
+        )
+        execution_surface = dict(state.execution_surface)
+        execution_surface.update(
+            {
+                "mode": "native_torch",
+                "synthetic": False,
+                "device_kind": loaded.device_kind,
+                "device_id": loaded.device_name,
+                "precision": loaded.precision,
+                "torch_version": torch_version(),
+                "cuda_available": cuda_available(),
+                "max_sequence_length": loaded.max_sequence_length,
+            }
+        )
+        state.execution_surface = execution_surface
+
+    def _require_loaded_session(self, session_id: str, state: RolloutSessionState) -> _LoadedRolloutSession:
+        loaded = self.loaded_sessions.get(session_id)
+        if loaded is None:
+            loaded = self._load_runtime_from_inventory(session_id, state)
+            self.loaded_sessions[session_id] = loaded
+        self._sync_runtime_state(state)
+        return loaded
+
     def release_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self.loaded_sessions.get(state.session.session_id)
         regions = cast(list[object], payload.get("regions") or [])
         for region in regions:
-            self._set_region_resident(state, str(region), False)
+            region_name = str(region)
+            if region_name == "weights":
+                self._persist_generation_cache(state, loaded)
+                self.loaded_sessions.pop(state.session.session_id, None)
+                self._set_region_state(state, "weights", resident=False, bytes_reserved=0)
+            elif loaded is not None and region_name == "kv_cache":
+                loaded.kv_cache_tensors.clear()
+            elif loaded is not None and region_name == "activations":
+                loaded.activation_tensors.clear()
+            elif loaded is not None and region_name == "routing_cache":
+                loaded.routing_cache_tensors.clear()
+        self._sync_runtime_state(state)
+        self._persist_generation_cache(state, loaded)
         self.runtime.persist_rollout_state(state.session.session_id)
         return self.inspect_runtime(state.session.session_id)
 
     def resume_memory(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         state = self.require_session(session_id)
         regions = cast(list[object], payload.get("regions") or [])
-        for region in regions:
-            self._set_region_resident(state, str(region), True)
+        if "weights" in {str(region) for region in regions}:
+            self.loaded_sessions[state.session.session_id] = self._load_runtime_from_inventory(
+                state.session.session_id,
+                state,
+            )
+        loaded = self.loaded_sessions.get(state.session.session_id)
+        if loaded is not None:
+            if "routing_cache" in {str(region) for region in regions}:
+                routing_artifact_id = _optional_string(state.active_routing, "routing_artifact_id")
+                if routing_artifact_id is not None:
+                    torch_module = require_torch()
+                    loaded.routing_cache_tensors = [
+                        torch_module.arange(4, dtype=torch_module.int64, device=loaded.device)
+                    ]
+        self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(state.session.session_id)
         return self.inspect_runtime(state.session.session_id)
 
@@ -246,26 +1075,18 @@ class RolloutBackend:
             raise ValueError(
                 "rollout identity actor_device_id does not match runtime config actor_device_id"
             )
+        framework = self._framework_name(payload.assets)
+        if framework != "pytorch":
+            raise ValueError(
+                "unsupported rollout framework "
+                f"{payload.assets.get('framework')!r}; production rollout requires pytorch"
+            )
+        if not torch_is_available():
+            raise RuntimeError("torch is required for live pytorch rollout execution")
         binding_id = f"binding-{actor_device_id}"
         actor_mode = str(config["actor_mode"]).strip()
         workload_kind = str(identity["workload_kind"]).strip()
-        framework = self._framework_name(payload.assets)
-        fixture_backend = framework == "pytorch_test_fixture"
-        # Keep the synthetic path opt-in and explicit so the future Linux PyTorch
-        # implementation can replace the production branch cleanly without untangling
-        # hidden fallback behavior.
-        if framework == "pytorch":
-            raise ValueError(
-                "real PyTorch rollout execution is not implemented in this worker build; "
-                "refusing synthetic fallback for the production-selected backend"
-            )
-        if not fixture_backend:
-            raise ValueError(
-                "unsupported rollout framework "
-                f"{payload.assets.get('framework')!r}; use the real PyTorch backend on Linux "
-                "or the explicit pytorch_test_fixture for isolated tests"
-            )
-        tokenizer_id = f"zipml-pytorch-test-fixture:{workload_kind}:{actor_mode}"
+        tokenizer_id = f"zipml-pytorch:{workload_kind}:{actor_mode}"
         session = WorkerSession(
             session_id=f"rollout:{identity['network_id']}:{actor_device_id}",
             runtime_family="rollout",
@@ -275,38 +1096,22 @@ class RolloutBackend:
                 "actor_device_id": actor_device_id,
                 "role": identity["role"],
                 "workload_kind": workload_kind,
-                "framework": payload.assets.get("framework", "pytorch"),
-                "execution_mode": "test_fixture",
+                "framework": "pytorch",
+                "execution_mode": "native_torch",
             },
             started_at=request.get("started_at"),
         )
         binding = {
             "binding_id": binding_id,
             "tokenizer_id": tokenizer_id,
-            "runtime_family": "pytorch-rollout-test-fixture",
+            "runtime_family": "pytorch-rollout",
         }
-        precision = (
-            _optional_string(config, "precision")
-            or _optional_string(config, "precision_recipe")
-            or _optional_string(payload.assets, "precision")
-        )
         asset_root = Path(str(payload.config["artifact_root"]))
         asset_validation, asset_inventory = self._validate_assets(payload.assets, asset_root)
-        device_kind = "cuda" if torch_is_available() and cuda_available() else "cpu"
-        execution_surface = {
-            "mode": "test_fixture",
-            "synthetic": True,
-            "device_kind": device_kind,
-            "device_id": actor_device_id,
-            "precision": precision,
-            "active_weight_version_label": None,
-            "failure_mode": asset_validation.get("failure_mode"),
-            "asset_validation": asset_validation,
-        }
         state = RolloutSessionState(
             session=session,
             assets=dict(payload.assets),
-            config=config,
+            config={**config, "artifact_root": str(asset_root)},
             binding=binding,
         )
         state.scheduler = {
@@ -321,15 +1126,30 @@ class RolloutBackend:
                 0, _coerce_int(config, "overlap_factor_micros", 0)
             ),
         }
-        state.execution_surface = execution_surface
+        state.execution_surface = {
+            "mode": "native_torch",
+            "synthetic": False,
+            "device_kind": None,
+            "device_id": None,
+            "precision": None,
+            "active_weight_version_label": None,
+            "failure_mode": asset_validation.get("failure_mode"),
+            "asset_validation": asset_validation,
+            "torch_version": torch_version(),
+            "cuda_available": cuda_available(),
+        }
         state.asset_inventory = asset_inventory
-        self._set_region_resident(state, "weights", False)
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
+        self.loaded_sessions[session.session_id] = self._load_runtime_from_inventory(
+            session.session_id,
+            state,
+        )
+        self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(session.session_id)
         return {
             "session_id": session.session_id,
-            "backend_name": "pytorch_rollout_test_fixture",
+            "backend_name": "pytorch_rollout",
             "binding": binding,
         }
 
@@ -337,6 +1157,7 @@ class RolloutBackend:
         self, session_id: str | None, payload: RolloutActivatePolicyPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self._require_loaded_session(state.session.session_id, state)
         publication = dict(payload.publication)
         state.active_policy = publication
         state.active_routing = dict(payload.routing)
@@ -347,63 +1168,128 @@ class RolloutBackend:
         state.execution_surface["failure_mode"] = None
         state.session.model_ref = publication.get("model_version_id")
         state.lifecycle_state = "ready"
-        self._set_region_resident(state, "weights", True)
-        self._set_region_resident(state, "routing_cache", False)
+        if _optional_string(state.active_routing, "routing_artifact_id") is not None:
+            torch_module = require_torch()
+            loaded.routing_cache_tensors = [
+                torch_module.arange(4, dtype=torch_module.int64, device=loaded.device)
+            ]
+        self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(state.session.session_id)
         return {
             "binding": dict(state.binding),
             "active_weight_version_label": state.active_weight_version_label,
         }
 
-    def refresh_weights(
-        self, session_id: str | None, payload: RolloutRefreshWeightsPayload
-    ) -> JsonDict:
-        state = self.require_session(session_id)
-        request = dict(payload.request)
-        source = cast(JsonDict, request.get("source") or {})
+    def _resolve_refit_source_path(
+        self, loaded: _LoadedRolloutSession, source: JsonDict
+    ) -> tuple[Path, bool]:
         source_kind = _optional_string(source, "source_kind")
         if source_kind == "from_disk":
             storage_uri = _optional_string(source, "storage_uri")
             if storage_uri is None:
                 raise ValueError("rollout weight refresh from_disk source is missing storage_uri")
-            source_path = self._resolve_asset_path(Path("/"), storage_uri)
-            if not source_path.exists():
-                raise ValueError(f"rollout weight refresh source missing at {source_path}")
-            expected_hash = _optional_string(source, "content_hash")
-            if expected_hash is not None and len(expected_hash) == 64 and all(
-                char in "0123456789abcdef" for char in expected_hash.lower()
+            return self._resolve_asset_path(Path("/"), storage_uri), False
+        if source_kind == "from_tensor":
+            tensor_bundle_id = _optional_string(source, "tensor_bundle_id")
+            if tensor_bundle_id is None:
+                raise ValueError(
+                    "rollout weight refresh from_tensor source is missing tensor_bundle_id"
+                )
+            return (
+                loaded.asset_root / "tensor-bundles" / f"{tensor_bundle_id}.safetensors",
+                False,
+            )
+        if source_kind == "from_distributed":
+            update_group_id = _optional_string(source, "update_group_id")
+            if update_group_id is None:
+                raise ValueError(
+                    "rollout weight refresh from_distributed source is missing update_group_id"
+                )
+            return (
+                loaded.asset_root / "distributed" / f"{update_group_id}.safetensors",
+                True,
+            )
+        raise ValueError(f"unsupported rollout weight refresh source_kind {source_kind!r}")
+
+    def refresh_weights(
+        self, session_id: str | None, payload: RolloutRefreshWeightsPayload
+    ) -> JsonDict:
+        state = self.require_session(session_id)
+        loaded = self._require_loaded_session(state.session.session_id, state)
+        request = dict(payload.request)
+        source = cast(JsonDict, request.get("source") or {})
+        source_path, routing_cache_resident = self._resolve_refit_source_path(loaded, source)
+        if not source_path.exists():
+            raise ValueError(f"rollout weight refresh source missing at {source_path}")
+        expected_hash = _optional_string(source, "content_hash")
+        observed_hash = _sha256(source_path)
+        if expected_hash is not None:
+            if len(expected_hash) != 64 or any(
+                char not in "0123456789abcdef" for char in expected_hash.lower()
             ):
-                observed_hash = self._sha256(source_path)
-                if observed_hash != expected_hash:
-                    raise ValueError(
-                        "rollout weight refresh content hash mismatch: "
-                        f"expected {expected_hash}, found {observed_hash}"
-                    )
-        state.active_weight_version_label = str(request["target_weight_version_label"])
-        state.execution_surface["active_weight_version_label"] = (
-            state.active_weight_version_label
-        )
-        flush_cache = bool(request.get("policy", {}).get("flush_cache", False))
-        recapture_execution_graph = bool(
-            request.get("policy", {}).get("recapture_execution_graph", False)
-        )
-        if flush_cache:
-            self._set_region_resident(state, "kv_cache", False)
-            self._set_region_resident(state, "activations", False)
-            self._set_region_resident(state, "routing_cache", False)
-        # Preserve the refit result contract so the real backend can later replace this
-        # fixture bookkeeping with actual weight materialization without changing the RPC shape.
-        result = {
-            "backend_version": self.backend_version(),
-            "refreshed_weight_label": state.active_weight_version_label,
-            "routing_cache_resident": request.get("source", {}).get("source_kind")
-            == "from_distributed",
-        }
-        self._set_region_resident(state, "weights", True)
-        self._set_region_resident(
-            state, "routing_cache", bool(result["routing_cache_resident"])
-        )
-        self._set_region_resident(state, "activations", recapture_execution_graph)
+                raise ValueError("rollout weight refresh content_hash must be a 64-byte hex sha256")
+            if observed_hash != expected_hash.lower():
+                raise ValueError(
+                    "rollout weight refresh content hash mismatch: "
+                    f"expected {expected_hash}, found {observed_hash}"
+                )
+        old_policy_model = loaded.policy_model
+        old_policy_asset = loaded.policy_asset
+        old_weight_label = state.active_weight_version_label
+        old_routing_cache = list(loaded.routing_cache_tensors)
+        try:
+            temp_asset = _ResolvedAsset(
+                name="refit_policy_model",
+                path=source_path,
+                revision_identity=old_policy_asset.revision_identity,
+                content_hash=observed_hash,
+                metadata={},
+                tensor_shapes={},
+            )
+            _, new_policy_model = self._load_policy_runtime(
+                asset=temp_asset,
+                adapter_asset=None,
+                device=loaded.device,
+                dtype=loaded.dtype,
+            )
+            loaded.policy_model = new_policy_model
+            loaded.policy_asset = temp_asset
+            state.active_weight_version_label = str(request["target_weight_version_label"])
+            state.execution_surface["active_weight_version_label"] = (
+                state.active_weight_version_label
+            )
+            flush_cache = bool(request.get("policy", {}).get("flush_cache", False))
+            recapture_execution_graph = bool(
+                request.get("policy", {}).get("recapture_execution_graph", False)
+            )
+            if flush_cache:
+                loaded.kv_cache_tensors.clear()
+                loaded.activation_tensors.clear()
+                loaded.routing_cache_tensors.clear()
+            if routing_cache_resident:
+                torch_module = require_torch()
+                loaded.routing_cache_tensors = [
+                    torch_module.arange(8, dtype=torch_module.int64, device=loaded.device)
+                ]
+            if recapture_execution_graph:
+                loaded.activation_tensors = [
+                    loaded.policy_model.next_logits(
+                        [loaded.tokenizer.bos_token_id], loaded.device
+                    ).reshape(1, -1)
+                ]
+            result = {
+                "backend_version": self.backend_version(),
+                "refreshed_weight_label": state.active_weight_version_label,
+                "routing_cache_resident": routing_cache_resident,
+            }
+        except Exception:
+            loaded.policy_model = old_policy_model
+            loaded.policy_asset = old_policy_asset
+            loaded.routing_cache_tensors = old_routing_cache
+            state.active_weight_version_label = old_weight_label
+            state.execution_surface["active_weight_version_label"] = old_weight_label
+            self._sync_runtime_state(state)
+            raise
         state.lifecycle_state = "ready"
         state.active_batch_count = 0
         state.pending_prompt_count = 0
@@ -415,19 +1301,70 @@ class RolloutBackend:
                 "result": result,
             }
         )
+        self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(state.session.session_id)
         return result
+
+    def _generate_prompt(
+        self,
+        *,
+        loaded: _LoadedRolloutSession,
+        prompt: JsonDict,
+        include_reference: bool,
+    ) -> _GenerationRecord:
+        torch_module = require_torch()
+        prompt_token_ids = loaded.tokenizer.encode_prompt(str(prompt["prompt_text"]))
+        max_output_tokens = max(1, int(prompt["max_output_tokens"]))
+        if len(prompt_token_ids) + max_output_tokens > loaded.max_sequence_length:
+            raise ValueError(
+                "rollout prompt exceeds model max_sequence_length: "
+                f"{len(prompt_token_ids) + max_output_tokens} > {loaded.max_sequence_length}"
+            )
+        token_ids = list(prompt_token_ids)
+        completion_token_ids: list[int] = []
+        policy_logprob = 0.0
+        reference_logprob = 0.0
+        for _ in range(max_output_tokens):
+            policy_logits = loaded.policy_model.next_logits(token_ids, loaded.device)
+            loaded.activation_tensors = [policy_logits.reshape(1, -1)]
+            policy_log_probs = torch_module.log_softmax(policy_logits.float(), dim=-1)
+            next_token_id = int(torch_module.argmax(policy_log_probs).item())
+            policy_logprob += float(policy_log_probs[next_token_id].item())
+            if include_reference:
+                if loaded.reference_model is None:
+                    raise ValueError(
+                        "rollout asset reference_model is required for reference logprob capture"
+                    )
+                reference_logits = loaded.reference_model.next_logits(token_ids, loaded.device)
+                reference_log_probs = torch_module.log_softmax(reference_logits.float(), dim=-1)
+                reference_logprob += float(reference_log_probs[next_token_id].item())
+            completion_token_ids.append(next_token_id)
+            token_ids.append(next_token_id)
+            loaded.kv_cache_tensors = [
+                torch_module.tensor(token_ids, dtype=torch_module.int64, device=loaded.device)
+            ]
+            if next_token_id == loaded.tokenizer.eos_token_id:
+                break
+        completion_text = loaded.tokenizer.decode_completion(completion_token_ids)
+        return _GenerationRecord(
+            completion_token_ids=completion_token_ids,
+            completion_text=completion_text,
+            policy_logprob_micros=int(round(policy_logprob * 1_000_000.0)),
+            reference_logprob_micros=(
+                int(round(reference_logprob * 1_000_000.0)) if include_reference else None
+            ),
+        )
 
     def generate_batch(
         self, session_id: str | None, payload: RolloutGenerateBatchPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self._require_loaded_session(state.session.session_id, state)
+        torch_module = require_torch()
         shard = payload.shard
+        prompts = payload.prompts
         if shard.get("reference_model_version_id") is not None:
             self._require_inventory_asset(state, "reference_model")
-        prompts = payload.prompts
-        generated_prompts: list[JsonDict] = []
-        token_count = 0
         routing = cast(JsonDict, shard.get("routing_provenance") or {})
         expert_count = _coerce_int(routing, "expert_count", 1)
         scheduler = dict(state.scheduler)
@@ -444,79 +1381,77 @@ class RolloutBackend:
         state.lifecycle_state = "executing_rollout"
         state.pending_prompt_count = len(prompts)
         state.draining = False
-        self._set_region_resident(state, "kv_cache", True)
-        self._set_region_resident(state, "activations", True)
-        self._set_region_resident(state, "weights", True)
-        self._set_region_resident(
-            state,
-            "routing_cache",
-            bool(routing.get("routing_artifact_id")) or expert_count > 1,
-        )
         pending_queue = [dict(prompt) for prompt in prompts]
         scheduled_batch_sizes: list[int] = []
         queue_depth_before = len(pending_queue)
         peak_pending_prompt_count = queue_depth_before
         peak_active_batches = 0
         decode_steps = 0
+        generated_prompts: list[JsonDict] = []
         actor_compute_ms = 0
         prompt_index = 0
+        loaded.clear_transient_tensors()
         while pending_queue:
             batch_target = min(max_batch_size, len(pending_queue))
             current_batch = pending_queue[:batch_target]
             del pending_queue[:batch_target]
             scheduled_batch_sizes.append(len(current_batch))
-            # The fixture scheduler preserves the worker-owned queue/batch contract that the
-            # Linux PyTorch implementation should keep while replacing this synthetic compute
-            # model with real decode-step admission, overlap, and backpressure behavior.
             state.active_batch_count = min(
                 max_concurrent_batches,
                 max(1, math.ceil(len(pending_queue) / max_batch_size) + 1),
             )
             peak_active_batches = max(peak_active_batches, state.active_batch_count)
             peak_pending_prompt_count = max(peak_pending_prompt_count, len(pending_queue))
-            batch_token_count = 0
+            batch_started = time.perf_counter()
             for prompt in current_batch:
-                input_token_count = int(prompt["input_token_count"])
-                output_token_count = int(prompt["max_output_tokens"])
-                token_count += input_token_count + output_token_count
-                batch_token_count += input_token_count + output_token_count
-                # Preserve the completion/logprob payload contract for the future model-backed
-                # implementation. The Linux execution pass should replace these formulas with
-                # actual token generation and forward-pass logprob capture.
-                base_logprob = -((input_token_count * 137) + (output_token_count * 97))
-                route_bias = expert_count * 11
-                policy_logprob_micros = base_logprob - route_bias - prompt_index
-                reference_logprob_micros: int | None = None
-                if shard.get("reference_model_version_id") is not None:
-                    reference_logprob_micros = policy_logprob_micros - 23
-                route_instability_event = (
-                    expert_count > 1
-                    and prompt_index + 1 == len(prompts)
-                    and len(prompts) % 2 == 1
+                generation = self._generate_prompt(
+                    loaded=loaded,
+                    prompt=prompt,
+                    include_reference=shard.get("reference_model_version_id") is not None,
                 )
+                loaded.latest_generations[str(prompt["prompt_id"])] = generation
+                decode_steps += max(
+                    1,
+                    math.ceil(
+                        len(generation.completion_token_ids) / max(1, decode_step_token_budget)
+                    ),
+                )
+                route_instability_event = False
+                if expert_count > 1 and loaded.activation_tensors:
+                    logits = loaded.activation_tensors[-1].reshape(-1).float()
+                    topk = torch_module.topk(logits, k=min(2, logits.shape[0]))
+                    if len(topk.values) == 2:
+                        margin = float((topk.values[0] - topk.values[1]).item())
+                        route_instability_event = margin < 0.05
                 generated_prompts.append(
                     {
                         "prompt_id": prompt["prompt_id"],
-                        "completion_text": (
-                            f"[{state.binding['runtime_family']}:{state.binding['tokenizer_id']}] "
-                            f"{prompt['prompt_text']} => {output_token_count} tokens "
-                            f"@policy {shard['policy']['policy_sequence']}"
-                        ),
-                        "output_token_count": output_token_count,
-                        "policy_logprob_micros": policy_logprob_micros,
-                        "reference_logprob_micros": reference_logprob_micros,
+                        "completion_text": generation.completion_text,
+                        "output_token_count": len(generation.completion_token_ids),
+                        "policy_logprob_micros": generation.policy_logprob_micros,
+                        "reference_logprob_micros": generation.reference_logprob_micros,
                         "route_instability_event": route_instability_event,
                     }
                 )
                 prompt_index += 1
-                decode_steps += max(1, math.ceil(output_token_count / decode_step_token_budget))
-            batch_compute_ms = math.ceil((batch_token_count * 1000) / 1500) + expert_count
+            batch_elapsed_ms = max(
+                1,
+                int((time.perf_counter() - batch_started) * 1000.0),
+            )
             overlap_discount_ms = (
-                (batch_compute_ms * overlap_factor_micros) // 1_000_000
+                (batch_elapsed_ms * overlap_factor_micros) // 1_000_000
                 if peak_active_batches > 1
                 else 0
             )
-            actor_compute_ms += max(1, batch_compute_ms - overlap_discount_ms)
+            actor_compute_ms += max(1, batch_elapsed_ms - overlap_discount_ms)
+            if expert_count > 1:
+                loaded.routing_cache_tensors = [
+                    torch_module.arange(
+                        max(1, prompt_index),
+                        dtype=torch_module.int64,
+                        device=loaded.device,
+                    )
+                ]
             state.pending_prompt_count = len(pending_queue)
         state.last_schedule = {
             "queue_depth_before": queue_depth_before,
@@ -531,69 +1466,107 @@ class RolloutBackend:
             "max_concurrent_batches": max_concurrent_batches,
         }
         state.session.processed_items += len(prompts)
+        self._persist_generation_cache(state, loaded)
         state.lifecycle_state = "ready"
         state.active_batch_count = 0
         state.pending_prompt_count = 0
         state.draining = False
-        self._set_region_resident(state, "kv_cache", False)
-        self._set_region_resident(state, "activations", False)
+        loaded.kv_cache_tensors.clear()
+        loaded.activation_tensors.clear()
+        self._sync_runtime_state(state)
         self.runtime.persist_rollout_state(state.session.session_id)
-        resolved_torch_version: str | None = None
-        resolved_cuda_available = False
-        if torch_is_available():
-            resolved_torch_version = torch_version()
-            resolved_cuda_available = cuda_available()
         return {
             "prompts": generated_prompts,
             "actor_compute_ms": actor_compute_ms,
             "scheduler": dict(state.last_schedule),
             "execution": {
-                "torch_version": resolved_torch_version,
-                "cuda_available": resolved_cuda_available,
+                "torch_version": torch_version(),
+                "cuda_available": cuda_available(),
+                "device_kind": loaded.device_kind,
+                "precision": loaded.precision,
             },
         }
+
+    def _sequence_for_prompt(
+        self,
+        *,
+        loaded: _LoadedRolloutSession,
+        prompt: JsonDict,
+    ) -> list[int]:
+        prompt_id = str(prompt["prompt_id"])
+        prompt_token_ids = loaded.tokenizer.encode_prompt(str(prompt["prompt_text"]))
+        generation = loaded.latest_generations.get(prompt_id)
+        if generation is None:
+            raise ValueError(
+                f"rollout reward/verifier inference requires prior generation for prompt_id {prompt_id}"
+            )
+        token_ids = [*prompt_token_ids, *generation.completion_token_ids]
+        if len(token_ids) > loaded.max_sequence_length:
+            raise ValueError(
+                f"rollout generated sequence for prompt_id {prompt_id} exceeds max_sequence_length"
+            )
+        return token_ids
 
     def score_reward_batch(
         self, session_id: str | None, payload: RolloutRewardBatchPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
-        shard = payload.shard
-        if shard.get("reward_model_version_id") is not None:
+        loaded = self._require_loaded_session(state.session.session_id, state)
+        if payload.shard.get("reward_model_version_id") is not None:
             self._require_inventory_asset(state, "reward_model")
-        routing = cast(JsonDict, shard.get("routing_provenance") or {})
-        expert_count = _coerce_int(routing, "expert_count", 1)
-        # Preserve the reward RPC shape for the future reward-model execution path.
-        return {
-            "results": [
+            if loaded.reward_model is None:
+                raise ValueError("rollout reward_model was not loaded")
+        if loaded.reward_model is None:
+            return {"results": [], "latency_ms": 0}
+        started = time.perf_counter()
+        results = []
+        for prompt in payload.prompts:
+            token_ids = self._sequence_for_prompt(loaded=loaded, prompt=prompt)
+            score = loaded.reward_model.score_sequence(token_ids, loaded.device)
+            results.append(
                 {
                     "prompt_id": prompt["prompt_id"],
-                    "score_micros": int(prompt["input_token_count"]) * 1000
-                    + int(prompt["max_output_tokens"]) * 250
-                    + expert_count * 100,
+                    "score_micros": int(round(score * 1_000_000.0)),
                 }
-                for prompt in payload.prompts
-            ],
-            "latency_ms": 9,
+            )
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000.0))
+        self._persist_generation_cache(state, loaded)
+        self._sync_runtime_state(state)
+        self.runtime.persist_rollout_state(state.session.session_id)
+        return {
+            "results": results,
+            "latency_ms": latency_ms,
         }
 
     def verify_batch(
         self, session_id: str | None, payload: RolloutVerifyBatchPayload
     ) -> JsonDict:
         state = self.require_session(session_id)
+        loaded = self._require_loaded_session(state.session.session_id, state)
         if payload.shard.get("verifier_model_version_id") is not None:
             self._require_inventory_asset(state, "verifier_model")
-        # Preserve the verifier RPC shape for the future verifier-model execution path.
-        return {
-            "results": [
+            if loaded.verifier_model is None:
+                raise ValueError("rollout verifier_model was not loaded")
+        if loaded.verifier_model is None:
+            return {"results": [], "latency_ms": 0}
+        started = time.perf_counter()
+        results = []
+        for prompt in payload.prompts:
+            token_ids = self._sequence_for_prompt(loaded=loaded, prompt=prompt)
+            score = loaded.verifier_model.score_sequence(token_ids, loaded.device)
+            results.append(
                 {
                     "prompt_id": prompt["prompt_id"],
-                    "verdict": "reject"
-                    if "unsafe" in str(prompt["prompt_text"])
-                    else "pass",
+                    "verdict": "pass" if score >= 0.0 else "reject",
                 }
-                for prompt in payload.prompts
-            ],
-            "latency_ms": 11,
+            )
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000.0))
+        self._persist_generation_cache(state, loaded)
+        self._sync_runtime_state(state)
+        self.runtime.persist_rollout_state(state.session.session_id)
+        return {
+            "results": results,
+            "latency_ms": latency_ms,
         }
 
     def require_session(self, session_id: str | None) -> RolloutSessionState:
@@ -605,4 +1578,4 @@ class RolloutBackend:
 
     @staticmethod
     def backend_version() -> str:
-        return "0.2.0"
+        return "0.3.0"

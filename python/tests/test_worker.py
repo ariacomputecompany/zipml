@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -9,7 +8,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from python.tests.rollout_assets import write_rollout_assets
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
+
+LIVE_ROLLOUT_DEPS = all(
+    importlib.util.find_spec(module_name) is not None
+    for module_name in ("torch", "safetensors", "tokenizers")
+)
 
 
 def make_paths(root: Path) -> WorkerPaths:
@@ -38,46 +43,30 @@ def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerW
     )
 
 
-def write_rollout_asset(path: Path, revision_identity: str) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = f"revision_identity={revision_identity}\nasset={path.name}\n"
-    path.write_text(payload, encoding="utf-8")
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def write_rollout_asset(path: Path, revision_identity: str, *, policy_variant: str = "base") -> str:
+    _ = write_rollout_assets(
+        path.parent,
+        revision_identity,
+        policy_variant=policy_variant,
+        include_reference=False,
+        include_reward=False,
+        include_verifier=False,
+    )
+    policy_path = path.parent / "policy-model.safetensors"
+    if policy_path != path:
+        policy_path.replace(path)
+    return sha256_hex(path)
+
+
+def sha256_hex(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def rollout_asset_manifest(root: Path, revision_identity: str) -> dict[str, object]:
     assets_dir = root / "artifacts"
-    write_rollout_asset(assets_dir / "tokenizer.json", revision_identity)
-    write_rollout_asset(assets_dir / "policy-model.safetensors", revision_identity)
-    write_rollout_asset(assets_dir / "reference-model.safetensors", revision_identity)
-    write_rollout_asset(assets_dir / "reward-model.safetensors", revision_identity)
-    write_rollout_asset(assets_dir / "verifier-model.safetensors", revision_identity)
-    return {
-        "framework": "pytorch_test_fixture",
-        "manifest": {
-            "revision_identity": revision_identity,
-            "tokenizer": {
-                "path": "tokenizer.json",
-                "revision_identity": revision_identity,
-            },
-            "policy_model": {
-                "path": "policy-model.safetensors",
-                "revision_identity": revision_identity,
-            },
-            "reference_model": {
-                "path": "reference-model.safetensors",
-                "revision_identity": revision_identity,
-            },
-            "reward_model": {
-                "path": "reward-model.safetensors",
-                "revision_identity": revision_identity,
-            },
-            "verifier_model": {
-                "path": "verifier-model.safetensors",
-                "revision_identity": revision_identity,
-            },
-        },
-    }
+    return write_rollout_assets(assets_dir, revision_identity)
 
 
 def rollout_start_payload(root: Path, revision_identity: str) -> dict[str, object]:
@@ -93,7 +82,7 @@ def rollout_start_payload(root: Path, revision_identity: str) -> dict[str, objec
             "config": {
                 "actor_device_id": "actor-1",
                 "actor_mode": "training",
-                "precision_recipe": "bf16",
+                "precision_recipe": "float32",
                 "tokens_per_second": 1500,
                 "fixed_overhead_ms_per_batch": 15,
                 "max_batch_size": 2,
@@ -178,7 +167,7 @@ def rollout_shard_payload(
 
 
 class TrainerWorkerRuntimeTests(unittest.TestCase):
-    def test_rollout_worker_rejects_production_backend_without_real_execution(self) -> None:
+    def test_rollout_worker_rejects_incomplete_live_asset_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
@@ -216,7 +205,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
 
             self.assertFalse(response["success"])
-            self.assertIn("refusing synthetic fallback", response["error"]["message"])
+            self.assertIn("manifest", response["error"]["message"])
 
     def test_bootstrap_initialization_starts_session_and_publishes_runtime_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,7 +856,11 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             session_id = start["payload"]["session_id"]
 
             refit_weights_path = root / "artifacts" / "weights-refit.safetensors"
-            write_rollout_asset(refit_weights_path, "manifest-rollout-v1")
+            expected_hash = write_rollout_asset(
+                refit_weights_path,
+                "manifest-rollout-v1",
+                policy_variant="refit",
+            )
             runtime.handle_request(
                 {
                     "request_id": "rollout-activate",
@@ -1008,7 +1001,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "source": {
                                 "source_kind": "from_disk",
                                 "storage_uri": refit_weights_path.as_uri(),
-                                "content_hash": "hash-1",
+                                "content_hash": expected_hash,
                             },
                             "requested_at": "2026-07-02T00:00:02Z",
                         },
@@ -1199,7 +1192,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(checkpoint["success"])
             self.assertTrue((root / "artifacts" / "checkpoints" / "ckpt-1" / "state.json").exists())
 
-    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_handles_policy_activation_generation_and_refit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1234,9 +1227,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(start["success"])
             session_id = start["payload"]["session_id"]
-            self.assertEqual(
-                start["payload"]["backend_name"], "pytorch_rollout_test_fixture"
-            )
+            self.assertEqual(start["payload"]["backend_name"], "pytorch_rollout")
 
             activate = runtime.handle_request(
                 {
@@ -1281,10 +1272,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 inspect["payload"]["execution_surface"]["asset_validation"][
                     "manifest_identity"
                 ],
-                "manifest-rollout-v1",
+                "manifest-rollout-v3",
             )
             self.assertEqual(
-                inspect["payload"]["execution_surface"]["precision"], "bf16"
+                inspect["payload"]["execution_surface"]["precision"], "float32"
             )
 
             generate = runtime.handle_request(
@@ -1369,10 +1360,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(generate["success"])
             self.assertEqual(len(generate["payload"]["prompts"]), 2)
-            self.assertIn(
-                "pytorch-rollout-test-fixture",
-                generate["payload"]["prompts"][0]["completion_text"],
-            )
+            self.assertTrue(generate["payload"]["prompts"][0]["completion_text"])
             self.assertEqual(generate["payload"]["scheduler"]["batch_count"], 1)
             self.assertEqual(
                 generate["payload"]["scheduler"]["scheduled_batch_sizes"], [2]
@@ -1443,12 +1431,12 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(health["success"])
-            self.assertEqual(health["payload"]["execution"]["mode"], "test_fixture")
-            self.assertTrue(health["payload"]["execution"]["synthetic"])
-            self.assertEqual(health["payload"]["execution"]["precision"], "bf16")
+            self.assertEqual(health["payload"]["execution"]["mode"], "native_torch")
+            self.assertFalse(health["payload"]["execution"]["synthetic"])
+            self.assertEqual(health["payload"]["execution"]["precision"], "float32")
             self.assertEqual(
                 health["payload"]["execution"]["asset_validation"]["manifest_identity"],
-                "manifest-rollout-v1",
+                "manifest-rollout-v3",
             )
             self.assertEqual(
                 health["payload"]["execution"]["active_weight_version_label"],
@@ -1475,7 +1463,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     },
                 }
             )
-            self.assertEqual(reward["payload"]["results"][0]["score_micros"], 32200)
+            self.assertGreater(reward["payload"]["results"][0]["score_micros"], 0)
 
             verify = runtime.handle_request(
                 {
@@ -1499,7 +1487,11 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(verify["payload"]["results"][0]["verdict"], "reject")
 
             refit_weights_path = root / "artifacts" / "weights-refit.safetensors"
-            write_rollout_asset(refit_weights_path, "manifest-rollout-v3")
+            expected_hash = write_rollout_asset(
+                refit_weights_path,
+                "manifest-rollout-v3",
+                policy_variant="refit",
+            )
             refit = runtime.handle_request(
                 {
                     "request_id": "req-refit",
@@ -1523,7 +1515,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "source": {
                                 "source_kind": "from_disk",
                                 "storage_uri": refit_weights_path.as_uri(),
-                                "content_hash": "hash-1",
+                                "content_hash": expected_hash,
                             },
                             "requested_at": "2026-07-02T00:00:02Z",
                         },
@@ -1732,9 +1724,15 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             payload = rollout_start_payload(root, "manifest-rollout-mismatch")
-            write_rollout_asset(
-                root / "artifacts" / "reference-model.safetensors",
+            mismatch_root = root / "mismatch-assets"
+            write_rollout_assets(
+                mismatch_root,
                 "wrong-revision",
+                include_reward=False,
+                include_verifier=False,
+            )
+            (mismatch_root / "reference-model.safetensors").replace(
+                root / "artifacts" / "reference-model.safetensors"
             )
             runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
             runtime.paths.ensure()
@@ -1748,7 +1746,6 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
 
             self.assertFalse(response["success"])
-            self.assertIn("reference_model", response["error"]["message"])
             self.assertIn("revision mismatch", response["error"]["message"])
 
     def test_rollout_worker_fails_logprob_capture_without_reference_asset(self) -> None:
@@ -1806,8 +1803,6 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             payload = rollout_start_payload(root, "manifest-rollout-refit")
-            bad_weights_path = root / "artifacts" / "weights-bad.safetensors"
-            write_rollout_asset(bad_weights_path, "manifest-rollout-refit")
             runtime = make_runtime(root, worker_id="worker-rollout", runtime_family="rollout")
             runtime.paths.ensure()
 
@@ -1820,6 +1815,12 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(start["success"])
             session_id = start["payload"]["session_id"]
+            bad_weights_path = root / "artifacts" / "weights-bad.safetensors"
+            write_rollout_asset(
+                bad_weights_path,
+                "manifest-rollout-refit",
+                policy_variant="refit",
+            )
             runtime.handle_request(
                 {
                     "request_id": "rollout-activate-refit",

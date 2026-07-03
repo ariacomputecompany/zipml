@@ -725,6 +725,16 @@ pub struct PytorchRolloutAssets {
     pub framework: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<RolloutAssetManifest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<PytorchRolloutExecutionConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PytorchRolloutExecutionConfig {
+    pub device: String,
+    pub dtype: String,
+    pub max_sequence_length: u32,
+    pub allow_cpu_fallback: bool,
 }
 
 impl Default for PytorchRolloutAssets {
@@ -732,6 +742,18 @@ impl Default for PytorchRolloutAssets {
         Self {
             framework: "pytorch".to_string(),
             manifest: None,
+            execution: Some(PytorchRolloutExecutionConfig::default()),
+        }
+    }
+}
+
+impl Default for PytorchRolloutExecutionConfig {
+    fn default() -> Self {
+        Self {
+            device: "cpu".to_string(),
+            dtype: "float32".to_string(),
+            max_sequence_length: 64,
+            allow_cpu_fallback: false,
         }
     }
 }
@@ -911,7 +933,8 @@ impl PytorchRolloutBackend {
         let binding = response.get("binding").cloned().ok_or_else(|| {
             RolloutError::Backend("rollout worker binding should be present".to_string())
         })?;
-        let binding: GenerationBackendBinding = serde_json::from_value(binding).map_err(json_error)?;
+        let binding: GenerationBackendBinding =
+            serde_json::from_value(binding).map_err(json_error)?;
         self.session_id = Some(session_id);
         Ok(binding)
     }
