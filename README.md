@@ -1,15 +1,11 @@
 # zipml
 
-`zipml` is a sibling project to Mesh/`zip` for distributed post-training,
-supervised fine-tuning, and reinforcement learning over heterogeneous devices.
-
-It is not a direct extension of the Mesh inference runtime. The goal is to
-reuse as much of Mesh's production architecture as possible while replacing the
-inference-native execution semantics with training-native ones.
+`zipml` is a distributed post-training, fine-tuning, and reinforcement
+learning system for heterogeneous devices.
 
 ## Thesis
 
-Mesh already proves a number of hard production properties:
+The platform is built around a number of hard production properties:
 
 - capability-aware worker registration
 - explicit provider contracts across `cpu`, `metal`, and `cuda`
@@ -28,8 +24,7 @@ What does not transfer cleanly is the hot-path execution model:
 - KV mobility as the central state problem
 - token-by-token serving microbatching
 
-`zipml` therefore reuses the Mesh product shell and systems discipline, but
-ships a new runtime core for:
+`zipml` therefore centers a runtime core built for:
 
 - SFT and instruction tuning
 - adapter tuning (`LoRA`, `QLoRA`, low-rank variants)
@@ -48,7 +43,7 @@ Mainstream distributed training systems assume:
 - centrally coordinated synchronous steps
 
 That is the right answer for many datacenter workloads, but it is not a perfect
-fit for the Mesh world:
+fit for:
 
 - mixed Apple Silicon, NVIDIA, and CPU workers
 - local-network and edge-heavy topologies
@@ -59,13 +54,13 @@ fit for the Mesh world:
 `zipml` aims to answer a different question:
 
 > How much of modern post-training and training can be decomposed across a
-> heterogeneous Mesh-style device pool without losing production rigor?
+> heterogeneous device pool without losing production rigor?
 
 ## Design Principles
 
-### 1. Mesh First
+### 1. Contracts First
 
-Adopt the strongest existing Mesh contracts before inventing new ones:
+Adopt the strongest explicit contracts before inventing new heuristics:
 
 - device identity and worker lifecycle
 - pool and network membership
@@ -89,7 +84,7 @@ The highest-confidence wedge is distributed generation and post-training:
 - trajectory collection
 - evaluation and verifier execution
 
-That aligns with Mesh's strongest existing capabilities.
+That aligns with the platform's strongest current capabilities.
 
 ### 4. Adapters Before Full Weight Mutation
 
@@ -103,7 +98,7 @@ These reduce bandwidth, memory pressure, checkpoint size, and recovery cost.
 
 ### 5. Explicit Runtime Modes
 
-Like Mesh, there should be one explicit runtime contract at a time:
+There should be one explicit runtime contract at a time:
 
 - rollout mode
 - SFT mode
@@ -114,7 +109,7 @@ Like Mesh, there should be one explicit runtime contract at a time:
 
 No silent fallback between modes.
 
-## What We Intend To Reuse From Mesh
+## Core System Areas
 
 ### Control Plane
 
@@ -172,8 +167,8 @@ These become training-native concepts such as:
 
 ## External Ideas Worth Borrowing
 
-`zipml` should stay Mesh-shaped, but the following external systems are useful
- reference points:
+`zipml` should stay operationally disciplined, but the following external
+systems are useful reference points:
 
 - PyTorch `FSDP`:
   sharding parameters, gradients, and optimizer state; all-gather and
@@ -229,7 +224,7 @@ Candidate roles:
 - environment executor
 - replay / trace writer
 
-Best fit for current Mesh strengths:
+Best fit for current platform strengths:
 
 - yes
 
@@ -245,7 +240,7 @@ Initial emphasis:
 - colocated micro-pods
 - periodic checkpoint aggregation
 
-Best fit for current Mesh strengths:
+Best fit for current platform strengths:
 
 - moderate
 
@@ -261,7 +256,7 @@ Likely shape:
 - optional rollout coupling
 - learner-heavy central or semi-central update path
 
-Best fit for current Mesh strengths:
+Best fit for current platform strengths:
 
 - strong
 
@@ -278,7 +273,7 @@ Likely shape:
 - explicit versioned policy distribution
 - trace-aware recovery
 
-Best fit for current Mesh strengths:
+Best fit for current platform strengths:
 
 - very strong
 
@@ -298,7 +293,7 @@ Reality:
 
 The first real product should probably be:
 
-> A Mesh-native distributed post-training platform that uses pooled devices for
+> A distributed post-training platform that uses pooled devices for
 > rollout generation, reward/verifier passes, evaluation, and adapter-based
 > fine-tuning.
 
@@ -324,7 +319,7 @@ under `docs/`.
 - `docs/reference/specification.md`
   detailed system contract and phased design
 - `docs/architecture/`
-  component maps and Mesh alignment notes
+  component maps and architecture principles
 - `docs/governance/`
   shared-contract ownership and freeze policies
 - `docs/operations/`
@@ -342,7 +337,7 @@ Status as of July 1, 2026:
 
 - architecture and scope definition only
 - no runtime code yet
-- adoption plan anchored to Mesh production contracts
+- architecture and runtime contracts defined
 
 ## Read Next
 
@@ -351,7 +346,7 @@ full documentation map, then start with
 [docs/reference/specification.md](/Users/deepsaint/Desktop/zipml/docs/reference/specification.md)
 for:
 
-- adoption boundaries from Mesh
+- standalone architecture boundaries
 - runtime design for SFT / training / RL
 - control-plane and scheduler design
 - data, checkpoint, and recovery contracts

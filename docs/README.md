@@ -16,8 +16,8 @@ This directory is the canonical home for project documentation beyond the root
 
 - [architecture/component-tree.md](/Users/deepsaint/Desktop/zipml/docs/architecture/component-tree.md)
   High-level component and ownership map.
-- [architecture/mesh-alignment.md](/Users/deepsaint/Desktop/zipml/docs/architecture/mesh-alignment.md)
-  Adoption boundaries and structural alignment with Mesh.
+- [architecture/architecture-principles.md](/Users/deepsaint/Desktop/zipml/docs/architecture/architecture-principles.md)
+  Standalone architecture and contract-design principles.
 
 ## Governance
 

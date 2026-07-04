@@ -128,8 +128,7 @@ impl Default for TierCapacityUnits {
     }
 }
 
-/// Preserves Mesh's capacity governance shape while generalizing it to all
-/// zipml workload classes.
+/// Preserves a uniform capacity-governance model across all workload classes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkSchedulingPolicy {
     pub submitter_active_job_soft_cap: u32,

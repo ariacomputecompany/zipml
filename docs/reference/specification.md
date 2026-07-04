@@ -11,11 +11,8 @@
 - distributed rollout generation
 - selected forms of broader training over heterogeneous devices
 
-It is designed as a sibling system to Mesh/`zip`.
-
-The intent is to preserve as much of Mesh's production architecture as possible
- while changing the execution semantics from inference-native serving to
- training-native and post-training-native workloads.
+It is designed as a standalone system for production post-training and
+training-native workloads.
 
 ## 2. Non-Goals
 
@@ -48,7 +45,7 @@ At the start, `zipml` is not:
 - large-scale fully synchronous training across highly heterogeneous peers
 - workloads that assume Infiniband-class transport and static cluster behavior
 
-## 4. Adoption Map From Mesh
+## 4. Core Architecture
 
 ### 4.1 Adopt As-Is or Nearly As-Is
 
@@ -103,7 +100,7 @@ At the start, `zipml` is not:
 
 #### Planner
 
-Mesh planner concepts should map from:
+Planner concepts should map from:
 
 - execution groups
 - support groups
@@ -121,7 +118,7 @@ to `zipml` concepts such as:
 
 #### Scheduler
 
-Mesh scheduler concepts should map from:
+Scheduler concepts should map from:
 
 - decode readiness
 - lease ownership
@@ -138,7 +135,7 @@ to `zipml` concepts such as:
 
 #### Checkpointing
 
-Mesh checkpointing currently emphasizes:
+Checkpointing emphasizes:
 
 - KV handoff
 - recovery continuation
@@ -248,7 +245,7 @@ Generate trajectories, samples, judge/verifier outputs, and evaluation signals
 - attach reward/verifier outputs
 - persist replay artifacts durably
 
-### Mesh Reuse
+### Runtime Reuse
 
 - strongest reuse of current inference substrate
 - current `zip`-style distributed inference may remain useful underneath some
@@ -460,7 +457,8 @@ Use when:
 - perfect step lock is too expensive
 - edge realism matters more than strict synchronous convergence behavior
 
-This is where Mesh-style environments may become most differentiated.
+This is where heterogeneous, edge-heavy environments may become most
+differentiated.
 
 ## 8. Planner Design
 
@@ -521,7 +519,7 @@ Examples:
 
 ### Fairness
 
-Like Mesh, fairness should be explicit and observable:
+Fairness should be explicit and observable:
 
 - per submitter
 - per workload class
@@ -555,7 +553,7 @@ Like Mesh, fairness should be explicit and observable:
 
 ## 11. Recovery Model
 
-Recovery must be as explicit as in Mesh, but training-native.
+Recovery must be explicit, durable, and training-native.
 
 ### Recovery Cases
 
@@ -595,7 +593,7 @@ No silent fallback. If a workload requires `cuda`-class behavior, the plan must
 
 ## 13. Observability
 
-`zipml` should inherit Mesh's operator seriousness.
+`zipml` treats operator clarity as a first-class requirement.
 
 ### Core Metrics
 
@@ -630,7 +628,7 @@ No silent fallback. If a workload requires `cuda`-class behavior, the plan must
 
 ## 14. API Surface
 
-Planned high-level commands should mirror Mesh's explicitness.
+Planned high-level commands should remain explicit and auditable.
 
 Examples:
 
@@ -647,7 +645,7 @@ Examples:
 
 ## 15. Testing Strategy
 
-The Mesh testing culture should carry over directly.
+Testing should remain deterministic, trace-driven, and production-oriented.
 
 ### Required
 
@@ -673,9 +671,9 @@ The Mesh testing culture should carry over directly.
 
 - establish repo
 - define runtime families
-- define adoption boundaries from Mesh
+- define architecture boundaries
 
-### Phase 1: Rollout Mesh
+### Phase 1: Rollout Runtime
 
 - distributed actor scheduling
 - policy publication
@@ -710,8 +708,8 @@ The Mesh testing culture should carry over directly.
 
 ## 17. Immediate Build Recommendation
 
-If we optimize for the strongest path from the current Mesh system, the first
- build should be:
+If we optimize for the strongest near-term product path, the first build should
+be:
 
 1. A control-plane and runtime for distributed rollouts.
 2. A versioned policy publication system.
@@ -723,7 +721,7 @@ That path maximizes reuse, minimizes fantasy, and still gives `zipml` a very
 
 ## 18. Summary
 
-`zipml` should inherit Mesh's:
+`zipml` should keep:
 
 - explicit contracts
 - planner/scheduler split
@@ -733,8 +731,7 @@ That path maximizes reuse, minimizes fantasy, and still gives `zipml` a very
 - recovery rigor
 - observability
 
-But it must replace Mesh's serving-native runtime with a new execution core
- built around:
+The execution core is built around:
 
 - roles
 - versions

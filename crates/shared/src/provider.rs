@@ -64,8 +64,8 @@ pub enum ProviderImplementationMaturity {
     VerifiedFastPath,
 }
 
-/// This preserves Mesh's runtime capability style while extending it for
-/// zipml's post-training and learner-centric roles.
+/// This preserves a single runtime capability model while extending it for
+/// post-training and learner-centric roles.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct VerifiedRuntimeCapabilities {
     pub fast_path_serving: bool,
