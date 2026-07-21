@@ -2,18 +2,16 @@
   "version": 1,
   "name": "control-plane-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "control-plane-e2e" },
+    {
+      "type": "trace_event",
+      "name": "control-plane-e2e"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "--manifest-path",
-        "crates/control-plane/Cargo.toml",
-        "--test",
-        "control_plane_e2e",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test --manifest-path crates/control-plane/Cargo.toml --test control_plane_e2e -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,15 +20,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "--manifest-path",
-        "crates/control-plane/Cargo.toml",
-        "--test",
-        "control_plane_e2e",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test --manifest-path crates/control-plane/Cargo.toml --test control_plane_e2e -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

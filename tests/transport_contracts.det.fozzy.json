@@ -2,17 +2,16 @@
   "version": 1,
   "name": "transport-contracts-det",
   "steps": [
-    { "type": "trace_event", "name": "verify-transport-contracts-det" },
+    {
+      "type": "trace_event",
+      "name": "verify-transport-contracts-det"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "check",
-        "-p",
-        "shared",
-        "--lib",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo check -p shared --lib --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -21,28 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "check",
-        "-p",
-        "shared",
-        "--lib",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo check -p shared --lib --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--lib",
-        "transport_",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo test -p shared --lib transport_ --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -51,15 +41,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--lib",
-        "transport_",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo test -p shared --lib transport_ --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

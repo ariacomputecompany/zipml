@@ -2,20 +2,16 @@
   "version": 1,
   "name": "data-ingestion-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "data-ingestion-runtime" },
+    {
+      "type": "trace_event",
+      "name": "data-ingestion-runtime"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "data",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/zipml-data-runtime-target",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p data --test runtime --target-dir /tmp/zipml-data-runtime-target -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -24,33 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "data",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/zipml-data-runtime-target",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p data --test runtime --target-dir /tmp/zipml-data-runtime-target -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "data_contracts",
-        "--target-dir",
-        "/tmp/zipml-data-contracts-target",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test data_contracts --target-dir /tmp/zipml-data-contracts-target -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -59,17 +41,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "data_contracts",
-        "--target-dir",
-        "/tmp/zipml-data-contracts-target",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test data_contracts --target-dir /tmp/zipml-data-contracts-target -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

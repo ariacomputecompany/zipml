@@ -2,22 +2,16 @@
   "version": 1,
   "name": "contracts-pass",
   "steps": [
-    { "type": "trace_event", "name": "verify-shared-contracts" },
+    {
+      "type": "trace_event",
+      "name": "verify-shared-contracts"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "learner_parallelism_layout_tracks_active_learner_group_width",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target learner_parallelism_layout_tracks_active_learner_group_width -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -26,37 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "learner_parallelism_layout_tracks_active_learner_group_width",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target learner_parallelism_layout_tracks_active_learner_group_width -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "fixed_layout_checkpoint_rejects_changed_parallelism",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target fixed_layout_checkpoint_rejects_changed_parallelism -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -65,37 +41,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "fixed_layout_checkpoint_rejects_changed_parallelism",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target fixed_layout_checkpoint_rejects_changed_parallelism -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "reshape_capability_allows_supported_parallelism_resize",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target reshape_capability_allows_supported_parallelism_resize -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -104,19 +62,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "contracts",
-        "--target-dir",
-        "/tmp/e18-shared-contracts-target",
-        "reshape_capability_allows_supported_parallelism_resize",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p shared --test contracts --target-dir /tmp/e18-shared-contracts-target reshape_capability_allows_supported_parallelism_resize -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

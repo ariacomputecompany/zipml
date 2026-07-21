@@ -2,14 +2,16 @@
   "version": 1,
   "name": "host-runtime-pass",
   "steps": [
-    { "type": "trace_event", "name": "host-backed-validation" },
+    {
+      "type": "trace_event",
+      "name": "host-backed-validation"
+    },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
-        "docs/operations/verification-program.md"
+        "-lc",
+        "rg --line-number 'fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json' docs/operations/verification-program.md >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -18,21 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json",
-        "docs/operations/verification-program.md"
+        "-lc",
+        "rg --line-number 'fozzy doctor project \\\\. --strict --json|fozzy run tests/host_runtime.pass.fozzy.json' docs/operations/verification-program.md >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
-        "docs/operations/verification-program.md"
+        "-lc",
+        "rg --line-number 'Host-backed trace recording and replay|fozzy trace verify|fozzy replay' docs/operations/verification-program.md >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -41,11 +41,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "Host-backed trace recording and replay|fozzy trace verify|fozzy replay",
-        "docs/operations/verification-program.md"
+        "-lc",
+        "rg --line-number 'Host-backed trace recording and replay|fozzy trace verify|fozzy replay' docs/operations/verification-program.md >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

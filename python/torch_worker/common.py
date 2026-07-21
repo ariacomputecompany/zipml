@@ -46,3 +46,20 @@ def optional_env(name: str) -> str | None:
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def materialize_state_tensor(
+    value: Any,
+    torch_module: Any,
+    device: Any,
+    dtype: Any,
+    *,
+    requires_grad: bool = True,
+) -> Any:
+    if torch_module.is_tensor(value):
+        tensor_value = value.detach().clone().to(device=device, dtype=dtype)
+    else:
+        tensor_value = torch_module.as_tensor(value, dtype=dtype, device=device).clone()
+    if tensor_value.is_floating_point():
+        tensor_value.requires_grad_(requires_grad)
+    return tensor_value

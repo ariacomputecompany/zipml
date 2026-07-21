@@ -9,16 +9,10 @@
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rollout",
-        "--test",
-        "e2e",
-        "pytorch_rollout_backend",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rollout --test e2e pytorch_rollout_backend -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -27,34 +21,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rollout",
-        "--test",
-        "e2e",
-        "pytorch_rollout_backend",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rollout --test e2e pytorch_rollout_backend -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "env",
+      "cmd": "bash",
       "args": [
-        "PYTHONPATH=python",
-        "python3",
-        "-m",
-        "unittest",
-        "python.tests.test_worker",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
+        "-lc",
+        "env PYTHONPATH=python python3 -m unittest python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -63,32 +42,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "env",
+      "cmd": "bash",
       "args": [
-        "PYTHONPATH=python",
-        "python3",
-        "-m",
-        "unittest",
-        "python.tests.test_worker",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label",
-        "TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory"
+        "-lc",
+        "env PYTHONPATH=python python3 -m unittest python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_handles_policy_activation_generation_and_refit python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_rejects_missing_asset_file python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_rejects_asset_revision_mismatch python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_fails_logprob_capture_without_reference_asset python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_refit_failure_preserves_active_weight_label python.tests.test_worker.TrainerWorkerRuntimeTests.test_rollout_worker_recovery_preserves_asset_inventory >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "cli",
-        "rollout_live_gate",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p cli rollout_live_gate -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -97,14 +63,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "cli",
-        "rollout_live_gate",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p cli rollout_live_gate -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

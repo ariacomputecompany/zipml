@@ -2,18 +2,16 @@
   "version": 1,
   "name": "transport-contracts-host",
   "steps": [
-    { "type": "trace_event", "name": "verify-transport-contracts-host" },
+    {
+      "type": "trace_event",
+      "name": "verify-transport-contracts-host"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--lib",
-        "transport_status_round_trips_with_drop_accounting",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo test -p shared --lib transport_status_round_trips_with_drop_accounting --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,15 +20,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--lib",
-        "transport_status_round_trips_with_drop_accounting",
-        "--target-dir",
-        "target/e12-transport"
+        "-lc",
+        "cargo test -p shared --lib transport_status_round_trips_with_drop_accounting --target-dir target/e12-transport >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

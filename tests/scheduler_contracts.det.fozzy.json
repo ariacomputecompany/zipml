@@ -2,14 +2,16 @@
   "version": 1,
   "name": "scheduler-contracts-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "scheduler-contracts-start" },
+    {
+      "type": "trace_event",
+      "name": "scheduler-contracts-start"
+    },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments",
-        "crates/shared/src/scheduler.rs"
+        "-lc",
+        "rg --line-number 'pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments' crates/shared/src/scheduler.rs >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -18,11 +20,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments",
-        "crates/shared/src/scheduler.rs"
+        "-lc",
+        "rg --line-number 'pub enum SchedulerQueueKind|pub struct SchedulerFairnessSnapshot|pub fn schedule_claim|pub fn reconcile_assignments' crates/shared/src/scheduler.rs >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },

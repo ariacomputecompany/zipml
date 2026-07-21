@@ -2,16 +2,16 @@
   "version": 1,
   "name": "artifact-runtime-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "artifact-runtime" },
+    {
+      "type": "trace_event",
+      "name": "artifact-runtime"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "artifact",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p artifact -- --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -20,24 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "artifact",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test -p artifact -- --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup",
-        "crates/artifact/src/model_io.rs",
-        "crates/artifact/src/runtime.rs"
+        "-lc",
+        "rg --line-number 'validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup' crates/artifact/src/model_io.rs crates/artifact/src/runtime.rs >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -46,12 +41,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup",
-        "crates/artifact/src/model_io.rs",
-        "crates/artifact/src/runtime.rs"
+        "-lc",
+        "rg --line-number 'validate_hugging_face_import_bundle|materialize_checkpoint|plan_restore|plan_hugging_face_publication|execute_transfer_session|execute_restore_operation|execute_cleanup' crates/artifact/src/model_io.rs crates/artifact/src/runtime.rs >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

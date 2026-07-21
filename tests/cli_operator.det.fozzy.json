@@ -2,18 +2,16 @@
   "version": 1,
   "name": "cli-operator-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "cli-operator-e2e" },
+    {
+      "type": "trace_event",
+      "name": "cli-operator-e2e"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "cli",
-        "--test",
-        "cli",
-        "--target-dir",
-        "/tmp/e17-cli-fozzy-target"
+        "-lc",
+        "cargo test -p cli --test cli --target-dir /tmp/e17-cli-fozzy-target >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,29 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "cli",
-        "--test",
-        "cli",
-        "--target-dir",
-        "/tmp/e17-cli-fozzy-target"
+        "-lc",
+        "cargo test -p cli --test cli --target-dir /tmp/e17-cli-fozzy-target >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "run",
-        "-p",
-        "cli",
-        "--target-dir",
-        "/tmp/e17-cli-fozzy-target",
-        "--",
-        "--help"
+        "-lc",
+        "cargo run -p cli --target-dir /tmp/e17-cli-fozzy-target -- --help >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -53,15 +41,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "run",
-        "-p",
-        "cli",
-        "--target-dir",
-        "/tmp/e17-cli-fozzy-target",
-        "--",
-        "--help"
+        "-lc",
+        "cargo run -p cli --target-dir /tmp/e17-cli-fozzy-target -- --help >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

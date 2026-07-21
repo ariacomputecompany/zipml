@@ -2,16 +2,16 @@
   "version": 1,
   "name": "rl-runtime-pass",
   "steps": [
-    { "type": "trace_event", "name": "rl-runtime-start" },
+    {
+      "type": "trace_event",
+      "name": "rl-runtime-start"
+    },
     {
       "type": "proc_when",
-      "cmd": "env",
+      "cmd": "bash",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/e9-rl-pass-target",
-        "cargo",
-        "test",
-        "-p",
-        "rl"
+        "-lc",
+        "env CARGO_TARGET_DIR=/tmp/e9-rl-pass-target cargo test -p rl >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -20,13 +20,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "env",
+      "cmd": "bash",
       "args": [
-        "CARGO_TARGET_DIR=/tmp/e9-rl-pass-target",
-        "cargo",
-        "test",
-        "-p",
-        "rl"
+        "-lc",
+        "env CARGO_TARGET_DIR=/tmp/e9-rl-pass-target cargo test -p rl >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

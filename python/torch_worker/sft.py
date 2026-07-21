@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .asset_contracts import normalize_sft_assets, persist_asset_contract
-from .common import atomic_json_write, require_torch, utc_now
+from .common import atomic_json_write, materialize_state_tensor, require_torch, utc_now
 from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyTransformerLm
 from .models import (
     JsonDict,
@@ -653,10 +653,9 @@ class SftBackend:
     ) -> dict[str, Any]:
         output: dict[str, Any] = {}
         for name, value in raw_state.items():
-            tensor_value = torch_module.tensor(value, dtype=dtype, device=device)
-            if tensor_value.is_floating_point():
-                tensor_value.requires_grad_(True)
-            output[str(name)] = tensor_value
+            output[str(name)] = materialize_state_tensor(
+                value, torch_module, device, dtype, requires_grad=True
+            )
         return output
 
     @staticmethod

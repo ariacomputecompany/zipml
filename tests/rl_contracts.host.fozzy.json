@@ -2,22 +2,16 @@
   "version": 1,
   "name": "rl-learner-restart-host",
   "steps": [
-    { "type": "trace_event", "name": "rl-learner-restart-host" },
+    {
+      "type": "trace_event",
+      "name": "rl-learner-restart-host"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_blocks_sync_mode_when_replay_is_stale",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_blocks_sync_mode_when_replay_is_stale -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -26,37 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_blocks_sync_mode_when_replay_is_stale",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_blocks_sync_mode_when_replay_is_stale -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_restart_resumes_from_checkpoint_after_publish_failure",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_restart_resumes_from_checkpoint_after_publish_failure -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -65,37 +41,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_restart_resumes_from_checkpoint_after_publish_failure",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_restart_resumes_from_checkpoint_after_publish_failure -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -104,37 +62,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_restart_rebuilds_from_replay_after_checkpoint_failure -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_failover_reassigns_learner_and_restores_checkpoint",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_failover_reassigns_learner_and_restores_checkpoint -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -143,19 +83,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "rl",
-        "--test",
-        "runtime",
-        "--target-dir",
-        "/tmp/e9-rl-host-target",
-        "rl_runtime_failover_reassigns_learner_and_restores_checkpoint",
-        "--",
-        "--exact",
-        "--nocapture"
+        "-lc",
+        "cargo test -p rl --test runtime --target-dir /tmp/e9-rl-host-target rl_runtime_failover_reassigns_learner_and_restores_checkpoint -- --exact --nocapture >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

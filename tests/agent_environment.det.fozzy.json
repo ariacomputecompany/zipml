@@ -2,18 +2,16 @@
   "version": 1,
   "name": "agent-environment-deterministic",
   "steps": [
-    { "type": "trace_event", "name": "agent-environment-contracts" },
+    {
+      "type": "trace_event",
+      "name": "agent-environment-contracts"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "environment",
-        "--test",
-        "agent_runtime",
-        "--target-dir",
-        "/tmp/zipml-agent-fozzy-target"
+        "-lc",
+        "cargo test -p environment --test agent_runtime --target-dir /tmp/zipml-agent-fozzy-target >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -22,29 +20,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "environment",
-        "--test",
-        "agent_runtime",
-        "--target-dir",
-        "/tmp/zipml-agent-fozzy-target"
+        "-lc",
+        "cargo test -p environment --test agent_runtime --target-dir /tmp/zipml-agent-fozzy-target >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "agent_contracts",
-        "--target-dir",
-        "/tmp/zipml-agent-fozzy-target"
+        "-lc",
+        "cargo test -p shared --test agent_contracts --target-dir /tmp/zipml-agent-fozzy-target >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -53,27 +41,19 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "-p",
-        "shared",
-        "--test",
-        "agent_contracts",
-        "--target-dir",
-        "/tmp/zipml-agent-fozzy-target"
+        "-lc",
+        "cargo test -p shared --test agent_contracts --target-dir /tmp/zipml-agent-fozzy-target >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     },
     {
       "type": "proc_when",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "agent-tool-loop|AgentToolUseContract|AgentVerifierOutcome",
-        "crates/shared/src/verification.rs",
-        "crates/shared/src/agent.rs",
-        "crates/environment/src/agent_runtime.rs"
+        "-lc",
+        "rg --line-number 'agent-tool-loop|AgentToolUseContract|AgentVerifierOutcome' crates/shared/src/verification.rs crates/shared/src/agent.rs crates/environment/src/agent_runtime.rs >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -82,13 +62,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "rg",
+      "cmd": "bash",
       "args": [
-        "--line-number",
-        "agent-tool-loop|AgentToolUseContract|AgentVerifierOutcome",
-        "crates/shared/src/verification.rs",
-        "crates/shared/src/agent.rs",
-        "crates/environment/src/agent_runtime.rs"
+        "-lc",
+        "rg --line-number 'agent-tool-loop|AgentToolUseContract|AgentVerifierOutcome' crates/shared/src/verification.rs crates/shared/src/agent.rs crates/environment/src/agent_runtime.rs >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }

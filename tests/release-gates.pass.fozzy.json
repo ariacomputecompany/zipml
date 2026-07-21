@@ -2,24 +2,16 @@
   "version": 1,
   "name": "release-gates-pass",
   "steps": [
-    { "type": "trace_event", "name": "release-readiness-gates" },
+    {
+      "type": "trace_event",
+      "name": "release-readiness-gates"
+    },
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "run",
-        "-p",
-        "cli",
-        "--target-dir",
-        "/tmp/e12-release-gate-target",
-        "--",
-        "--format",
-        "json",
-        "verify",
-        "release-gate",
-        "--workload",
-        "adapter-sft",
-        "tests/fixtures/release_gate_runs.json"
+        "-lc",
+        "cargo run -p cli --target-dir /tmp/e12-release-gate-target -- --format json verify release-gate --workload adapter-sft tests/fixtures/release_gate_runs.json >/dev/null 2>/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -28,21 +20,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "run",
-        "-p",
-        "cli",
-        "--target-dir",
-        "/tmp/e12-release-gate-target",
-        "--",
-        "--format",
-        "json",
-        "verify",
-        "release-gate",
-        "--workload",
-        "adapter-sft",
-        "tests/fixtures/release_gate_runs.json"
+        "-lc",
+        "cargo run -p cli --target-dir /tmp/e12-release-gate-target -- --format json verify release-gate --workload adapter-sft tests/fixtures/release_gate_runs.json >/dev/null 2>/dev/null"
       ],
       "expect_exit": 0
     }
