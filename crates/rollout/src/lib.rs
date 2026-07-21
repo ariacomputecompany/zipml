@@ -10,11 +10,12 @@ use serde_json::Value;
 use shared::{
     authorize_runtime_request, ActorLifecycleState, ActorMode, AuthorizationDeniedReason,
     AuthorizationRequest, AuthorizationStatus, DistributedRolloutWeightRefitOutcome,
-    FailoverDecision, PolicyPublication, ReplayTrace, ResumeMode, RewardAttachment, RoleKind,
-    RolloutEngineMemoryRegionStatus, RolloutEngineStatus, RolloutMemoryRegion,
-    RolloutParityMeasurement, RolloutPrompt, RolloutRecoveryPoint, RolloutRefitStepKind,
-    RolloutRefitStepPublication, RolloutRoutingProvenance, RolloutSampleTrace, RolloutShardSpec,
-    RolloutTelemetry, RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
+    FailoverDecision, ModelSyncPhase, ModelSyncSourceKind, ModelSyncStatus, PolicyPublication,
+    ReplayTrace, ResumeMode, RewardAttachment, RoleKind, RolloutEngineMemoryRegionStatus,
+    RolloutEngineStatus, RolloutMemoryRegion, RolloutParityMeasurement, RolloutPrompt,
+    RolloutRecoveryPoint, RolloutRefitStepKind, RolloutRefitStepPublication,
+    RolloutRoutingProvenance, RolloutSampleTrace, RolloutShardSpec, RolloutTelemetry,
+    RolloutTraceEnvelope, RolloutWeightRefitMethod, RolloutWeightRefitOutcome,
     RolloutWeightRefitRequest, RolloutWeightRefitSource, RuntimeSecuritySnapshot,
     SecuredResourceKind, SensitiveActionAuditEvent, SensitiveActionKind, TrainerWorkerKind,
     TrainerWorkerPayload, TrainerWorkerProtocol, TrainerWorkerRequestPayload,
@@ -1365,9 +1366,7 @@ pub struct ActorRuntime {
     memory_regions: BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus>,
     total_paused_requests: u32,
     total_resumed_requests: u32,
-    refit_in_progress: bool,
-    refit_method: Option<RolloutWeightRefitMethod>,
-    refit_propagation_lag_ms: Option<u64>,
+    model_sync_status: Option<ModelSyncStatus>,
     refit_publications: Vec<RolloutRefitStepPublication>,
     active_batch_count: u32,
     pending_prompt_count: u32,
@@ -1379,14 +1378,11 @@ pub struct ActorRuntime {
 #[derive(Debug, Clone)]
 struct RefitRollbackSnapshot {
     lifecycle_state: ActorLifecycleState,
-    active_weight_version_label: Option<String>,
+    model_sync_status: Option<ModelSyncStatus>,
     paused_recovery_points: BTreeMap<String, RolloutRecoveryPoint>,
     memory_regions: BTreeMap<RolloutMemoryRegion, RolloutEngineMemoryRegionStatus>,
     total_paused_requests: u32,
     total_resumed_requests: u32,
-    refit_in_progress: bool,
-    refit_method: Option<RolloutWeightRefitMethod>,
-    refit_propagation_lag_ms: Option<u64>,
 }
 
 impl ActorRuntime {
@@ -1423,9 +1419,7 @@ impl ActorRuntime {
             memory_regions: default_memory_regions(),
             total_paused_requests: 0,
             total_resumed_requests: 0,
-            refit_in_progress: false,
-            refit_method: None,
-            refit_propagation_lag_ms: None,
+            model_sync_status: None,
             refit_publications: Vec::new(),
             active_batch_count: 0,
             pending_prompt_count: 0,
@@ -1436,7 +1430,23 @@ impl ActorRuntime {
     }
 
     pub fn activate_policy(&mut self, publication: PolicyPublication) {
+        let activated_weight_version_label = publication.weight_version_label.clone();
         self.lifecycle_state = ActorLifecycleState::ActivatingPolicy;
+        self.model_sync_status = Some(ModelSyncStatus {
+            source_kind: ModelSyncSourceKind::PolicyActivation,
+            publication_id: Some(publication.publication_id.clone()),
+            refit_id: None,
+            policy_sequence: publication.policy_sequence,
+            method: None,
+            target_weight_version_label: activated_weight_version_label.clone(),
+            active_weight_version_label: None,
+            phase: ModelSyncPhase::Applying,
+            requested_at: publication.created_at.clone(),
+            started_at: Some(now_rfc3339()),
+            completed_at: None,
+            propagation_lag_ms: None,
+            last_error: None,
+        });
         self.backend.activate_policy(
             &self.backend_binding,
             &publication,
@@ -1451,13 +1461,23 @@ impl ActorRuntime {
         self.pending_prompt_count = 0;
         self.draining = false;
         self.lifecycle_state = ActorLifecycleState::Ready;
+        if let Some(model_sync) = self.model_sync_status.as_mut() {
+            model_sync.phase = ModelSyncPhase::Active;
+            model_sync.active_weight_version_label = activated_weight_version_label;
+            model_sync.completed_at = Some(now_rfc3339());
+        }
         if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
             self.apply_backend_runtime_state(state);
         }
     }
 
     pub fn mark_failed(&mut self, error: impl Into<String>) {
-        self.last_error = Some(error.into());
+        let error = error.into();
+        self.last_error = Some(error.clone());
+        if let Some(model_sync) = self.model_sync_status.as_mut() {
+            model_sync.phase = ModelSyncPhase::Failed;
+            model_sync.last_error = Some(error);
+        }
         self.lifecycle_state = ActorLifecycleState::Failed;
     }
 
@@ -1603,21 +1623,16 @@ impl ActorRuntime {
     }
 
     pub fn rollout_engine_status(&self) -> RolloutEngineStatus {
-        let (active_weight_version_label, determinism_mode) = self
+        let determinism_mode = self
             .active_policy
             .as_ref()
-            .map(|policy| {
-                (
-                    policy.weight_version_label.clone(),
-                    policy.parity_policy.determinism_mode,
-                )
-            })
-            .unwrap_or((None, shared::RolloutDeterminismMode::Deterministic));
+            .map(|policy| policy.parity_policy.determinism_mode)
+            .unwrap_or(shared::RolloutDeterminismMode::Deterministic);
         RolloutEngineStatus {
             engine_id: self.identity.actor_device_id.clone(),
             backend: self.backend.backend_name().to_string(),
             backend_version: self.backend.backend_version().to_string(),
-            active_weight_version_label,
+            model_sync: self.model_sync_status.clone(),
             bound_tokenizer_id: Some(self.backend_binding.tokenizer_id.clone()),
             active_routing_artifact_id: self.active_routing_artifact_id.clone(),
             determinism_mode,
@@ -1626,9 +1641,6 @@ impl ActorRuntime {
             active_batch_count: self.active_batch_count,
             pending_prompt_count: self.pending_prompt_count,
             draining: self.draining,
-            refit_in_progress: self.refit_in_progress,
-            refit_method: self.refit_method,
-            refit_propagation_lag_ms: self.refit_propagation_lag_ms,
             memory_regions: self.memory_regions.values().cloned().collect(),
         }
     }
@@ -1648,17 +1660,11 @@ impl ActorRuntime {
     fn capture_refit_snapshot(&self) -> RefitRollbackSnapshot {
         RefitRollbackSnapshot {
             lifecycle_state: self.lifecycle_state,
-            active_weight_version_label: self
-                .active_policy
-                .as_ref()
-                .and_then(|policy| policy.weight_version_label.clone()),
+            model_sync_status: self.model_sync_status.clone(),
             paused_recovery_points: self.paused_recovery_points.clone(),
             memory_regions: self.memory_regions.clone(),
             total_paused_requests: self.total_paused_requests,
             total_resumed_requests: self.total_resumed_requests,
-            refit_in_progress: self.refit_in_progress,
-            refit_method: self.refit_method,
-            refit_propagation_lag_ms: self.refit_propagation_lag_ms,
         }
     }
 
@@ -1737,9 +1743,27 @@ impl ActorRuntime {
             )?;
         }
 
-        self.refit_in_progress = true;
-        self.refit_method = Some(request.policy.method);
-        self.refit_propagation_lag_ms = Some(propagation_lag_ms);
+        self.model_sync_status = Some(ModelSyncStatus {
+            source_kind: ModelSyncSourceKind::WeightRefit,
+            publication_id: self
+                .active_policy
+                .as_ref()
+                .map(|policy| policy.publication_id.clone()),
+            refit_id: Some(request.refit_id.clone()),
+            policy_sequence: request.policy_sequence,
+            method: Some(request.policy.method),
+            target_weight_version_label: Some(request.target_weight_version_label.clone()),
+            active_weight_version_label: self
+                .active_policy
+                .as_ref()
+                .and_then(|policy| policy.weight_version_label.clone()),
+            phase: ModelSyncPhase::Applying,
+            requested_at: request.requested_at.clone(),
+            started_at: Some(now_rfc3339()),
+            completed_at: None,
+            propagation_lag_ms: Some(propagation_lag_ms),
+            last_error: None,
+        });
         let mut publications = Vec::new();
         let source_descriptor = refit_source_descriptor(&request.source);
         self.publish_refit_step(
@@ -1826,7 +1850,11 @@ impl ActorRuntime {
         if let Ok(Some(state)) = self.backend.inspect_runtime_state(&self.backend_binding) {
             self.apply_backend_runtime_state(state);
         }
-        self.refit_in_progress = false;
+        if let Some(model_sync) = self.model_sync_status.as_mut() {
+            model_sync.phase = ModelSyncPhase::Active;
+            model_sync.active_weight_version_label = Some(refresh.refreshed_weight_label.clone());
+            model_sync.completed_at = Some(now_rfc3339());
+        }
         self.publish_refit_step(
             &mut publications,
             request,
@@ -1872,11 +1900,12 @@ impl ActorRuntime {
         self.memory_regions = snapshot.memory_regions.clone();
         self.total_paused_requests = snapshot.total_paused_requests;
         self.total_resumed_requests = snapshot.total_resumed_requests;
-        self.refit_in_progress = snapshot.refit_in_progress;
-        self.refit_method = snapshot.refit_method;
-        self.refit_propagation_lag_ms = snapshot.refit_propagation_lag_ms;
+        self.model_sync_status = snapshot.model_sync_status.clone();
         if let Some(active_policy) = self.active_policy.as_mut() {
-            active_policy.weight_version_label = snapshot.active_weight_version_label.clone();
+            active_policy.weight_version_label = snapshot
+                .model_sync_status
+                .as_ref()
+                .and_then(|status| status.active_weight_version_label.clone());
         }
         self.publish_refit_step(
             &mut publications,
@@ -1893,14 +1922,20 @@ impl ActorRuntime {
             rollout_session_id: request.rollout_session_id.clone(),
             actor_device_id: self.identity.actor_device_id.clone(),
             weight_version_label: snapshot
-                .active_weight_version_label
+                .model_sync_status
+                .as_ref()
+                .and_then(|status| status.active_weight_version_label.clone())
                 .clone()
                 .unwrap_or_else(|| "none".to_string()),
             method: request.policy.method,
             requests_aborted: snapshot.paused_recovery_points.len() as u32,
             cache_invalidated: false,
             recaptured_execution_graph: false,
-            refit_propagation_lag_ms: snapshot.refit_propagation_lag_ms.unwrap_or(0),
+            refit_propagation_lag_ms: snapshot
+                .model_sync_status
+                .as_ref()
+                .and_then(|status| status.propagation_lag_ms)
+                .unwrap_or(0),
             publications,
         }
     }
@@ -2461,6 +2496,12 @@ impl ActorRuntime {
         if let Some(active_weight_version_label) = state.active_weight_version_label {
             if let Some(active_policy) = self.active_policy.as_mut() {
                 active_policy.weight_version_label = Some(active_weight_version_label);
+            }
+            if let Some(model_sync) = self.model_sync_status.as_mut() {
+                model_sync.active_weight_version_label = self
+                    .active_policy
+                    .as_ref()
+                    .and_then(|policy| policy.weight_version_label.clone());
             }
         }
         self.active_routing_artifact_id = state.active_routing_artifact_id;

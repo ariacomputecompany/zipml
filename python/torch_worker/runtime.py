@@ -51,6 +51,7 @@ from .rl import RlBackend
 from .rollout import RolloutBackend
 from .sft import SftBackend
 from .torch_ops import available_execution_targets, cuda_available, torch_version
+from .vendored_pytorch import vendored_pytorch_runtime
 
 
 class TrainerWorkerRuntime:
@@ -105,6 +106,7 @@ class TrainerWorkerRuntime:
             resolved_cuda_available = cuda_available()
         else:
             status = "degraded_missing_torch"
+        pytorch_runtime = vendored_pytorch_runtime()
         payload: JsonDict = {
             "worker_id": self.worker_id,
             "backend": "pytorch_worker",
@@ -117,6 +119,7 @@ class TrainerWorkerRuntime:
             "status": status,
             "torch_version": resolved_torch_version,
             "cuda_available": resolved_cuda_available,
+            "pytorch_runtime": pytorch_runtime.to_json(),
             "capabilities": self._capabilities_payload(),
         }
         if self.runtime_family == "rollout":

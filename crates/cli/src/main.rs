@@ -6,11 +6,12 @@ use cli::{
     build_ack_request, build_release_request, build_submit_request, load_json, render_checkpoints,
     render_doctor, render_evals, render_event_history, render_job_scheduler_status,
     render_job_status, render_networks, render_observability_manifest, render_planner_status,
-    render_recovery, render_release_readiness, render_replays, render_role_assignment,
-    render_role_health, render_rollout_live_readiness, render_scheduler_status, render_topology,
-    render_training_job, render_verification_runs, render_worker_log_status,
-    render_worker_runtime_status, AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot,
-    ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
+    render_pytorch_runtime, render_recovery, render_release_readiness, render_replays,
+    render_role_assignment, render_role_health, render_rollout_live_readiness,
+    render_scheduler_status, render_topology, render_training_job, render_verification_runs,
+    render_worker_log_status, render_worker_runtime_status, AckAssignmentMutation, DoctorSnapshot,
+    EventHistoryItemSnapshot, ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation,
+    RoleHealthSnapshot,
 };
 use control_plane::ControlPlane;
 use shared::{
@@ -66,6 +67,7 @@ enum Command {
     Inspect(InspectCommand),
     Doctor(DoctorCommand),
     Mutate(MutateCommand),
+    Pytorch(PytorchCommand),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -300,6 +302,20 @@ struct DoctorCommand {
 struct MutateCommand {
     #[command(subcommand)]
     command: MutateSubcommand,
+}
+
+#[derive(Parser)]
+struct PytorchCommand {
+    #[command(subcommand)]
+    command: PytorchSubcommand,
+}
+
+#[derive(Subcommand)]
+enum PytorchSubcommand {
+    Runtime {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -635,6 +651,16 @@ fn run() -> Result<()> {
             MutateSubcommand::AckAssignment { input, confirm } => {
                 let payload: AckAssignmentMutation = load_json(&input)?;
                 build_ack_request(confirm, payload, format)?
+            }
+        },
+        Command::Pytorch(command) => match command.command {
+            PytorchSubcommand::Runtime { repo_root } => {
+                let repo_root = match repo_root {
+                    Some(repo_root) => repo_root,
+                    None => std::env::current_dir()?,
+                };
+                let report = cli::inspect_pytorch_runtime(&repo_root)?;
+                render_pytorch_runtime(&report, format)?
             }
         },
     };

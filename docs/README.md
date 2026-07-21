@@ -9,6 +9,8 @@ This directory is the canonical home for project documentation beyond the root
   Full product, runtime, and control-plane specification.
 - [architecture/component-tree.md](/Users/deepsaint/Desktop/zipml/docs/architecture/component-tree.md)
   Repository and subsystem map for the current implementation.
+- [LEARNERPAYLOAD.md](/Users/deepsaint/Desktop/zipml/docs/LEARNERPAYLOAD.md)
+  Future learner payload refactor note and success criteria.
 - [operations/verification-program.md](/Users/deepsaint/Desktop/zipml/docs/operations/verification-program.md)
   Deterministic test, trace, and host-backed verification policy.
 

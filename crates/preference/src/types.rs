@@ -9,6 +9,9 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreferenceExample {
     pub example_id: String,
+    pub prompt_text: String,
+    pub chosen_text: String,
+    pub rejected_text: String,
     pub chosen_logprob_micros: i64,
     pub rejected_logprob_micros: i64,
     pub reference_chosen_logprob_micros: i64,

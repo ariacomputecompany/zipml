@@ -35,10 +35,63 @@ fn bin() -> Command {
     Command::cargo_bin("zipml").expect("zipml binary")
 }
 
+fn uv_available() -> bool {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg("command -v uv >/dev/null 2>&1")
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 fn write_json(temp: &TempDir, name: &str, value: serde_json::Value) -> PathBuf {
     let path = temp.path().join(name);
     fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     path
+}
+
+#[test]
+fn pytorch_runtime_reports_vendored_source_contract() {
+    let temp = TempDir::new().unwrap();
+    fs::create_dir_all(temp.path().join("vendor")).unwrap();
+    fs::create_dir_all(temp.path().join("pytorch").join("torch")).unwrap();
+    fs::write(
+        temp.path().join("pytorch").join("ZIPML_VENDOR_REVISION"),
+        "rev-test\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("vendor").join("pytorch-vendor.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schemaVersion": "zipml.vendor.pytorch.v0",
+            "name": "pytorch",
+            "source": "https://github.com/pytorch/pytorch.git",
+            "tag": "v0.0.0-test",
+            "revision": "rev-test",
+            "sourceRoot": "./pytorch",
+            "runtimePolicy": {"importBuiltSourceOnly": true}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    bin()
+        .args([
+            "--format",
+            "json",
+            "pytorch",
+            "runtime",
+            "--repo-root",
+            temp.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "\"source_revision\": \"rev-test\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"manifest_revision\": \"rev-test\"",
+        ));
 }
 
 fn sample_capabilities() -> DeviceCapabilities {
@@ -640,16 +693,26 @@ fn fixture_scheduler() -> serde_json::Value {
           "engine_id": "actor-engine-1",
           "backend": "zipml-rollout-test-fixture",
           "backend_version": "0.1.0",
-          "active_weight_version_label": "policy-v3",
+          "model_sync": {
+            "source_kind": "weight_refit",
+            "publication_id": "policy-pub-1",
+            "refit_id": "refit-1",
+            "policy_sequence": 3,
+            "method": "from_distributed",
+            "target_weight_version_label": "policy-v3",
+            "active_weight_version_label": "policy-v3",
+            "phase": "active",
+            "requested_at": "2026-07-01T00:00:00Z",
+            "started_at": "2026-07-01T00:00:01Z",
+            "completed_at": "2026-07-01T00:00:02Z",
+            "propagation_lag_ms": 42
+          },
           "determinism_mode": "deterministic",
           "paused_request_count": 2,
           "resumed_request_count": 5,
           "active_batch_count": 1,
           "pending_prompt_count": 3,
           "draining": false,
-          "refit_in_progress": true,
-          "refit_method": "from_distributed",
-          "refit_propagation_lag_ms": 42,
           "memory_regions": [{
             "region": "weights",
             "resident": true,
@@ -694,16 +757,26 @@ fn fixture_job_status() -> serde_json::Value {
           "engine_id": "actor-engine-1",
           "backend": "zipml-rollout-test-fixture",
           "backend_version": "0.1.0",
-          "active_weight_version_label": "policy-v3",
+          "model_sync": {
+            "source_kind": "weight_refit",
+            "publication_id": "policy-pub-1",
+            "refit_id": "refit-1",
+            "policy_sequence": 3,
+            "method": "from_distributed",
+            "target_weight_version_label": "policy-v3",
+            "active_weight_version_label": "policy-v3",
+            "phase": "active",
+            "requested_at": "2026-07-01T00:00:00Z",
+            "started_at": "2026-07-01T00:00:01Z",
+            "completed_at": "2026-07-01T00:00:02Z",
+            "propagation_lag_ms": 42
+          },
           "determinism_mode": "deterministic",
           "paused_request_count": 2,
           "resumed_request_count": 5,
           "active_batch_count": 1,
           "pending_prompt_count": 3,
           "draining": false,
-          "refit_in_progress": true,
-          "refit_method": "from_distributed",
-          "refit_propagation_lag_ms": 42,
           "memory_regions": [{
             "region": "weights",
             "resident": true,
@@ -908,7 +981,17 @@ fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Val
         "device_kind": "cuda",
         "device_id": "actor-1",
         "precision": "bf16",
-        "active_weight_version_label": "weights-42",
+        "model_sync": {
+          "source_kind": "policy_activation",
+          "publication_id": "pub-42",
+          "policy_sequence": 42,
+          "target_weight_version_label": "weights-42",
+          "active_weight_version_label": "weights-42",
+          "phase": "active",
+          "requested_at": "2026-07-01T00:00:00Z",
+          "started_at": "2026-07-01T00:00:01Z",
+          "completed_at": "2026-07-01T00:00:02Z"
+        },
         "failure_mode": null,
         "asset_validation": {
           "validated": true,
@@ -928,7 +1011,17 @@ fn fixture_rollout_worker_health(mode: &str, synthetic: bool) -> serde_json::Val
           "device_kind": "cuda",
           "device_id": "actor-1",
           "precision": "bf16",
-          "active_weight_version_label": "weights-42",
+          "model_sync": {
+            "source_kind": "policy_activation",
+            "publication_id": "pub-42",
+            "policy_sequence": 42,
+            "target_weight_version_label": "weights-42",
+            "active_weight_version_label": "weights-42",
+            "phase": "active",
+            "requested_at": "2026-07-01T00:00:00Z",
+            "started_at": "2026-07-01T00:00:01Z",
+            "completed_at": "2026-07-01T00:00:02Z"
+          },
           "failure_mode": null,
           "asset_validation": {
             "validated": true,
@@ -1036,7 +1129,7 @@ fn scheduler_status_renders_rollout_group_summary_in_text() {
         .success()
         .stdout(predicate::str::contains("role_group=group-1"))
         .stdout(predicate::str::contains("engine=actor-engine-1"))
-        .stdout(predicate::str::contains("refit_in_progress=true"));
+        .stdout(predicate::str::contains("model_sync_phase=Active"));
 }
 
 #[test]
@@ -1051,7 +1144,7 @@ fn job_status_renders_rollout_engine_summary_in_text() {
         .success()
         .stdout(predicate::str::contains("session=session-1"))
         .stdout(predicate::str::contains("rollout_engine=actor-engine-1"))
-        .stdout(predicate::str::contains("weights=policy-v3"));
+        .stdout(predicate::str::contains("weight_label=policy-v3"));
 }
 
 #[test]
@@ -1388,6 +1481,9 @@ fn rollout_live_gate_passes_when_runtime_and_verification_are_ready() {
 
 #[test]
 fn launch_training_assignment_reconstructs_bundle_launches_worker_and_persists_running_state() {
+    if !uv_available() {
+        return;
+    }
     let temp = TempDir::new().unwrap();
     let db = seed_live_training_assignment_control_plane(&temp);
     let control_plane = ControlPlane::open(&db).expect("open control plane");
@@ -1464,6 +1560,9 @@ fn launch_training_assignment_reconstructs_bundle_launches_worker_and_persists_r
 
 #[test]
 fn reconcile_training_assignment_runtime_persists_heartbeat_progress_and_completion() {
+    if !uv_available() {
+        return;
+    }
     let temp = TempDir::new().unwrap();
     let db = seed_live_training_assignment_control_plane(&temp);
     let control_plane = ControlPlane::open(&db).expect("open control plane");
@@ -1578,6 +1677,9 @@ fn reconcile_training_assignment_runtime_persists_heartbeat_progress_and_complet
 
 #[test]
 fn shutdown_training_assignment_runtime_completes_via_rpc_and_reconcile() {
+    if !uv_available() {
+        return;
+    }
     let temp = TempDir::new().unwrap();
     let db = seed_live_training_assignment_control_plane(&temp);
     let control_plane = ControlPlane::open(&db).expect("open control plane");

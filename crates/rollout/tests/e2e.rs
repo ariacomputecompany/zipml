@@ -429,7 +429,10 @@ fn rollout_engine_controls_pause_resume_memory_and_continue_generation() {
     assert_eq!(paused_status.paused_request_count, 1);
     assert_eq!(paused_status.resumed_request_count, 0);
     assert_eq!(
-        paused_status.active_weight_version_label.as_deref(),
+        paused_status
+            .model_sync
+            .as_ref()
+            .and_then(|status| status.active_weight_version_label.as_deref()),
         Some("weights-29")
     );
     assert!(paused_status
@@ -621,15 +624,27 @@ fn rollout_weight_refit_aborts_paused_requests_and_publishes_steps() {
         .any(|step| step.step_kind == RolloutRefitStepKind::RequestsAborted));
     let status = actor.rollout_engine_status();
     assert_eq!(
-        status.active_weight_version_label.as_deref(),
+        status
+            .model_sync
+            .as_ref()
+            .and_then(|sync| sync.active_weight_version_label.as_deref()),
         Some("weights-31b")
     );
     assert_eq!(
-        status.refit_method,
+        status.model_sync.as_ref().and_then(|sync| sync.method),
         Some(RolloutWeightRefitMethod::FromTensor)
     );
-    assert_eq!(status.refit_propagation_lag_ms, Some(9));
-    assert!(!status.refit_in_progress);
+    assert_eq!(
+        status
+            .model_sync
+            .as_ref()
+            .and_then(|sync| sync.propagation_lag_ms),
+        Some(9)
+    );
+    assert_eq!(
+        status.model_sync.as_ref().map(|sync| sync.phase),
+        Some(shared::ModelSyncPhase::Active)
+    );
 }
 
 #[test]
@@ -875,7 +890,10 @@ fn distributed_refit_failure_rolls_back_successful_actors_and_restores_paused_wo
         .actor_rollout_engine_status("actor-a")
         .expect("actor a status");
     assert_eq!(
-        actor_a_status.active_weight_version_label.as_deref(),
+        actor_a_status
+            .model_sync
+            .as_ref()
+            .and_then(|status| status.active_weight_version_label.as_deref()),
         Some("weights-51")
     );
     assert_eq!(
@@ -2145,7 +2163,13 @@ fn pytorch_rollout_backend_runs_against_live_torch_worker() {
         .expect("apply weight refit");
     assert_eq!(refit.weight_version_label, "live");
     let refit_status = actor.rollout_engine_status();
-    assert!(refit_status.active_weight_version_label.as_deref() == Some("live"));
+    assert_eq!(
+        refit_status
+            .model_sync
+            .as_ref()
+            .and_then(|status| status.active_weight_version_label.as_deref()),
+        Some("live")
+    );
 
     let _ = child.kill();
     let _ = child.wait();

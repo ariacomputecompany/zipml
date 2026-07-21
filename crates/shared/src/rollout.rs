@@ -48,6 +48,48 @@ pub enum RolloutWeightRefitMethod {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum ModelSyncPhase {
+    Pending,
+    Applying,
+    Active,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSyncSourceKind {
+    PolicyActivation,
+    WeightRefit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelSyncStatus {
+    pub source_kind: ModelSyncSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refit_id: Option<String>,
+    pub policy_sequence: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<RolloutWeightRefitMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_weight_version_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_weight_version_label: Option<String>,
+    pub phase: ModelSyncPhase,
+    pub requested_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub propagation_lag_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum RolloutRefitStepKind {
     Requested,
     RequestsAborted,

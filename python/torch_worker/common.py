@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+
+from .vendored_pytorch import require_torch, torch_is_available
 
 
 def utc_now() -> str:
@@ -45,15 +46,3 @@ def optional_env(name: str) -> str | None:
         return None
     stripped = value.strip()
     return stripped or None
-
-
-def torch_is_available() -> bool:
-    return importlib.util.find_spec("torch") is not None
-
-
-def require_torch() -> Any:
-    if not torch_is_available():
-        raise RuntimeError("torch is required for pytorch worker execution")
-    import torch  # type: ignore
-
-    return torch

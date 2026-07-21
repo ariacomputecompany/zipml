@@ -1579,11 +1579,10 @@ impl ControlPlane {
                 execution_island_id, model_version_id, workload_kind, role, ring_position,
                 assigned_capacity_units, backend_contract_hash, compatibility_class,
                 fast_path_eligible, island_class, transport_tier, backend, backend_version,
-                active_weight_version_label, bound_tokenizer_id, active_routing_artifact_id,
+                model_sync_json, bound_tokenizer_id, active_routing_artifact_id,
                 determinism_mode, paused_request_count, resumed_request_count,
-                active_batch_count, pending_prompt_count, draining, refit_in_progress,
-                refit_method, refit_propagation_lag_ms, memory_regions_json, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
+                active_batch_count, pending_prompt_count, draining, memory_regions_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
             ON CONFLICT(engine_id) DO UPDATE SET
                 device_id = excluded.device_id,
                 job_id = excluded.job_id,
@@ -1603,7 +1602,7 @@ impl ControlPlane {
                 transport_tier = excluded.transport_tier,
                 backend = excluded.backend,
                 backend_version = excluded.backend_version,
-                active_weight_version_label = excluded.active_weight_version_label,
+                model_sync_json = excluded.model_sync_json,
                 bound_tokenizer_id = excluded.bound_tokenizer_id,
                 active_routing_artifact_id = excluded.active_routing_artifact_id,
                 determinism_mode = excluded.determinism_mode,
@@ -1612,9 +1611,6 @@ impl ControlPlane {
                 active_batch_count = excluded.active_batch_count,
                 pending_prompt_count = excluded.pending_prompt_count,
                 draining = excluded.draining,
-                refit_in_progress = excluded.refit_in_progress,
-                refit_method = excluded.refit_method,
-                refit_propagation_lag_ms = excluded.refit_propagation_lag_ms,
                 memory_regions_json = excluded.memory_regions_json,
                 updated_at = excluded.updated_at",
             params![
@@ -1637,7 +1633,7 @@ impl ControlPlane {
                 enum_json(status.transport_tier)?,
                 status.backend,
                 status.backend_version,
-                status.active_weight_version_label,
+                status.model_sync.as_ref().map(serde_json::to_string).transpose()?,
                 status.bound_tokenizer_id,
                 status.active_routing_artifact_id,
                 enum_json(status.determinism_mode)?,
@@ -1646,9 +1642,6 @@ impl ControlPlane {
                 status.active_batch_count as i64,
                 status.pending_prompt_count as i64,
                 status.draining,
-                status.refit_in_progress,
-                status.refit_method.map(enum_json).transpose()?,
-                status.refit_propagation_lag_ms.map(|value| value as i64),
                 serde_json::to_string(&status.memory_regions)?,
                 status.updated_at,
             ],
@@ -4650,11 +4643,10 @@ impl ControlPlane {
         session_id: &str,
     ) -> Result<Option<RolloutEngineStatus>> {
         conn.query_row(
-            "SELECT engine_id, backend, backend_version, active_weight_version_label,
+            "SELECT engine_id, backend, backend_version, model_sync_json,
                     bound_tokenizer_id, active_routing_artifact_id, determinism_mode,
                     paused_request_count, resumed_request_count, active_batch_count,
-                    pending_prompt_count, draining, refit_in_progress, refit_method,
-                    refit_propagation_lag_ms, memory_regions_json
+                    pending_prompt_count, draining, memory_regions_json
              FROM rollout_engine_status_snapshots
              WHERE session_id = ?1
              ORDER BY updated_at DESC, engine_id ASC
@@ -4665,7 +4657,7 @@ impl ControlPlane {
                     engine_id: row.get(0)?,
                     backend: row.get(1)?,
                     backend_version: row.get(2)?,
-                    active_weight_version_label: row.get(3)?,
+                    model_sync: parse_json_column_opt(row.get(3)?)?,
                     bound_tokenizer_id: row.get(4)?,
                     active_routing_artifact_id: row.get(5)?,
                     determinism_mode: parse_json_column(row.get(6)?)?,
@@ -4674,12 +4666,7 @@ impl ControlPlane {
                     active_batch_count: row.get::<_, i64>(9)? as u32,
                     pending_prompt_count: row.get::<_, i64>(10)? as u32,
                     draining: row.get(11)?,
-                    refit_in_progress: row.get(12)?,
-                    refit_method: parse_json_column_opt(row.get(13)?)?,
-                    refit_propagation_lag_ms: row
-                        .get::<_, Option<i64>>(14)?
-                        .map(|value| value as u64),
-                    memory_regions: parse_json_column(row.get(15)?)?,
+                    memory_regions: parse_json_column(row.get(12)?)?,
                 })
             },
         )
@@ -4696,11 +4683,10 @@ impl ControlPlane {
             "SELECT group_id, session_id, job_id, model_version_id, workload_kind, role,
                     execution_island_id, compatibility_class, backend_contract_hash,
                     fast_path_eligible, island_class, transport_tier, engine_id, backend,
-                    backend_version, active_weight_version_label, bound_tokenizer_id,
+                    backend_version, model_sync_json, bound_tokenizer_id,
                     active_routing_artifact_id, determinism_mode, paused_request_count,
                     resumed_request_count, active_batch_count, pending_prompt_count,
-                    draining, refit_in_progress, refit_method, refit_propagation_lag_ms,
-                    memory_regions_json
+                    draining, memory_regions_json
              FROM rollout_engine_status_snapshots
              WHERE network_id = ?1
              ORDER BY updated_at DESC, engine_id ASC",
@@ -4731,10 +4717,7 @@ impl ControlPlane {
                 row.get::<_, i64>(21)? as u32,
                 row.get::<_, i64>(22)? as u32,
                 row.get::<_, bool>(23)?,
-                row.get::<_, bool>(24)?,
-                parse_json_column_opt(row.get(25)?)?,
-                row.get::<_, Option<i64>>(26)?.map(|value| value as u64),
-                parse_json_column(row.get(27)?)?,
+                parse_json_column(row.get(24)?)?,
             ))
         })?;
 
@@ -4756,7 +4739,7 @@ impl ControlPlane {
                 engine_id,
                 backend,
                 backend_version,
-                active_weight_version_label,
+                model_sync_json,
                 bound_tokenizer_id,
                 active_routing_artifact_id,
                 determinism_mode,
@@ -4765,9 +4748,6 @@ impl ControlPlane {
                 active_batch_count,
                 pending_prompt_count,
                 draining,
-                refit_in_progress,
-                refit_method,
-                refit_propagation_lag_ms,
                 memory_regions,
             ) = row?;
 
@@ -4802,7 +4782,7 @@ impl ControlPlane {
                         engine_id,
                         backend,
                         backend_version,
-                        active_weight_version_label,
+                        model_sync: parse_json_column_opt(model_sync_json)?,
                         bound_tokenizer_id,
                         active_routing_artifact_id,
                         determinism_mode,
@@ -4811,9 +4791,6 @@ impl ControlPlane {
                         active_batch_count,
                         pending_prompt_count,
                         draining,
-                        refit_in_progress,
-                        refit_method,
-                        refit_propagation_lag_ms,
                         memory_regions,
                     }),
                 },

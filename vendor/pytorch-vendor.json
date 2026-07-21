@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "zipml.vendor.pytorch.v0",
+  "name": "pytorch",
+  "source": "https://github.com/pytorch/pytorch.git",
+  "tag": "v2.13.0",
+  "revision": "cf30153c4c131c8164ee7798e5022d810682e2cb",
+  "sourceRoot": "./pytorch",
+  "runtimePolicy": {
+    "importBuiltSourceOnly": true,
+    "fallbackToInstalledTorchUntilLocalBuildExists": true,
+    "reason": "Raw PyTorch source shadows torch wheels but cannot import until torch._C is built."
+  }
+}

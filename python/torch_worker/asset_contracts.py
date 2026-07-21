@@ -154,6 +154,7 @@ def normalize_preference_assets(
     seed = _require_json_dict(request, "seed")
     job = _require_json_dict(seed, "job")
     contract = _require_json_dict(seed, "contract")
+    version_binding = _require_json_dict(contract, "version_binding")
     method = _require_string(contract, "method").lower()
     if method not in _PREFERENCE_METHODS:
         raise ValueError(f"unsupported preference method {method!r}")
@@ -200,20 +201,29 @@ def normalize_preference_assets(
     if not reference_state:
         raise ValueError("preference reference_model state must be a non-empty object")
 
-    job_model_version_id = _require_string(job, "model_version_id")
-    job_reference_model_version_id = _require_string(job, "reference_model_version_id")
+    policy_binding_model_version_id = _require_string(
+        version_binding, "policy_model_version_id"
+    )
+    reference_binding_model_version_id = _require_string(
+        version_binding, "reference_model_version_id"
+    )
     policy_model_version_id = _require_optional_string(policy_model, "model_version_id")
     reference_model_version_id = _require_optional_string(
         reference_model, "model_version_id"
     )
-    if policy_model_version_id is not None and policy_model_version_id != job_model_version_id:
-        raise ValueError("preference policy_model asset does not match job model_version_id")
     if (
-        reference_model_version_id is not None
-        and reference_model_version_id != job_reference_model_version_id
+        policy_model_version_id is not None
+        and policy_model_version_id != policy_binding_model_version_id
     ):
         raise ValueError(
-            "preference reference_model asset does not match job reference_model_version_id"
+            "preference policy_model asset does not match binding policy_model_version_id"
+        )
+    if (
+        reference_model_version_id is not None
+        and reference_model_version_id != reference_binding_model_version_id
+    ):
+        raise ValueError(
+            "preference reference_model asset does not match binding reference_model_version_id"
         )
 
     tokenizer_revision = _require_optional_string(model_config, "tokenizer_revision") or sha256_json(
@@ -279,7 +289,7 @@ def normalize_preference_assets(
     }
     normalized["manifest"] = _manifest_contract(
         runtime_family="preference",
-        model_version_id=job_model_version_id,
+        model_version_id=_require_string(job, "model_version_id"),
         adapter_version_id=None,
         execution={
             "backend": "pytorch",

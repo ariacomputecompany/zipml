@@ -9,11 +9,12 @@ use crate::{
     PreferenceWindowResult, PreparedPreferenceStep, RuntimeCheckpoint,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use shared::{
-    ExternalTrainerBackend, TrainerWorkerArtifactStartPayload, TrainerWorkerCheckpointPayload,
-    TrainerWorkerKind, TrainerWorkerPayload, TrainerWorkerProtocol,
-    TrainerWorkerPublicationPayload, TrainerWorkerRequestPayload, TrainerWorkerRpcMethod,
-    TrainerWorkerRpcRequest, TrainerWorkerRpcResponse,
+    ExternalTrainerBackend, TrainerWorkerCheckpointPayload, TrainerWorkerKind,
+    TrainerWorkerPayload, TrainerWorkerProtocol, TrainerWorkerPublicationPayload,
+    TrainerWorkerRequestPayload, TrainerWorkerRpcMethod, TrainerWorkerRpcRequest,
+    TrainerWorkerRpcResponse, TrainerWorkerStartPayload,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -663,14 +664,17 @@ impl PreferenceTrainerBackend for PytorchPreferenceBackend {
         &mut self,
         request: &BackendStartRequest,
     ) -> Result<BackendSession, PreferenceRuntimeError> {
+        let (assets, config) =
+            prepare_preference_worker_start_contract(&self.artifact_root, request)?;
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Preference,
-                TrainerWorkerArtifactStartPayload {
+                TrainerWorkerStartPayload {
                     request: request.clone(),
-                    artifact_root: self.artifact_root.clone(),
+                    assets,
+                    config,
                 },
             ),
         )
@@ -764,6 +768,91 @@ fn learning_rate_for_method(method: PreferenceOptimizationMethod) -> f64 {
         PreferenceOptimizationMethod::Kto => 0.03,
         PreferenceOptimizationMethod::OnlineDpo => 0.015,
     }
+}
+
+fn prepare_preference_worker_start_contract(
+    artifact_root: &Path,
+    request: &BackendStartRequest,
+) -> Result<(Value, Value), PreferenceRuntimeError> {
+    let asset_root = artifact_root
+        .join("assets")
+        .join(&request.seed.job.job_id)
+        .join(&request.seed.contract.version_binding.binding_id);
+    fs::create_dir_all(&asset_root).map_err(io_error)?;
+
+    let config_path = asset_root.join("decoder_config.json");
+    let policy_path = asset_root.join("policy_model.json");
+    let reference_path = asset_root.join("reference_model.json");
+    write_json(
+        config_path.clone(),
+        &json!({
+            "model_family": "decoder_only_transformer_v1",
+            "vocab_size": 4,
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "max_sequence_length": 16,
+            "layer_norm_epsilon": 0.00001,
+        }),
+    )?;
+    let model_state = decoder_only_preference_state();
+    write_json(policy_path.clone(), &json!({ "state": model_state }))?;
+    write_json(reference_path.clone(), &json!({ "state": model_state }))?;
+
+    let binding = &request.seed.contract.version_binding;
+    let assets = json!({
+        "tokenizer": {
+            "vocab": ["<pad>", "<bos>", "<eos>", "<unk>"],
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "unk_token_id": 3,
+        },
+        "model_config": {
+            "path": config_path,
+            "revision_identity": format!("{}:decoder-config", binding.policy_publication_id),
+            "tokenizer_revision": format!("{}:tokenizer", binding.policy_publication_id),
+        },
+        "policy_model": {
+            "path": policy_path,
+            "revision_identity": binding.policy_publication_id,
+            "model_version_id": binding.policy_model_version_id,
+        },
+        "reference_model": {
+            "path": reference_path,
+            "revision_identity": binding.reference_publication_id,
+            "model_version_id": binding.reference_model_version_id,
+        },
+    });
+    let config = json!({
+        "artifact_root": artifact_root,
+        "precision": "float32",
+        "learning_rate": learning_rate_for_method(request.seed.contract.method),
+        "weight_decay": 0.0,
+        "max_grad_norm": 1.0,
+        "beta": beta_for_method(request.seed.contract.method),
+    });
+    Ok((assets, config))
+}
+
+fn decoder_only_preference_state() -> Value {
+    json!({
+        "model.embed_tokens.weight": vec![vec![0.0; 8]; 4],
+        "model.embed_positions.weight": vec![vec![0.0; 8]; 16],
+        "model.norm.weight": vec![1.0; 8],
+        "model.layers.0.input_layernorm.weight": vec![1.0; 8],
+        "model.layers.0.self_attn.q_proj.weight": vec![vec![0.0; 8]; 8],
+        "model.layers.0.self_attn.k_proj.weight": vec![vec![0.0; 8]; 8],
+        "model.layers.0.self_attn.v_proj.weight": vec![vec![0.0; 8]; 8],
+        "model.layers.0.self_attn.o_proj.weight": vec![vec![0.0; 8]; 8],
+        "model.layers.0.post_attention_layernorm.weight": vec![1.0; 8],
+        "model.layers.0.mlp.gate_proj.weight": vec![vec![0.0; 8]; 16],
+        "model.layers.0.mlp.up_proj.weight": vec![vec![0.0; 8]; 16],
+        "model.layers.0.mlp.down_proj.weight": vec![vec![0.0; 16]; 8],
+        "lm_head.weight": vec![vec![0.0; 8]; 4],
+        "lm_head.bias": vec![0.0; 4],
+    })
 }
 
 fn micros_to_float(value: i64) -> f64 {
@@ -960,6 +1049,19 @@ mod tests {
                 request.payload["request"]["seed"]["job"]["job_id"],
                 "job-pref-demo"
             );
+            assert_eq!(
+                request.payload["assets"]["policy_model"]["model_version_id"],
+                "policy-v2"
+            );
+            assert_eq!(
+                request.payload["assets"]["reference_model"]["model_version_id"],
+                "policy-v1"
+            );
+            assert_eq!(request.payload["config"]["precision"], "float32");
+            assert!(request.payload["config"]["artifact_root"]
+                .as_str()
+                .expect("artifact root string")
+                .ends_with("artifacts"));
 
             let response = TrainerWorkerRpcResponse {
                 request_id: request.request_id.clone(),
@@ -1146,7 +1248,7 @@ mod tests {
             .join("artifacts")
             .join("checkpoints")
             .join("pref-live-ckpt")
-            .join("state.json")
+            .join("training_state.pt")
             .exists());
         assert!(workspace
             .path()

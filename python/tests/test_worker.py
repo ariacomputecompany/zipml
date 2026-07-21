@@ -725,9 +725,14 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     "seed": {
                         "job": {
                             "model_version_id": "model-v1",
-                            "reference_model_version_id": "ref-v1",
                         },
-                        "contract": {"method": "dpo"},
+                        "contract": {
+                            "method": "dpo",
+                            "version_binding": {
+                                "policy_model_version_id": "model-v1",
+                                "reference_model_version_id": "ref-v1",
+                            },
+                        },
                     }
                 },
                 assets={
@@ -994,7 +999,11 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 },
                                 "contract": {
                                     "method": "dpo",
-                                    "version_binding": {"binding_id": "bind-1"},
+                                    "version_binding": {
+                                        "binding_id": "bind-1",
+                                        "policy_model_version_id": "model-v1",
+                                        "reference_model_version_id": "ref-model-v1",
+                                    },
                                 },
                             }
                         },
@@ -1566,7 +1575,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "prompt_text": "hello world",
                                 "input_token_count": 24,
                                 "max_output_tokens": 32,
-                            }
+                            },
                         ],
                     },
                 }
@@ -2312,7 +2321,13 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "prompt_text": "hello world",
                                 "input_token_count": 24,
                                 "max_output_tokens": 32,
-                            }
+                            },
+                            {
+                                "prompt_id": "prompt-2",
+                                "prompt_text": "unsafe sample",
+                                "input_token_count": 16,
+                                "max_output_tokens": 24,
+                            },
                         ],
                     },
                 }
@@ -2329,16 +2344,22 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                         "shard": {"routing_provenance": {"expert_count": 1}},
                         "prompts": [
                             {
+                                "prompt_id": "prompt-1",
+                                "prompt_text": "hello world",
+                                "input_token_count": 24,
+                                "max_output_tokens": 32,
+                            },
+                            {
                                 "prompt_id": "prompt-2",
                                 "prompt_text": "unsafe sample",
                                 "input_token_count": 16,
                                 "max_output_tokens": 24,
-                            }
+                            },
                         ],
                     },
                 }
             )
-            self.assertEqual(verify["payload"]["results"][0]["verdict"], "reject")
+            self.assertEqual(verify["payload"]["results"][1]["verdict"], "reject")
 
             handoff = runtime.handle_request(
                 {
@@ -2454,7 +2475,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "started_at": "2026-07-02T00:00:00Z",
                         },
                         "assets": rollout_asset_manifest(root, "manifest-rollout-v4"),
-                        "config": {"artifact_root": str(root / "rollout-artifacts")},
+                        "config": {"artifact_root": str(root / "artifacts")},
                     },
                 }
             )

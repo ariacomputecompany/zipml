@@ -1,5 +1,6 @@
 use crate::types::{RlLearnerCheckpoint, RlRuntimeConfig, RlRuntimeError, RlRuntimeIdentity};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use shared::{
     ExternalTrainerBackend, ReplayTrace, RlPolicyPublicationRecord, RolloutSampleTrace,
     RolloutTraceEnvelope, TrainerWorkerCheckpointPayload, TrainerWorkerKind, TrainerWorkerPayload,
@@ -161,7 +162,7 @@ pub struct NativeRlConfig {
 impl Default for NativeRlConfig {
     fn default() -> Self {
         Self {
-            algorithm: NativeRlAlgorithm::Ppo,
+            algorithm: NativeRlAlgorithm::Grpo,
             learning_rate_micros: 50_000,
             clip_range_micros: 200_000,
             value_loss_coef_micros: 500_000,
@@ -988,6 +989,249 @@ impl RlTrainerBackend for NativeRlTrainerBackend {
     }
 }
 
+fn prepare_rl_worker_start_contract(
+    assets: &NativeRlTrainerAssets,
+    config: &NativeRlConfig,
+    request: &BackendStartRequest,
+) -> Result<(Value, Value, Value), RlRuntimeError> {
+    let reference_model_version_id =
+        assets.reference_model_version_id.as_ref().ok_or_else(|| {
+            RlRuntimeError::Backend(
+                "pytorch rl backend requires reference_model_version_id".to_string(),
+            )
+        })?;
+    if assets.model_version_id != request.identity.job.model_version_id {
+        return Err(RlRuntimeError::Backend(
+            "pytorch rl model asset does not match job model_version_id".to_string(),
+        ));
+    }
+
+    let asset_root = config
+        .artifact_root
+        .join("assets")
+        .join(&request.identity.job.job_id)
+        .join(&assets.model_version_id)
+        .join(reference_model_version_id);
+    fs::create_dir_all(&asset_root).map_err(io_error)?;
+    let config_path = asset_root.join("decoder_config.json");
+    let policy_path = asset_root.join("policy_model.json");
+    let reference_path = asset_root.join("reference_model.json");
+    let revision_identity = format!(
+        "{}:{}:{}",
+        request.identity.job.job_id, assets.model_version_id, reference_model_version_id
+    );
+    write_json(
+        &config_path,
+        &json!({
+            "model_family": "decoder_only_transformer_v1",
+            "vocab_size": rl_worker_vocab().len(),
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "max_sequence_length": 64,
+            "layer_norm_epsilon": 0.00001,
+            "scoring_pooling": "last_token",
+            "revision_identity": revision_identity,
+        }),
+    )?;
+    let policy_state = decoder_only_rl_state(rl_worker_vocab().len(), 16, 32, 64);
+    let reference_state = decoder_only_rl_state(rl_worker_vocab().len(), 16, 32, 64);
+    write_json(&policy_path, &json!({ "state": policy_state }))?;
+    write_json(&reference_path, &json!({ "state": reference_state }))?;
+
+    let mut worker_request = serde_json::to_value(request).map_err(json_error)?;
+    let job = worker_request
+        .get_mut("identity")
+        .and_then(Value::as_object_mut)
+        .and_then(|identity| identity.get_mut("job"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            RlRuntimeError::Backend("rl worker request missing identity.job".to_string())
+        })?;
+    job.insert(
+        "reference_model_version_id".to_string(),
+        Value::String(reference_model_version_id.clone()),
+    );
+    if let Some(reward_model_version_id) = &assets.reward_model_version_id {
+        job.insert(
+            "reward_model_version_id".to_string(),
+            Value::String(reward_model_version_id.clone()),
+        );
+    }
+    if let Some(verifier_model_version_id) = &assets.verifier_model_version_id {
+        job.insert(
+            "verifier_model_version_id".to_string(),
+            Value::String(verifier_model_version_id.clone()),
+        );
+    }
+
+    let worker_assets = json!({
+        "tokenizer": {
+            "vocab": rl_worker_vocab(),
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "unk_token_id": 3,
+        },
+        "model_config": {
+            "path": config_path,
+            "revision_identity": revision_identity,
+            "tokenizer_revision": revision_identity,
+        },
+        "policy_model": {
+            "path": policy_path,
+            "revision_identity": revision_identity,
+            "model_version_id": assets.model_version_id,
+        },
+        "reference_model": {
+            "path": reference_path,
+            "revision_identity": revision_identity,
+            "model_version_id": reference_model_version_id,
+        },
+    });
+    let mut worker_config = serde_json::to_value(config).map_err(json_error)?;
+    let worker_config_object = worker_config
+        .as_object_mut()
+        .ok_or_else(|| RlRuntimeError::Backend("rl worker config must be an object".to_string()))?;
+    worker_config_object.insert(
+        "precision".to_string(),
+        Value::String("float32".to_string()),
+    );
+    worker_config_object.insert(
+        "weight_decay".to_string(),
+        Value::Number(serde_json::Number::from(0)),
+    );
+
+    Ok((worker_request, worker_assets, worker_config))
+}
+
+fn rl_worker_vocab() -> Vec<&'static str> {
+    vec![
+        "<pad>",
+        "<bos>",
+        "<eos>",
+        "<unk>",
+        "first",
+        "second",
+        "prompt",
+        "completion",
+        "hello",
+        "world",
+        "unsafe",
+        "sample",
+        "response",
+        "verified",
+        "approved",
+        "blocked",
+    ]
+}
+
+fn decoder_only_rl_state(
+    vocab_size: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    max_sequence_length: usize,
+) -> Value {
+    json!({
+        "model.embed_tokens.weight": matrix(vocab_size, hidden_size, 0.0),
+        "model.embed_positions.weight": matrix(max_sequence_length, hidden_size, 0.0),
+        "model.norm.weight": vector(hidden_size, 1.0),
+        "model.layers.0.input_layernorm.weight": vector(hidden_size, 1.0),
+        "model.layers.0.self_attn.q_proj.weight": matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.k_proj.weight": matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.v_proj.weight": matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.o_proj.weight": matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.post_attention_layernorm.weight": vector(hidden_size, 1.0),
+        "model.layers.0.mlp.gate_proj.weight": matrix(intermediate_size, hidden_size, 0.0),
+        "model.layers.0.mlp.up_proj.weight": matrix(intermediate_size, hidden_size, 0.0),
+        "model.layers.0.mlp.down_proj.weight": matrix(hidden_size, intermediate_size, 0.0),
+        "lm_head.weight": matrix(vocab_size, hidden_size, 0.0),
+        "lm_head.bias": vector(vocab_size, 0.0),
+    })
+}
+
+fn matrix(rows: usize, cols: usize, value: f32) -> Vec<Vec<f32>> {
+    vec![vec![value; cols]; rows]
+}
+
+fn vector(len: usize, value: f32) -> Vec<f32> {
+    vec![value; len]
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<(), RlRuntimeError> {
+    fs::write(path, serde_json::to_vec_pretty(value).map_err(json_error)?).map_err(io_error)
+}
+
+fn prepare_rl_worker_update_request(
+    request: &BackendUpdateRequest,
+) -> Result<Value, RlRuntimeError> {
+    let mut admitted_replays = Vec::new();
+    for replay in &request.admitted_replays {
+        let envelope = load_rollout_envelope(replay).ok_or_else(|| {
+            RlRuntimeError::Backend(format!(
+                "pytorch rl update requires canonical rollout trace envelope for replay {}",
+                replay.replay_trace_id
+            ))
+        })?;
+        let mut rollout_samples = Vec::new();
+        for sample in &envelope.samples {
+            let reward_score_micros = sample
+                .reward
+                .as_ref()
+                .ok_or_else(|| {
+                    RlRuntimeError::Backend(format!(
+                        "pytorch rl replay {} sample {} missing reward attachment",
+                        replay.replay_trace_id, sample.prompt_id
+                    ))
+                })?
+                .score_micros;
+            let verifier_verdict = sample
+                .verifier
+                .as_ref()
+                .ok_or_else(|| {
+                    RlRuntimeError::Backend(format!(
+                        "pytorch rl replay {} sample {} missing verifier attachment",
+                        replay.replay_trace_id, sample.prompt_id
+                    ))
+                })?
+                .verdict
+                .clone();
+            let policy_logprob_micros = sample.policy_logprob_micros.ok_or_else(|| {
+                RlRuntimeError::Backend(format!(
+                    "pytorch rl replay {} sample {} missing policy_logprob_micros",
+                    replay.replay_trace_id, sample.prompt_id
+                ))
+            })?;
+            rollout_samples.push(json!({
+                "prompt_id": sample.prompt_id,
+                "prompt_text": sample.prompt_text,
+                "completion_text": sample.completion_text,
+                "completion_token_ids": sample.completion_token_ids,
+                "output_token_count": sample.output_token_count,
+                "policy_logprob_micros": policy_logprob_micros,
+                "reference_logprob_micros": sample.reference_logprob_micros,
+                "reward_score_micros": reward_score_micros,
+                "verifier_verdict": verifier_verdict,
+                "route_instability_event": false,
+            }));
+        }
+        admitted_replays.push(json!({
+            "replay_trace_id": envelope.replay_trace_id,
+            "rollout_session_id": replay.rollout_session_id,
+            "sample_count": envelope.sample_count,
+            "token_count": envelope.token_count,
+            "target_policy_sequence": request.target_policy_sequence,
+            "rollout_samples": rollout_samples,
+        }));
+    }
+    Ok(json!({
+        "update_id": request.update_id,
+        "target_policy_sequence": request.target_policy_sequence,
+        "admitted_replays": admitted_replays,
+    }))
+}
+
 impl RlTrainerBackend for PytorchRlTrainerBackend {
     fn backend_name(&self) -> &'static str {
         "pytorch_rl"
@@ -997,15 +1241,17 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         &mut self,
         request: &BackendStartRequest,
     ) -> Result<BackendSession, RlRuntimeError> {
+        let (worker_request, assets, config) =
+            prepare_rl_worker_start_contract(&self.assets, &self.config, request)?;
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
                 TrainerWorkerStartPayload {
-                    request: request.clone(),
-                    assets: self.assets.clone(),
-                    config: self.config.clone(),
+                    request: worker_request,
+                    assets,
+                    config,
                 },
             ),
         )
@@ -1034,13 +1280,14 @@ impl RlTrainerBackend for PytorchRlTrainerBackend {
         session: &BackendSession,
         request: &BackendUpdateRequest,
     ) -> Result<BackendUpdateResult, RlRuntimeError> {
+        let worker_request = prepare_rl_worker_update_request(request)?;
         self.rpc(
             TrainerWorkerRpcMethod::RunRlUpdate,
             Some(&session.session_id),
             &TrainerWorkerPayload::new(
                 TrainerWorkerKind::Rl,
                 TrainerWorkerRequestPayload {
-                    request: request.clone(),
+                    request: worker_request,
                 },
             ),
         )
@@ -1844,7 +2091,7 @@ mod tests {
         assert!(root
             .join("checkpoints")
             .join("ckpt-live")
-            .join("state.json")
+            .join("training_state.pt")
             .exists());
         assert!(root.join("publications").join("pub-live.json").exists());
 
@@ -2091,6 +2338,8 @@ mod tests {
             samples: vec![
                 RolloutSampleTrace {
                     prompt_id: "p1".to_string(),
+                    prompt_text: "first prompt".to_string(),
+                    completion_token_ids: vec![101, 102, 103, 104],
                     input_token_count: 12,
                     output_token_count: 20,
                     total_token_count: 32,
@@ -2114,6 +2363,8 @@ mod tests {
                 },
                 RolloutSampleTrace {
                     prompt_id: "p2".to_string(),
+                    prompt_text: "second prompt".to_string(),
+                    completion_token_ids: vec![201, 202, 203, 204],
                     input_token_count: 10,
                     output_token_count: 18,
                     total_token_count: 28,

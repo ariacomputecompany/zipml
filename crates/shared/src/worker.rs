@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::architecture::{ExternalTrainerBackend, RuntimeFamily};
+use crate::rollout::ModelSyncStatus;
 use crate::runtime::{RoleKind, WorkloadKind};
 use crate::scheduler::SchedulerBlockedReason;
 
@@ -457,7 +458,7 @@ pub struct TrainerWorkerExecutionSurface {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_weight_version_label: Option<String>,
+    pub model_sync: Option<ModelSyncStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

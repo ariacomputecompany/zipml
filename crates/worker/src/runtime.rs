@@ -426,7 +426,10 @@ mod tests {
             DrainCoordinatorConfig::default(),
         )
         .expect("host");
-        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
         let python_root = workspace_root.join("python");
         let job = sample_training_job(ExternalTrainerBackend::PytorchWorker);
 

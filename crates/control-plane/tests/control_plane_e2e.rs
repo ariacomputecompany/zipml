@@ -14,19 +14,20 @@ use shared::{
     DeviceCapabilities, DeviceConnectivityState, DirectCandidateScope, DirectCandidateSource,
     DirectCandidateTransport, DirectPeerCandidate, EvaluationResult, ExecutionPlan,
     ExecutionProviderInfo, ExecutionProviderKind, ExternalTrainerBackend, GateStatus,
-    HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelVersion, NetworkConnectivity,
-    PeerConnectivityPolicyRecord, PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord,
-    PersistedWorkSessionRecord, ProviderCompatibilityClass, RecoveryEventRecord,
-    RecoveryFailureKind, RecoveryRoleState, RegisterDeviceRequest, ReplayDedupRecordRow,
-    ReplayDedupScope, ReplayIntegrityStatus, ReplayTrace, ReplayTraceIndexRecord,
-    ReplayTraceIngestionRecord, ReplayTraceState, RestoreOperationRecord, RestoreTargetKind,
-    RetentionClass, RetentionPolicyRecord, RoleAssignment, RoleKind, RolePermissionPolicyRecord,
-    RolloutDeterminismMode, RolloutEngineMemoryRegionStatus, RolloutMemoryRegion,
-    RolloutWeightRefitMethod, RuntimeFamily, RuntimeMode, RuntimeOwnershipMode,
-    SchedulerEventRecord, SensitiveActionKind, SubmitWorkRequest, Tier, TransportCapabilityTier,
-    TransportPolicy, VerificationMetricSnapshot, VerificationProviderShape, VerificationRunSummary,
-    VerificationRunnerKind, WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord,
-    WorkSchedulingPolicy, WorkSegment, WorkerTrustRecord, WorkloadKind,
+    HeartbeatRequest, IntegrityAlgorithm, MemoryModel, ModelSyncPhase, ModelSyncSourceKind,
+    ModelSyncStatus, ModelVersion, NetworkConnectivity, PeerConnectivityPolicyRecord,
+    PersistedCheckpointRecord, PersistedRolloutEngineStatusRecord, PersistedWorkSessionRecord,
+    ProviderCompatibilityClass, RecoveryEventRecord, RecoveryFailureKind, RecoveryRoleState,
+    RegisterDeviceRequest, ReplayDedupRecordRow, ReplayDedupScope, ReplayIntegrityStatus,
+    ReplayTrace, ReplayTraceIndexRecord, ReplayTraceIngestionRecord, ReplayTraceState,
+    RestoreOperationRecord, RestoreTargetKind, RetentionClass, RetentionPolicyRecord,
+    RoleAssignment, RoleKind, RolePermissionPolicyRecord, RolloutDeterminismMode,
+    RolloutEngineMemoryRegionStatus, RolloutMemoryRegion, RolloutWeightRefitMethod, RuntimeFamily,
+    RuntimeMode, RuntimeOwnershipMode, SchedulerEventRecord, SensitiveActionKind,
+    SubmitWorkRequest, Tier, TransportCapabilityTier, TransportPolicy, VerificationMetricSnapshot,
+    VerificationProviderShape, VerificationRunSummary, VerificationRunnerKind,
+    WorkAssignmentRecord, WorkClaimMode, WorkLeaseRecord, WorkSchedulingPolicy, WorkSegment,
+    WorkerTrustRecord, WorkloadKind,
 };
 use tempfile::tempdir;
 
@@ -356,7 +357,21 @@ fn engineer_two_flow_is_durable_and_queryable() {
             transport_tier: TransportCapabilityTier::DirectPreferred,
             backend: "zipml-rollout-test-fixture".to_string(),
             backend_version: "0.1.0".to_string(),
-            active_weight_version_label: Some("policy-v3".to_string()),
+            model_sync: Some(ModelSyncStatus {
+                source_kind: ModelSyncSourceKind::WeightRefit,
+                publication_id: Some("policy-pub-1".to_string()),
+                refit_id: Some("refit-1".to_string()),
+                policy_sequence: 3,
+                method: Some(RolloutWeightRefitMethod::FromDistributed),
+                target_weight_version_label: Some("policy-v3".to_string()),
+                active_weight_version_label: Some("policy-v3".to_string()),
+                phase: ModelSyncPhase::Active,
+                requested_at: "2026-07-01T00:00:00Z".to_string(),
+                started_at: Some("2026-07-01T00:00:01Z".to_string()),
+                completed_at: Some("2026-07-01T00:00:02Z".to_string()),
+                propagation_lag_ms: Some(42),
+                last_error: None,
+            }),
             bound_tokenizer_id: Some("tok-r1".to_string()),
             active_routing_artifact_id: Some("route-artifact-1".to_string()),
             determinism_mode: RolloutDeterminismMode::Deterministic,
@@ -365,9 +380,6 @@ fn engineer_two_flow_is_durable_and_queryable() {
             active_batch_count: 3,
             pending_prompt_count: 7,
             draining: false,
-            refit_in_progress: true,
-            refit_method: Some(RolloutWeightRefitMethod::FromDistributed),
-            refit_propagation_lag_ms: Some(42),
             memory_regions: vec![
                 RolloutEngineMemoryRegionStatus {
                     region: RolloutMemoryRegion::Weights,
@@ -542,7 +554,10 @@ fn engineer_two_flow_is_durable_and_queryable() {
     let rollout_engine = session.rollout_engine.as_ref().expect("rollout engine");
     assert_eq!(session.state_owner_device_id, "device-1");
     assert_eq!(
-        rollout_engine.active_weight_version_label,
+        rollout_engine
+            .model_sync
+            .as_ref()
+            .and_then(|status| status.active_weight_version_label.clone()),
         Some("policy-v3".to_string())
     );
     assert_eq!(rollout_engine.bound_tokenizer_id.as_deref(), Some("tok-r1"));
@@ -560,7 +575,7 @@ fn engineer_two_flow_is_durable_and_queryable() {
             .as_ref()
             .map(|engine| {
                 (
-                    engine.refit_method,
+                    engine.model_sync.as_ref().and_then(|status| status.method),
                     engine.active_batch_count,
                     engine.pending_prompt_count,
                     engine.active_routing_artifact_id.as_deref(),
@@ -636,13 +651,10 @@ CREATE TABLE rollout_engine_status_snapshots (
     transport_tier TEXT NOT NULL,
     backend TEXT NOT NULL,
     backend_version TEXT NOT NULL,
-    active_weight_version_label TEXT,
+    model_sync_json TEXT,
     determinism_mode TEXT NOT NULL,
     paused_request_count INTEGER NOT NULL,
     resumed_request_count INTEGER NOT NULL,
-    refit_in_progress INTEGER NOT NULL,
-    refit_method TEXT,
-    refit_propagation_lag_ms INTEGER,
     memory_regions_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

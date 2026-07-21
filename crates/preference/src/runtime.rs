@@ -310,6 +310,9 @@ pub fn demo_window_source(workload_kind: WorkloadKind) -> InMemoryPreferenceWind
             };
             examples.push(PreferenceExample {
                 example_id: format!("{}:{pair_index}", step.window.window_id),
+                prompt_text: format!("<bos> preference prompt {ordinal}"),
+                chosen_text: "<bos> good <eos>".to_string(),
+                rejected_text: "<bos> bad <eos>".to_string(),
                 chosen_logprob_micros: 2_200_000 + base + method_shift,
                 rejected_logprob_micros: 1_700_000 + base / 2,
                 reference_chosen_logprob_micros: 2_050_000 + base / 2,

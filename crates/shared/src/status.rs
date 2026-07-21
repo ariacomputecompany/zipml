@@ -14,7 +14,7 @@ use crate::observability::{
     RoleTelemetrySnapshot, SchedulerTelemetrySnapshot, StructuredEvent, TransportTelemetrySnapshot,
 };
 use crate::provider::{BackendContractDescriptor, ProviderCompatibilityClass};
-use crate::rollout::{RolloutDeterminismMode, RolloutMemoryRegion, RolloutWeightRefitMethod};
+use crate::rollout::{ModelSyncStatus, RolloutDeterminismMode, RolloutMemoryRegion};
 use crate::runtime::{
     ExecutionIslandClass, ExecutionPlan, RoleKind, TransportCapabilityTier, WorkloadKind,
 };
@@ -251,7 +251,7 @@ pub struct RolloutEngineStatus {
     pub backend: String,
     pub backend_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_weight_version_label: Option<String>,
+    pub model_sync: Option<ModelSyncStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_tokenizer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,11 +262,6 @@ pub struct RolloutEngineStatus {
     pub active_batch_count: u32,
     pub pending_prompt_count: u32,
     pub draining: bool,
-    pub refit_in_progress: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refit_method: Option<RolloutWeightRefitMethod>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refit_propagation_lag_ms: Option<u64>,
     #[serde(default)]
     pub memory_regions: Vec<RolloutEngineMemoryRegionStatus>,
 }

@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -155,6 +156,35 @@ pub struct TrainingAssignmentShutdownReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PytorchVendorManifest {
+    pub schema_version: String,
+    pub name: String,
+    pub source: String,
+    pub tag: String,
+    pub revision: String,
+    pub source_root: PathBuf,
+    pub runtime_policy: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PytorchRuntimeReport {
+    pub source_root: PathBuf,
+    pub source_exists: bool,
+    pub source_revision: Option<String>,
+    pub manifest_revision: String,
+    pub importable_from_source: bool,
+    pub torch_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torch_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torch_imported_from: Option<String>,
+    pub cuda_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hip_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemList<T> {
     Items(Vec<T>),
@@ -179,6 +209,130 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub fn emit_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string_pretty(value).context("failed to serialize JSON")
+}
+
+pub fn inspect_pytorch_runtime(repo_root: &Path) -> Result<PytorchRuntimeReport> {
+    let manifest_path = repo_root.join("vendor").join("pytorch-vendor.json");
+    let manifest: PytorchVendorManifest = load_json(&manifest_path)?;
+    let source_root = repo_root
+        .join(&manifest.source_root)
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.join(&manifest.source_root));
+    let python = inspect_installed_torch(repo_root)?;
+    Ok(PytorchRuntimeReport {
+        source_exists: source_root.exists(),
+        importable_from_source: source_tree_has_built_extension(&source_root),
+        source_revision: source_revision(&source_root),
+        source_root,
+        manifest_revision: manifest.revision,
+        torch_available: python.torch_available,
+        torch_version: python.torch_version,
+        torch_imported_from: python.torch_imported_from,
+        cuda_available: python.cuda_available,
+        hip_version: python.hip_version,
+    })
+}
+
+pub fn render_pytorch_runtime(
+    report: &PytorchRuntimeReport,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(report);
+    }
+    let mut out = String::new();
+    writeln!(out, "pytorch runtime")?;
+    writeln!(out, "- source_root={}", report.source_root.display())?;
+    writeln!(out, "- source_exists={}", report.source_exists)?;
+    writeln!(
+        out,
+        "- source_revision={}",
+        report.source_revision.as_deref().unwrap_or("unknown")
+    )?;
+    writeln!(out, "- manifest_revision={}", report.manifest_revision)?;
+    writeln!(
+        out,
+        "- importable_from_source={}",
+        report.importable_from_source
+    )?;
+    writeln!(out, "- torch_available={}", report.torch_available)?;
+    if let Some(version) = &report.torch_version {
+        writeln!(out, "- torch_version={version}")?;
+    }
+    if let Some(imported_from) = &report.torch_imported_from {
+        writeln!(out, "- torch_imported_from={imported_from}")?;
+    }
+    writeln!(out, "- cuda_available={}", report.cuda_available)?;
+    if let Some(hip_version) = &report.hip_version {
+        writeln!(out, "- hip_version={hip_version}")?;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PythonTorchInspection {
+    #[serde(default)]
+    torch_available: bool,
+    #[serde(default)]
+    torch_version: Option<String>,
+    #[serde(default)]
+    torch_imported_from: Option<String>,
+    #[serde(default)]
+    cuda_available: bool,
+    #[serde(default)]
+    hip_version: Option<String>,
+}
+
+fn inspect_installed_torch(repo_root: &Path) -> Result<PythonTorchInspection> {
+    let script = r#"
+import importlib.util, json
+payload = {"torch_available": False, "cuda_available": False}
+spec = importlib.util.find_spec("torch")
+if spec is not None:
+    payload["torch_available"] = True
+    payload["torch_imported_from"] = spec.origin
+    import torch
+    payload["torch_version"] = getattr(torch, "__version__", None)
+    payload["cuda_available"] = bool(torch.cuda.is_available())
+    payload["hip_version"] = getattr(getattr(torch, "version", None), "hip", None)
+print(json.dumps(payload))
+"#;
+    let output = ProcessCommand::new("python3")
+        .arg("-c")
+        .arg(script)
+        .current_dir(repo_root)
+        .output()
+        .context("failed to inspect installed torch with python3")?;
+    if !output.status.success() {
+        bail!(
+            "python3 torch inspection failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("failed to parse python torch inspection")
+}
+
+fn source_tree_has_built_extension(source_root: &Path) -> bool {
+    let torch_dir = source_root.join("torch");
+    fs::read_dir(torch_dir)
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("_C") && name.ends_with(".so")
+        })
+}
+
+fn source_revision(source_root: &Path) -> Option<String> {
+    let revision_file = source_root.join("ZIPML_VENDOR_REVISION");
+    let value = fs::read_to_string(revision_file).ok()?.trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 pub fn launch_training_assignment(
@@ -602,7 +756,7 @@ pub fn render_scheduler_status(
     for group in response.role_groups.iter().take(10) {
         writeln!(
             &mut out,
-            "- role_group={} role={:?} members={} fast_path={} engine={} paused={} resumed={} refit_in_progress={}",
+            "- role_group={} role={:?} members={} fast_path={} engine={} paused={} resumed={} model_sync_phase={}",
             group.group_id,
             group.role,
             group.member_count,
@@ -621,8 +775,9 @@ pub fn render_scheduler_status(
                 .unwrap_or(0),
             group.rollout_engine
                 .as_ref()
-                .map(|engine| engine.refit_in_progress)
-                .unwrap_or(false)
+                .and_then(|engine| engine.model_sync.as_ref().map(|status| status.phase))
+                .map(|phase| format!("{phase:?}"))
+                .unwrap_or_else(|| "none".to_string())
         )?;
     }
     Ok(out)
@@ -855,16 +1010,21 @@ pub fn render_job_status(response: &WorkJobStatusResponse, format: OutputFormat)
         if let Some(engine) = &session.rollout_engine {
             writeln!(
                 &mut out,
-                "rollout_engine={} backend={} weights={} paused={} resumed={} refit_in_progress={} regions={}",
+                "rollout_engine={} backend={} sync_phase={} weight_label={} paused={} resumed={} regions={}",
                 engine.engine_id,
                 engine.backend,
                 engine
-                    .active_weight_version_label
-                    .as_deref()
+                    .model_sync
+                    .as_ref()
+                    .map(|status| format!("{:?}", status.phase))
+                    .unwrap_or_else(|| "none".to_string()),
+                engine
+                    .model_sync
+                    .as_ref()
+                    .and_then(|status| status.active_weight_version_label.as_deref())
                     .unwrap_or("none"),
                 engine.paused_request_count,
                 engine.resumed_request_count,
-                engine.refit_in_progress,
                 engine.memory_regions.len()
             )?;
         }
@@ -1102,15 +1262,21 @@ pub fn render_rollout_live_readiness(
     if let Some(execution) = &report.runtime_health.execution {
         writeln!(
             &mut out,
-            "execution: mode={} synthetic={} device_kind={} device_id={} precision={} active_weight_version_label={} failure_mode={}",
+            "execution: mode={} synthetic={} device_kind={} device_id={} precision={} model_sync_phase={} active_weight_version_label={} failure_mode={}",
             execution.mode,
             execution.synthetic,
             execution.device_kind.as_deref().unwrap_or("none"),
             execution.device_id.as_deref().unwrap_or("none"),
             execution.precision.as_deref().unwrap_or("none"),
             execution
-                .active_weight_version_label
-                .as_deref()
+                .model_sync
+                .as_ref()
+                .map(|status| format!("{:?}", status.phase))
+                .unwrap_or_else(|| "none".to_string()),
+            execution
+                .model_sync
+                .as_ref()
+                .and_then(|status| status.active_weight_version_label.as_deref())
                 .unwrap_or("none"),
             execution.failure_mode.as_deref().unwrap_or("none")
         )?;
@@ -1500,8 +1666,9 @@ pub fn evaluate_rollout_live_readiness(
                 blockers.push("execution precision must be visible to operators".to_string());
             }
             if execution
-                .active_weight_version_label
-                .as_deref()
+                .model_sync
+                .as_ref()
+                .and_then(|status| status.active_weight_version_label.as_deref())
                 .unwrap_or("")
                 .is_empty()
             {
