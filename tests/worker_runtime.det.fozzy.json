@@ -4,13 +4,10 @@
   "steps": [
     {
       "type": "proc_when",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "--manifest-path",
-        "crates/worker/Cargo.toml",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test --quiet --manifest-path crates/worker/Cargo.toml >/dev/null"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -19,13 +16,10 @@
     },
     {
       "type": "proc_spawn",
-      "cmd": "cargo",
+      "cmd": "bash",
       "args": [
-        "test",
-        "--manifest-path",
-        "crates/worker/Cargo.toml",
-        "--",
-        "--nocapture"
+        "-lc",
+        "cargo test --quiet --manifest-path crates/worker/Cargo.toml >/dev/null"
       ],
       "expect_exit": 0
     }
