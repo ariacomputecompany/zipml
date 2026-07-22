@@ -8,3 +8,7 @@
 __pycache__/
 .pytest_cache/
 /.zipml
+
+# PyTorch ROCm build-install payloads
+pytorch/torch/lib/aotriton.images/
+pytorch/torch/lib/libaotriton*.so
