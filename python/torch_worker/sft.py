@@ -133,37 +133,40 @@ class SftBackend:
         loaded_hf = self.loaded_hf_sessions.get(session.session_id)
         if loaded_hf is not None:
             checkpoint = payload.checkpoint
-            directory = Path(loaded_hf.config["artifact_root"]) / "checkpoints" / checkpoint[
-                "record"
-            ]["checkpoint_id"]
-            self._restore_hf_checkpoint(loaded_hf, directory / "training_state.pt")
-            session.checkpoint_path = str(directory / "training_state.pt")
+            checkpoint_path = self._resolve_checkpoint_state_path(
+                artifact_root=Path(loaded_hf.config["artifact_root"]),
+                checkpoint=checkpoint,
+            )
+            self._verify_checkpoint_asset_manifest(
+                loaded_hf.assets,
+                checkpoint_path.parent / "asset_manifest.json",
+            )
+            self._restore_hf_checkpoint(loaded_hf, checkpoint_path)
+            session.checkpoint_path = str(checkpoint_path)
             session.optimizer_step = loaded_hf.scheduler_step
             return {
                 "session_id": session.session_id,
                 "checkpoint_path": session.checkpoint_path,
+                "optimizer_step": session.optimizer_step,
             }
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             checkpoint = payload.checkpoint
-            directory = Path(loaded.config["artifact_root"]) / "checkpoints" / checkpoint["record"][
-                "checkpoint_id"
-            ]
-            asset_contract_path = directory / "asset_manifest.json"
-            if asset_contract_path.exists():
-                persisted_contract = json.loads(asset_contract_path.read_text(encoding="utf-8"))
-                current_contract = loaded.assets["manifest"]
-                if persisted_contract["revision_identity"] != current_contract["revision_identity"]:
-                    raise ValueError(
-                        "checkpoint asset manifest revision does not match current sft session assets"
-                    )
-            checkpoint_path = directory / "training_state.pt"
+            checkpoint_path = self._resolve_checkpoint_state_path(
+                artifact_root=Path(loaded.config["artifact_root"]),
+                checkpoint=checkpoint,
+            )
+            self._verify_checkpoint_asset_manifest(
+                loaded.assets,
+                checkpoint_path.parent / "asset_manifest.json",
+            )
             self._restore_decoder_only_checkpoint(loaded, checkpoint_path)
             session.checkpoint_path = str(checkpoint_path)
             session.optimizer_step = loaded.scheduler_step
             return {
                 "session_id": session.session_id,
                 "checkpoint_path": str(checkpoint_path),
+                "optimizer_step": session.optimizer_step,
             }
 
         raise self._unknown_session_error(session.session_id)
@@ -385,6 +388,60 @@ class SftBackend:
     @staticmethod
     def _unknown_session_error(session_id: str) -> ValueError:
         return ValueError(f"unknown active pytorch sft session_id {session_id}")
+
+    @staticmethod
+    def _resolve_checkpoint_state_path(
+        *,
+        artifact_root: Path,
+        checkpoint: JsonDict,
+    ) -> Path:
+        explicit_path = checkpoint.get("training_state_path")
+        if explicit_path is not None:
+            path = Path(str(explicit_path)).expanduser()
+        else:
+            checkpoint_id = str(checkpoint["record"]["checkpoint_id"])
+            path = artifact_root / "checkpoints" / checkpoint_id / "training_state.pt"
+        if not path.exists():
+            raise FileNotFoundError(f"sft checkpoint training_state.pt does not exist: {path}")
+        if not path.is_file():
+            raise ValueError(f"sft checkpoint path is not a file: {path}")
+        return path
+
+    @staticmethod
+    def _verify_checkpoint_asset_manifest(
+        current_assets: JsonDict,
+        manifest_path: Path,
+    ) -> None:
+        if not manifest_path.exists():
+            return
+        current_manifest = cast(JsonDict, current_assets.get("manifest") or {})
+        if not current_manifest:
+            raise ValueError("current sft assets do not expose a manifest for restore validation")
+        persisted_manifest = cast(
+            JsonDict, json.loads(manifest_path.read_text(encoding="utf-8"))
+        )
+        for key in ("runtime_family", "model_version_id", "adapter_version_id"):
+            if persisted_manifest.get(key) != current_manifest.get(key):
+                raise ValueError(
+                    f"checkpoint asset manifest {key} does not match current sft session assets"
+                )
+        if _portable_manifest_execution(persisted_manifest) != _portable_manifest_execution(
+            current_manifest
+        ):
+            raise ValueError(
+                "checkpoint asset manifest execution shape does not match current sft session assets"
+            )
+        persisted_assets = cast(JsonDict, persisted_manifest.get("assets") or {})
+        current_manifest_assets = cast(JsonDict, current_manifest.get("assets") or {})
+        for name in ("hf_model", "tokenizer", "adapter", "model_config", "policy_model"):
+            if name not in persisted_assets and name not in current_manifest_assets:
+                continue
+            if _portable_asset_component(persisted_assets.get(name)) != (
+                _portable_asset_component(current_manifest_assets.get(name))
+            ):
+                raise ValueError(
+                    f"checkpoint asset manifest component {name} does not match current sft session assets"
+                )
 
     def _start_hf_session(
         self,
@@ -1087,6 +1144,28 @@ def _resolve_lora_target_weights(
     if not deduped:
         raise ValueError("LoRA adapter must target at least one model weight")
     return deduped
+
+
+def _portable_manifest_execution(manifest: JsonDict) -> JsonDict:
+    execution = cast(JsonDict, manifest.get("execution") or {})
+    return {
+        key: copy.deepcopy(value)
+        for key, value in execution.items()
+        if key != "artifact_root"
+    }
+
+
+def _portable_asset_component(component: object) -> JsonDict | None:
+    if not isinstance(component, dict):
+        return None
+    payload = cast(JsonDict, component)
+    return {
+        "asset_kind": payload.get("asset_kind"),
+        "format": payload.get("format"),
+        "logical_name": payload.get("logical_name"),
+        "revision_identity": payload.get("revision_identity"),
+        "shape": copy.deepcopy(payload.get("shape")),
+    }
 
 
 def _require_transformers() -> Any:

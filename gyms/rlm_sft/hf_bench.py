@@ -41,6 +41,8 @@ def main() -> int:
     parser.add_argument("--max-eval-samples", type=int, default=12)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-optimizer-steps", type=int)
+    parser.add_argument("--additional-optimizer-steps", type=int)
+    parser.add_argument("--resume-checkpoint-path", type=Path)
     parser.add_argument("--eval-every-steps", type=int, default=0)
     parser.add_argument("--progress-every-steps", type=int, default=0)
     parser.add_argument("--checkpoint-every-steps", type=int, default=0)
@@ -103,6 +105,13 @@ def main() -> int:
     eval_samples = dataset_report["eval_samples"]
     write_jsonl(work_dir / "train.jsonl", train_samples)
     write_jsonl(work_dir / "eval.jsonl", eval_samples)
+    resume = None
+    if args.resume_checkpoint_path is not None:
+        resume = restore_checkpoint(
+            runtime,
+            session_id,
+            checkpoint_path=args.resume_checkpoint_path.resolve(),
+        )
     baseline = evaluate(
         loaded,
         eval_samples,
@@ -115,18 +124,21 @@ def main() -> int:
         progress_path,
         {
             "event": "baseline",
-            "optimizer_step": 0,
+            "optimizer_step": int(resume["optimizer_step"]) if resume is not None else 0,
             "elapsed_ms": elapsed_ms(started_at),
             "metrics": summarize_eval(baseline),
+            "resume": resume,
         },
     )
 
-    optimizer_step = 0
+    optimizer_step = int(resume["optimizer_step"]) if resume is not None else 0
     target_optimizer_steps = target_steps(
         sample_count=len(train_samples),
         micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         max_optimizer_steps=args.max_optimizer_steps,
+        additional_optimizer_steps=args.additional_optimizer_steps,
+        start_optimizer_step=optimizer_step,
     )
     snapshots: list[dict[str, Any]] = []
     while optimizer_step < target_optimizer_steps:
@@ -275,6 +287,8 @@ def main() -> int:
         "dataset_filter": dataset_report["report"],
         "epochs": args.epochs,
         "max_optimizer_steps": args.max_optimizer_steps,
+        "additional_optimizer_steps": args.additional_optimizer_steps,
+        "resume": resume,
         "eval_every_steps": args.eval_every_steps,
         "progress_every_steps": args.progress_every_steps,
         "checkpoint_every_steps": args.checkpoint_every_steps,
@@ -293,6 +307,18 @@ def main() -> int:
         "baseline": baseline,
         "trained": trained,
         "snapshots": snapshots,
+        "checkpoint_selection": select_checkpoints(
+            [
+                *snapshots,
+                {
+                    "event": "final",
+                    "optimizer_step": optimizer_step,
+                    "elapsed_ms": total_ms,
+                    "metrics": summarize_eval(trained),
+                    "evaluation": trained,
+                },
+            ]
+        ),
         "delta": {
             "eval_loss_decrease_pct": percent_decrease(
                 baseline["mean_loss"], trained["mean_loss"]
@@ -364,14 +390,26 @@ def target_steps(
     micro_batch_size: int,
     epochs: int,
     max_optimizer_steps: int | None,
+    additional_optimizer_steps: int | None,
+    start_optimizer_step: int,
 ) -> int:
+    if max_optimizer_steps is not None and additional_optimizer_steps is not None:
+        raise ValueError("--max-optimizer-steps and --additional-optimizer-steps are mutually exclusive")
+    if additional_optimizer_steps is not None:
+        if additional_optimizer_steps < 1:
+            raise ValueError("--additional-optimizer-steps must be positive")
+        return start_optimizer_step + additional_optimizer_steps
     if max_optimizer_steps is not None:
         if max_optimizer_steps < 1:
             raise ValueError("--max-optimizer-steps must be positive")
+        if max_optimizer_steps <= start_optimizer_step:
+            raise ValueError(
+                "--max-optimizer-steps must be greater than the restored optimizer step"
+            )
         return max_optimizer_steps
     if epochs < 1:
         raise ValueError("--epochs must be positive")
-    return epochs * steps_per_epoch(sample_count, micro_batch_size)
+    return start_optimizer_step + epochs * steps_per_epoch(sample_count, micro_batch_size)
 
 
 def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bool:
@@ -397,6 +435,75 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
         ):
             metrics[key] = float(generation_metrics.get(key, 0.0))
     return metrics
+
+
+def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    scored = [snapshot for snapshot in snapshots if isinstance(snapshot.get("metrics"), dict)]
+    if not scored:
+        return {}
+
+    def metric(snapshot: dict[str, Any], key: str) -> float:
+        return float(dict(snapshot["metrics"]).get(key, 0.0))
+
+    def compact(snapshot: dict[str, Any]) -> dict[str, Any]:
+        metrics = dict(snapshot["metrics"])
+        return {
+            "optimizer_step": int(snapshot["optimizer_step"]),
+            "mean_loss": float(metrics.get("mean_loss", 0.0)),
+            "perplexity": float(metrics.get("perplexity", 0.0)),
+            "token_accuracy": float(metrics.get("token_accuracy", 0.0)),
+            "exact_match_rate": float(metrics.get("exact_match_rate", 0.0)),
+            "mean_token_f1": float(metrics.get("mean_token_f1", 0.0)),
+            "json_valid_rate": float(metrics.get("json_valid_rate", 0.0)),
+            "tool_schema_valid_rate": float(metrics.get("tool_schema_valid_rate", 0.0)),
+            "mean_prompt_echo_overlap": float(metrics.get("mean_prompt_echo_overlap", 0.0)),
+        }
+
+    return {
+        "best_broad_behavior": compact(
+            max(
+                scored,
+                key=lambda item: (
+                    metric(item, "mean_token_f1"),
+                    metric(item, "exact_match_rate"),
+                    metric(item, "token_accuracy"),
+                    -metric(item, "mean_prompt_echo_overlap"),
+                ),
+            )
+        ),
+        "best_tool_safe": compact(
+            max(
+                scored,
+                key=lambda item: (
+                    metric(item, "tool_schema_valid_rate"),
+                    metric(item, "json_valid_rate"),
+                    metric(item, "mean_token_f1"),
+                    metric(item, "exact_match_rate"),
+                    -metric(item, "mean_prompt_echo_overlap"),
+                ),
+            )
+        ),
+        "best_token_accuracy": compact(
+            max(
+                scored,
+                key=lambda item: (
+                    metric(item, "token_accuracy"),
+                    metric(item, "mean_token_f1"),
+                    metric(item, "exact_match_rate"),
+                ),
+            )
+        ),
+        "lowest_prompt_echo": compact(
+            min(
+                scored,
+                key=lambda item: (
+                    metric(item, "mean_prompt_echo_overlap"),
+                    -metric(item, "mean_token_f1"),
+                    -metric(item, "exact_match_rate"),
+                ),
+            )
+        ),
+    }
 
 
 def append_progress(path: Path, payload: dict[str, Any]) -> None:
@@ -821,6 +928,30 @@ def timed_request(
     payload = dict(response.get("payload") or {})
     payload["elapsed_ms"] = elapsed
     return payload
+
+
+def restore_checkpoint(
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
+    *,
+    checkpoint_path: Path,
+) -> dict[str, Any]:
+    return timed_request(
+        runtime,
+        {
+            "request_id": f"hf-restore-{checkpoint_path.parent.name}",
+            "session_id": session_id,
+            "method": "restore_checkpoint",
+            "payload": {
+                "trainer_kind": "sft",
+                "checkpoint": {
+                    "record": {"checkpoint_id": checkpoint_path.parent.name},
+                    "training_state_path": str(checkpoint_path),
+                },
+            },
+        },
+        None,
+    )
 
 
 def write_checkpoint(
