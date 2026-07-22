@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "name": "rlm-micro-gym-det",
+  "steps": [
+    {
+      "type": "trace_event",
+      "name": "rlm-micro-gym-start"
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "gyms/rlm-micro/run.sh --steps 4 --batch-size 2 --device auto --max-new-tokens 8 --output-root /tmp/zipml-rlm-micro-fozzy >/tmp/zipml-rlm-micro-fozzy.json"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "python3 - <<'PY'\nimport json\nfrom pathlib import Path\npayload = json.loads(Path('/tmp/zipml-rlm-micro-fozzy.json').read_text())\nassert payload['device'] in {'cuda', 'cpu'}\nassert payload['model_parameters'] > 0\nassert payload['baseline']['tasks'] == 48\nassert payload['post_sft']['tasks'] == 48\nassert payload['train']['steps'] == 4\nPY"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_spawn",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "python3 - <<'PY'\nimport json\nfrom pathlib import Path\npayload = json.loads(Path('/tmp/zipml-rlm-micro-fozzy.json').read_text())\nassert payload['device'] in {'cuda', 'cpu'}\nassert payload['model_parameters'] > 0\nassert payload['baseline']['tasks'] == 48\nassert payload['post_sft']['tasks'] == 48\nassert payload['train']['steps'] == 4\nPY"
+      ],
+      "expect_exit": 0
+    }
+  ]
+}
