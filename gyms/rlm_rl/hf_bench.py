@@ -60,6 +60,7 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--kl-coef", type=float, default=0.01)
     parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
+    parser.add_argument("--negative-sample-weight", type=float, default=0.35)
     parser.add_argument(
         "--reference-model-mode",
         choices=["replay_logprob", "sft_adapter"],
@@ -129,6 +130,7 @@ def main() -> int:
         learning_rate=args.learning_rate,
         kl_coef=args.kl_coef,
         sft_anchor_coef=args.sft_anchor_coef,
+        negative_sample_weight=args.negative_sample_weight,
         reference_model_mode=args.reference_model_mode,
         logprob_batch_size=args.logprob_batch_size,
         adapter_rank=args.adapter_rank,
@@ -230,6 +232,7 @@ def main() -> int:
             update_index,
             replay_strategy=args.replay_strategy,
             reference_model_mode=args.reference_model_mode,
+            negative_sample_weight=args.negative_sample_weight,
             policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
             rollout_generation_tokens=args.rollout_generation_tokens,
             generation_prompt_tokens=args.generation_prompt_tokens,
@@ -244,6 +247,7 @@ def main() -> int:
             "replay_metrics": summarize_replays(replays),
             "sft_anchor_loss": float(update.get("sft_anchor_loss") or 0.0),
             "sft_anchor_count": int(update.get("sft_anchor_count") or 0),
+            "loss_weight_mean": float(update.get("loss_weight_mean") or 0.0),
         }
         progress.append(update_event)
         append_progress(progress_path, update_event)
@@ -455,6 +459,7 @@ def start_session(
     learning_rate: float,
     kl_coef: float,
     sft_anchor_coef: float,
+    negative_sample_weight: float,
     reference_model_mode: str,
     logprob_batch_size: int | None,
     adapter_rank: int,
@@ -472,6 +477,7 @@ def start_session(
         "value_loss_coef_micros": 0,
         "kl_coef_micros": int(kl_coef * 1_000_000),
         "sft_anchor_coef_micros": int(sft_anchor_coef * 1_000_000),
+        "negative_sample_weight_micros": int(negative_sample_weight * 1_000_000),
         "entropy_coef_micros": 0,
         "max_grad_norm_micros": 1_000_000,
         "minibatch_target_samples": 4,
@@ -669,6 +675,7 @@ def build_replays(
     *,
     replay_strategy: str,
     reference_model_mode: str,
+    negative_sample_weight: float,
     policy_rollout_samples_per_update: int,
     rollout_generation_tokens: int,
     generation_prompt_tokens: int,
@@ -699,6 +706,7 @@ def build_replays(
         for candidate_index, candidate in enumerate(candidates):
             completion = str(candidate["completion"])
             reward = float(candidate["reward"])
+            loss_weight = candidate_loss_weight(candidate, negative_sample_weight)
             old_policy_logprob = old_policy_logprobs[candidate_index]
             samples.append(
                 {
@@ -712,6 +720,7 @@ def build_replays(
                         else None
                     ),
                     "final_reward_micros": float_to_micros(reward),
+                    "loss_weight_micros": float_to_micros(loss_weight),
                     "verifier_verdict": "pass" if reward > 0.0 else "reject",
                     "output_token_count": len(completion.split()),
                     "candidate_source": candidate["source"],
@@ -726,6 +735,14 @@ def build_replays(
             }
         )
     return replays
+
+
+def candidate_loss_weight(candidate: dict[str, Any], negative_sample_weight: float) -> float:
+    if negative_sample_weight < 0.0:
+        raise ValueError("--negative-sample-weight must be non-negative")
+    if float(candidate["reward"]) >= 0.0:
+        return 1.0
+    return min(1.0, float(negative_sample_weight))
 
 
 def build_policy_generations(
@@ -823,16 +840,21 @@ def quality_reward(score: dict[str, Any]) -> float:
 def summarize_replays(replays: list[dict[str, Any]]) -> dict[str, Any]:
     counts: dict[str, int] = {}
     rewards: list[float] = []
+    weights: list[float] = []
     for replay in replays:
         for sample in replay["rollout_samples"]:
             source = str(sample.get("candidate_source") or "unknown")
             counts[source] = counts.get(source, 0) + 1
             rewards.append(micros_to_float(int(sample["final_reward_micros"])))
+            weights.append(micros_to_float(int(sample.get("loss_weight_micros") or 1_000_000)))
     return {
         "candidate_counts": counts,
         "mean_reward": mean(rewards),
         "min_reward": min(rewards) if rewards else 0.0,
         "max_reward": max(rewards) if rewards else 0.0,
+        "mean_loss_weight": mean(weights),
+        "min_loss_weight": min(weights) if weights else 0.0,
+        "max_loss_weight": max(weights) if weights else 0.0,
     }
 
 

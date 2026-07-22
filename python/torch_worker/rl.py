@@ -587,6 +587,7 @@ class RlBackend:
         kl_penalty_acc = 0.0
         sft_anchor_loss_acc = 0.0
         sft_anchor_count = 0
+        loss_weight_acc = 0.0
         normalized_advantage_acc = 0.0
         importance_weight_acc = 0.0
         off_policy_corrections = 0
@@ -599,6 +600,7 @@ class RlBackend:
             batch_kl_penalty = 0.0
             batch_sft_anchor_loss = 0.0
             batch_sft_anchor_count = 0
+            batch_loss_weight = 0.0
             batch_advantage = 0.0
             batch_importance = 0.0
             batch_off_policy_corrections = 0
@@ -674,7 +676,10 @@ class RlBackend:
                     sample_loss = sample_loss + (sft_anchor_coef * sft_anchor_loss)
                     batch_sft_anchor_loss += float(sft_anchor_loss.detach().item())
                     batch_sft_anchor_count += 1
+                loss_weight = max(0.0, float(sample.get("loss_weight", 1.0)))
+                sample_loss = sample_loss * loss_weight
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
+                batch_loss_weight += loss_weight
                 batch_policy_loss += float((-surrogate).detach().item())
                 batch_kl_penalty += float((kl_coef * kl_estimate).detach().item())
                 batch_advantage += float(advantage)
@@ -690,6 +695,7 @@ class RlBackend:
             if batch_sft_anchor_count:
                 sft_anchor_loss_acc += batch_sft_anchor_loss
                 sft_anchor_count += batch_sft_anchor_count
+            loss_weight_acc += batch_loss_weight / len(minibatch)
             normalized_advantage_acc += batch_advantage / len(minibatch)
             importance_weight_acc += batch_importance / len(minibatch)
             off_policy_corrections += batch_off_policy_corrections
@@ -727,6 +733,7 @@ class RlBackend:
                 sft_anchor_loss_acc / sft_anchor_count if sft_anchor_count else 0.0
             ),
             sft_anchor_count=sft_anchor_count,
+            loss_weight=loss_weight_acc / minibatch_counter,
             normalized_advantage=normalized_advantage_acc / minibatch_counter,
             importance_weight=importance_weight_acc / minibatch_counter,
             max_grad_norm=max_grad_norm,
@@ -748,6 +755,7 @@ class RlBackend:
         kl_penalty: float,
         sft_anchor_loss: float,
         sft_anchor_count: int,
+        loss_weight: float,
         normalized_advantage: float,
         importance_weight: float,
         max_grad_norm: float,
@@ -807,6 +815,7 @@ class RlBackend:
             "backend_state_reference": snapshot.last_backend_state_reference,
             "sft_anchor_loss": sft_anchor_loss,
             "sft_anchor_count": sft_anchor_count,
+            "loss_weight_mean": loss_weight,
             "applied_replay_trace_ids": [
                 str(replay["replay_trace_id"]) for replay in admitted_replays
             ],
@@ -853,6 +862,7 @@ class RlBackend:
                             )
                         ),
                         "reward": self._effective_reward(sample),
+                        "loss_weight": self._effective_loss_weight(sample),
                         "token_count": int(sample.get("output_token_count") or len(response_ids)),
                         "is_sft_anchor": bool(sample.get("is_sft_anchor")),
                     }
@@ -1261,6 +1271,12 @@ class RlBackend:
         if bool(sample.get("route_instability_event")):
             reward -= 0.1
         return reward
+
+    @staticmethod
+    def _effective_loss_weight(sample: JsonDict) -> float:
+        if sample.get("loss_weight_micros") is None:
+            return 1.0
+        return max(0.0, RlBackend._micros_to_signed_float(int(sample["loss_weight_micros"])))
 
     @staticmethod
     def _group_reward_stats(samples: list[JsonDict]) -> dict[str, tuple[float, float]]:
