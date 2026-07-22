@@ -763,8 +763,10 @@ def _normalize_hf_causal_lm_rl_assets(
     if any(not module for module in target_modules):
         raise ValueError("rl hf adapter target_modules cannot contain blanks")
     reference_model_mode = str(config.get("reference_model_mode") or "separate").strip().lower()
-    if reference_model_mode not in {"separate", "replay_logprob"}:
+    if reference_model_mode not in {"separate", "replay_logprob", "sft_adapter"}:
         raise ValueError(f"unsupported rl hf reference_model_mode {reference_model_mode!r}")
+    if reference_model_mode == "sft_adapter" and config.get("initial_adapter_state_path") is None:
+        raise ValueError("rl hf reference_model_mode sft_adapter requires initial_adapter_state_path")
     logprob_batch_size = config.get("logprob_batch_size")
     if logprob_batch_size is not None:
         _require_positive_int(config, "logprob_batch_size")

@@ -444,8 +444,11 @@ class RlBackend:
         adapter = cast(JsonDict, assets["adapter"])
         model_ref = str(hf_model["pretrained_model_name_or_path"])
         reference_model_mode = str(config.get("reference_model_mode") or "separate").strip().lower()
-        if reference_model_mode not in {"separate", "replay_logprob"}:
+        if reference_model_mode not in {"separate", "replay_logprob", "sft_adapter"}:
             raise ValueError(f"unsupported hf rl reference_model_mode {reference_model_mode!r}")
+        initial_adapter_state_path = config.get("initial_adapter_state_path")
+        if reference_model_mode == "sft_adapter" and initial_adapter_state_path is None:
+            raise ValueError("hf rl reference_model_mode sft_adapter requires initial_adapter_state_path")
         reference_model_ref = str(reference_hf_model["pretrained_model_name_or_path"])
         local_files_only = bool(hf_model.get("local_files_only", True))
         trust_remote_code = bool(hf_model.get("trust_remote_code", False))
@@ -476,7 +479,7 @@ class RlBackend:
             **model_load_kwargs,
         )
         reference_model = None
-        if reference_model_mode == "separate":
+        if reference_model_mode in {"separate", "sft_adapter"}:
             reference_model = transformers.AutoModelForCausalLM.from_pretrained(
                 reference_model_ref,
                 **model_load_kwargs,
@@ -504,6 +507,26 @@ class RlBackend:
         )
         if injected == 0:
             raise ValueError("hf RL LoRA adapter did not inject into any target module")
+        reference_injected = 0
+        if reference_model_mode == "sft_adapter":
+            if reference_model is None:
+                raise ValueError("hf RL sft_adapter reference model was not loaded")
+            reference_injected = _inject_lora_modules(
+                torch_module=torch_module,
+                model=reference_model,
+                target_modules=[str(module) for module in adapter["target_modules"]],
+                rank=int(adapter["rank"]),
+                alpha=float(adapter["alpha"]),
+                dtype=dtype,
+                device=device,
+            )
+            if reference_injected != injected:
+                raise ValueError(
+                    "hf RL sft_adapter reference LoRA injection did not match policy injection"
+                )
+            for parameter in reference_model.parameters():
+                parameter.requires_grad_(False)
+            reference_model.eval()
         optimizer = torch_module.optim.AdamW(
             [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
             lr=self._learning_rate(config),
@@ -523,13 +546,21 @@ class RlBackend:
             precision=precision,
             adapter_config={**adapter, "injected_module_count": injected},
         )
-        initial_adapter_state_path = config.get("initial_adapter_state_path")
         if initial_adapter_state_path is not None:
             self._load_hf_adapter_state(
                 loaded,
                 Path(str(initial_adapter_state_path)).expanduser(),
                 expected_source="initial_adapter_state_path",
             )
+            if reference_model_mode == "sft_adapter":
+                if loaded.reference_model is None:
+                    raise ValueError("hf RL sft_adapter reference model was not materialized")
+                self._load_hf_adapter_state(
+                    loaded,
+                    Path(str(initial_adapter_state_path)).expanduser(),
+                    expected_source="initial_adapter_state_path reference",
+                    target_model=loaded.reference_model,
+                )
         return loaded
 
     def _run_hf_update(
@@ -589,7 +620,7 @@ class RlBackend:
                 if loaded.reference_model is None:
                     raise ValueError(
                         "hf rl sample omitted reference_logprob_micros while "
-                        "reference_model_mode is replay_logprob"
+                        f"reference_model_mode is {loaded.reference_model_mode}"
                     )
                 with torch_module.no_grad():
                     missing_reference_logprobs = self._hf_response_logprobs(
@@ -1007,6 +1038,7 @@ class RlBackend:
         checkpoint_path: Path,
         *,
         expected_source: str,
+        target_model: Any | None = None,
         persisted: JsonDict | None = None,
     ) -> None:
         if not checkpoint_path.exists():
@@ -1031,7 +1063,8 @@ class RlBackend:
         update_mode = payload.get("update_mode")
         if update_mode is not None and str(update_mode) != "adapter":
             raise ValueError(f"{expected_source} must have update_mode adapter")
-        missing, unexpected = loaded.policy_model.load_state_dict(
+        model = loaded.policy_model if target_model is None else target_model
+        missing, unexpected = model.load_state_dict(
             cast(dict[str, Any], payload["adapter_state"]),
             strict=False,
         )

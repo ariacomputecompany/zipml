@@ -60,6 +60,11 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--kl-coef", type=float, default=0.01)
     parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
+    parser.add_argument(
+        "--reference-model-mode",
+        choices=["replay_logprob", "sft_adapter"],
+        default="sft_adapter",
+    )
     parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--max-sequence-length", type=int, default=384)
     parser.add_argument("--max-generation-tokens", type=int, default=96)
@@ -124,6 +129,7 @@ def main() -> int:
         learning_rate=args.learning_rate,
         kl_coef=args.kl_coef,
         sft_anchor_coef=args.sft_anchor_coef,
+        reference_model_mode=args.reference_model_mode,
         logprob_batch_size=args.logprob_batch_size,
         adapter_rank=args.adapter_rank,
         adapter_alpha=args.adapter_alpha,
@@ -223,6 +229,7 @@ def main() -> int:
             scheduled_train_tasks[update_index - 1],
             update_index,
             replay_strategy=args.replay_strategy,
+            reference_model_mode=args.reference_model_mode,
             policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
             rollout_generation_tokens=args.rollout_generation_tokens,
             generation_prompt_tokens=args.generation_prompt_tokens,
@@ -448,6 +455,7 @@ def start_session(
     learning_rate: float,
     kl_coef: float,
     sft_anchor_coef: float,
+    reference_model_mode: str,
     logprob_batch_size: int | None,
     adapter_rank: int,
     adapter_alpha: float,
@@ -471,9 +479,11 @@ def start_session(
         "reward_normalization_epsilon_micros": 1_000,
         "off_policy_clip_micros": 250_000,
         "initial_loss_scale": 1.0,
-        "reference_model_mode": "replay_logprob",
+        "reference_model_mode": reference_model_mode,
         "artifact_root": str(work_dir / "artifacts"),
     }
+    if reference_model_mode == "sft_adapter" and initial_adapter_state_path is None:
+        raise ValueError("--reference-model-mode sft_adapter requires --initial-adapter-state-path")
     if device_kind is not None:
         config["device_kind"] = device_kind
     if initial_adapter_state_path is not None:
@@ -658,6 +668,7 @@ def build_replays(
     update_index: int,
     *,
     replay_strategy: str,
+    reference_model_mode: str,
     policy_rollout_samples_per_update: int,
     rollout_generation_tokens: int,
     generation_prompt_tokens: int,
@@ -695,7 +706,11 @@ def build_replays(
                     "prompt_text": task["prompt"],
                     "completion_text": completion,
                     "policy_logprob_micros": float_to_micros(old_policy_logprob),
-                    "reference_logprob_micros": float_to_micros(old_policy_logprob),
+                    "reference_logprob_micros": (
+                        float_to_micros(old_policy_logprob)
+                        if reference_model_mode == "replay_logprob"
+                        else None
+                    ),
                     "final_reward_micros": float_to_micros(reward),
                     "verifier_verdict": "pass" if reward > 0.0 else "reject",
                     "output_token_count": len(completion.split()),
