@@ -22,3 +22,19 @@ JSON output:
 ```bash
 PYTHONPATH=python python3 gyms/rlm_rl/bench.py --profile large --updates 120 --format json
 ```
+
+HF adapter RL from an SFT checkpoint:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl \
+  --max-train-samples 4 \
+  --max-eval-samples 8 \
+  --updates 2
+```

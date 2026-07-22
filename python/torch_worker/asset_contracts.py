@@ -762,6 +762,9 @@ def _normalize_hf_causal_lm_rl_assets(
     target_modules = [str(module).strip() for module in target_modules_value]
     if any(not module for module in target_modules):
         raise ValueError("rl hf adapter target_modules cannot contain blanks")
+    reference_model_mode = str(config.get("reference_model_mode") or "separate").strip().lower()
+    if reference_model_mode not in {"separate", "replay_logprob"}:
+        raise ValueError(f"unsupported rl hf reference_model_mode {reference_model_mode!r}")
     adapter["adapter_kind"] = adapter_kind
     adapter["rank"] = rank
     adapter["alpha"] = alpha
@@ -863,6 +866,7 @@ def _normalize_hf_causal_lm_rl_assets(
             "precision": precision,
             "max_sequence_length": max_sequence_length,
             "model_family": model_family,
+            "reference_model_mode": reference_model_mode,
             **({"quantization": quantization} if quantization is not None else {}),
         },
         assets=manifest_assets,

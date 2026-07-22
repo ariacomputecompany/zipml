@@ -63,6 +63,73 @@ Resume results:
 
 Interpretation: RL checkpoints are now portable by explicit `training_state.pt` path, validated against the portable asset manifest shape, restored into a new artifact root, and continued without losing optimizer-step continuity.
 
+### 2026-07-22 - HF Qwen SFT Adapter Warm-Start Smoke
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-smoke \
+  --max-train-samples 2 \
+  --max-eval-samples 2 \
+  --updates 1 \
+  --choices-per-prompt 2 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02
+```
+
+Results:
+
+- Warm-started HF RL from the hard-v4 SFT step `15000` adapter checkpoint.
+- Preference accuracy remained `50.00%` to `50.00%`.
+- Mean reward margin increased from `82.0089` to `82.2123`, a `+0.2034` absolute gain.
+- Target completion logprob increased by `+0.0713`.
+- Wall clock was `12.04s`.
+- Session startup was `8030.22ms`.
+- Mean `run_rl_update` latency was `1169.22ms`.
+- Checkpoint written to `gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-smoke/artifacts/checkpoints/hf-rl-ckpt-step-000001/training_state.pt`.
+
+Interpretation: the SFT-to-RL adapter handoff works on the real HF Qwen learner path. One tiny update is not enough to flip strict preference accuracy, but reward training moved target probability in the right direction.
+
+### 2026-07-22 - HF Qwen Hard-v5 SFT15k RL 2x4x8
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-2x4x8 \
+  --max-train-samples 4 \
+  --max-eval-samples 8 \
+  --updates 2 \
+  --choices-per-prompt 3 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02
+```
+
+Results:
+
+- Preference accuracy remained `50.00%` to `50.00%`.
+- Mean reward margin increased from `16.3123` to `16.3632`, a `+0.0509` absolute gain.
+- Target completion logprob increased by `+0.1098`.
+- Wall clock was `25.53s`.
+- Session startup was `7737.17ms`.
+- Mean `run_rl_update` latency was `2883.00ms`; p95 was `3072.79ms`.
+- Final checkpoint path was `gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-2x4x8/artifacts/checkpoints/hf-rl-ckpt-step-000006/training_state.pt`.
+
+Interpretation: the larger smoke confirms stable positive reward-direction movement over real Qwen HF adapter RL. The checkpoint is step `6` because two RL updates over four prompts with three choices each create twelve rollout samples per update, and the learner applies minibatches of four samples.
+
 ### 2026-07-22 - HF RL Continuation From SFT Adapter
 
 Initial adapter checkpoint:

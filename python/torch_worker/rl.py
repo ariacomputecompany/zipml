@@ -55,7 +55,8 @@ class _LoadedHfRlSession:
     config: JsonDict
     tokenizer: Any
     policy_model: Any
-    reference_model: Any
+    reference_model: Any | None
+    reference_model_mode: str
     optimizer: Any
     device: Any
     device_kind: str
@@ -112,7 +113,7 @@ class RlBackend:
                     "precision": loaded_hf.precision,
                     "execution_mode": "hf_causal_lm_lora_grpo",
                     "adapter_kind": loaded_hf.adapter_config["adapter_kind"],
-                    "initial_adapter_state_path": config.get("initial_adapter_state_path"),
+                    "reference_model_mode": loaded_hf.reference_model_mode,
                 }
             )
         else:
@@ -243,11 +244,7 @@ class RlBackend:
                     loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
                 )
                 old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = self._bounded_exp(
-                    require_torch(),
-                    current_policy_logprob - old_policy_logprob,
-                    loaded.device,
-                )
+                importance_ratio = require_torch().exp(current_policy_logprob - old_policy_logprob)
                 clipped_ratio = require_torch().clamp(
                     importance_ratio, 1.0 - clip_range, 1.0 + clip_range
                 )
@@ -271,11 +268,7 @@ class RlBackend:
                         device=loaded.device,
                     )
                 logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = self._bounded_exp(
-                    require_torch(),
-                    logprob_gap,
-                    loaded.device,
-                ) - logprob_gap - 1.0
+                kl_estimate = require_torch().exp(logprob_gap) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_policy_loss += float((-surrogate).detach().item())
@@ -301,10 +294,7 @@ class RlBackend:
                     list(loaded.policy_state.values()),
                     max_norm=max_grad_norm,
                 )
-                self._apply_finite_optimizer_step(
-                    loaded.optimizer,
-                    list(loaded.policy_state.values()),
-                )
+                loaded.optimizer.step()
                 loaded.optimizer.zero_grad(set_to_none=True)
                 loaded.optimizer_steps += 1
                 optimizer_steps_applied += 1
@@ -453,6 +443,9 @@ class RlBackend:
         reference_hf_model = cast(JsonDict, assets.get("reference_hf_model") or hf_model)
         adapter = cast(JsonDict, assets["adapter"])
         model_ref = str(hf_model["pretrained_model_name_or_path"])
+        reference_model_mode = str(config.get("reference_model_mode") or "separate").strip().lower()
+        if reference_model_mode not in {"separate", "replay_logprob"}:
+            raise ValueError(f"unsupported hf rl reference_model_mode {reference_model_mode!r}")
         reference_model_ref = str(reference_hf_model["pretrained_model_name_or_path"])
         local_files_only = bool(hf_model.get("local_files_only", True))
         trust_remote_code = bool(hf_model.get("trust_remote_code", False))
@@ -482,24 +475,28 @@ class RlBackend:
             model_ref,
             **model_load_kwargs,
         )
-        reference_model = transformers.AutoModelForCausalLM.from_pretrained(
-            reference_model_ref,
-            **model_load_kwargs,
-        )
+        reference_model = None
+        if reference_model_mode == "separate":
+            reference_model = transformers.AutoModelForCausalLM.from_pretrained(
+                reference_model_ref,
+                **model_load_kwargs,
+            )
         if quantization is None:
             policy_model.to(device)
-            reference_model.to(device)
+            if reference_model is not None:
+                reference_model.to(device)
         policy_model.train()
-        reference_model.eval()
+        if reference_model is not None:
+            reference_model.eval()
         for parameter in policy_model.parameters():
             parameter.requires_grad_(False)
-        for parameter in reference_model.parameters():
-            parameter.requires_grad_(False)
-        target_modules = [str(module) for module in adapter["target_modules"]]
+        if reference_model is not None:
+            for parameter in reference_model.parameters():
+                parameter.requires_grad_(False)
         injected = _inject_lora_modules(
             torch_module=torch_module,
             model=policy_model,
-            target_modules=target_modules,
+            target_modules=[str(module) for module in adapter["target_modules"]],
             rank=int(adapter["rank"]),
             alpha=float(adapter["alpha"]),
             dtype=dtype,
@@ -507,19 +504,6 @@ class RlBackend:
         )
         if injected == 0:
             raise ValueError("hf RL LoRA adapter did not inject into any target module")
-        reference_injected = _inject_lora_modules(
-            torch_module=torch_module,
-            model=reference_model,
-            target_modules=target_modules,
-            rank=int(adapter["rank"]),
-            alpha=float(adapter["alpha"]),
-            dtype=dtype,
-            device=device,
-        )
-        if reference_injected != injected:
-            raise ValueError(
-                "hf RL reference LoRA injection count did not match policy injection count"
-            )
         optimizer = torch_module.optim.AdamW(
             [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
             lr=self._learning_rate(config),
@@ -532,6 +516,7 @@ class RlBackend:
             tokenizer=tokenizer,
             policy_model=policy_model,
             reference_model=reference_model,
+            reference_model_mode=reference_model_mode,
             optimizer=optimizer,
             device=device,
             device_kind=device_kind,
@@ -540,21 +525,11 @@ class RlBackend:
         )
         initial_adapter_state_path = config.get("initial_adapter_state_path")
         if initial_adapter_state_path is not None:
-            initial_adapter_path = Path(str(initial_adapter_state_path)).expanduser()
             self._load_hf_adapter_state(
                 loaded,
-                initial_adapter_path,
+                Path(str(initial_adapter_state_path)).expanduser(),
                 expected_source="initial_adapter_state_path",
-                model=loaded.policy_model,
             )
-            self._load_hf_adapter_state(
-                loaded,
-                initial_adapter_path,
-                expected_source="initial_adapter_state_path",
-                model=loaded.reference_model,
-            )
-        for parameter in loaded.reference_model.parameters():
-            parameter.requires_grad_(False)
         return loaded
 
     def _run_hf_update(
@@ -598,11 +573,7 @@ class RlBackend:
                     loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
                 )
                 old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = self._bounded_exp(
-                    torch_module,
-                    current_policy_logprob - old_policy_logprob,
-                    loaded.device,
-                )
+                importance_ratio = torch_module.exp(current_policy_logprob - old_policy_logprob)
                 clipped_ratio = torch_module.clamp(
                     importance_ratio, 1.0 - clip_range, 1.0 + clip_range
                 )
@@ -614,6 +585,11 @@ class RlBackend:
                     clipped_ratio * advantage_tensor,
                 )
                 if sample["reference_logprob"] is None:
+                    if loaded.reference_model is None:
+                        raise ValueError(
+                            "hf rl sample omitted reference_logprob_micros while "
+                            "reference_model_mode is replay_logprob"
+                        )
                     with torch_module.no_grad():
                         reference_logprob = self._hf_response_logprob(
                             loaded,
@@ -628,11 +604,7 @@ class RlBackend:
                         device=loaded.device,
                     )
                 logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = self._bounded_exp(
-                    torch_module,
-                    logprob_gap,
-                    loaded.device,
-                ) - logprob_gap - 1.0
+                kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_policy_loss += float((-surrogate).detach().item())
@@ -663,10 +635,7 @@ class RlBackend:
                     trainable_parameters,
                     max_norm=max_grad_norm,
                 )
-                self._apply_finite_optimizer_step(
-                    loaded.optimizer,
-                    trainable_parameters,
-                )
+                loaded.optimizer.step()
                 loaded.optimizer.zero_grad(set_to_none=True)
                 loaded.optimizer_steps += 1
                 optimizer_steps_applied += 1
@@ -924,7 +893,6 @@ class RlBackend:
         checkpoint_path: Path,
         *,
         expected_source: str,
-        model: Any | None = None,
         persisted: JsonDict | None = None,
     ) -> None:
         if not checkpoint_path.exists():
@@ -949,8 +917,7 @@ class RlBackend:
         update_mode = payload.get("update_mode")
         if update_mode is not None and str(update_mode) != "adapter":
             raise ValueError(f"{expected_source} must have update_mode adapter")
-        target_model = loaded.policy_model if model is None else model
-        missing, unexpected = target_model.load_state_dict(
+        missing, unexpected = loaded.policy_model.load_state_dict(
             cast(dict[str, Any], payload["adapter_state"]),
             strict=False,
         )
@@ -1004,34 +971,6 @@ class RlBackend:
             },
         )
         return publication
-
-    @staticmethod
-    def _bounded_exp(torch_module: Any, value: Any, device: Any) -> Any:
-        lower = torch_module.tensor(-20.0, dtype=torch_module.float32, device=device)
-        upper = torch_module.tensor(20.0, dtype=torch_module.float32, device=device)
-        return torch_module.exp(torch_module.clamp(value, lower, upper))
-
-    @staticmethod
-    def _apply_finite_optimizer_step(optimizer: Any, parameters: list[Any]) -> None:
-        torch_module = require_torch()
-        trainable_parameters = [
-            parameter
-            for parameter in parameters
-            if bool(getattr(parameter, "requires_grad", False))
-        ]
-        if not trainable_parameters:
-            raise ValueError("rl optimizer step requires at least one trainable parameter")
-        for parameter in trainable_parameters:
-            if parameter.grad is not None and not bool(torch_module.isfinite(parameter.grad).all()):
-                optimizer.zero_grad(set_to_none=True)
-                raise ValueError("rl optimizer produced non-finite gradients")
-        before = [parameter.detach().clone() for parameter in trainable_parameters]
-        optimizer.step()
-        for parameter, previous in zip(trainable_parameters, before, strict=True):
-            if not bool(torch_module.isfinite(parameter).all()):
-                parameter.data.copy_(previous)
-                optimizer.zero_grad(set_to_none=True)
-                raise ValueError("rl optimizer produced non-finite parameters")
 
     def _start_decoder_only_session(
         self,

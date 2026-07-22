@@ -61,11 +61,27 @@ def main() -> int:
     started_at = time.perf_counter()
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+    results_dir = work_dir / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = results_dir / "progress.jsonl"
+    append_progress(
+        progress_path,
+        {"event": "start", "elapsed_ms": elapsed_ms(started_at), "model_id": args.model_id},
+    )
     model_path, download_ms = resolve_model_snapshot(
         args.model_id,
         revision=args.revision,
         cache_dir=args.model_cache_dir.resolve(),
         local_files_only=args.local_files_only,
+    )
+    append_progress(
+        progress_path,
+        {
+            "event": "model_resolved",
+            "elapsed_ms": elapsed_ms(started_at),
+            "download_ms": download_ms,
+            "model_path": str(model_path),
+        },
     )
     train_samples = load_samples(args.train_jsonl, args.max_train_samples)
     eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples)
@@ -75,6 +91,10 @@ def main() -> int:
         "checkpoints_ms": [],
         "publish_policy_ms": [],
     }
+    append_progress(
+        progress_path,
+        {"event": "start_session_begin", "elapsed_ms": elapsed_ms(started_at)},
+    )
     session_id = start_session(
         runtime,
         model_path=model_path,
@@ -93,11 +113,27 @@ def main() -> int:
         timings=timings,
         work_dir=work_dir,
     )
-    loaded = runtime.rl.loaded_hf_sessions[session_id]
-    train_tasks = build_tasks(train_samples, args.choices_per_prompt, args.max_sequence_length, loaded)
-    eval_tasks = build_tasks(eval_samples, args.choices_per_prompt, args.max_sequence_length, loaded)
+    append_progress(
+        progress_path,
+        {
+            "event": "start_session_complete",
+            "elapsed_ms": elapsed_ms(started_at),
+            "start_session_ms": timings["start_session_ms"],
+        },
+    )
+    train_tasks = build_tasks(train_samples, args.choices_per_prompt)
+    eval_tasks = build_tasks(eval_samples, args.choices_per_prompt)
     write_jsonl(work_dir / "train_tasks.jsonl", train_tasks)
     write_jsonl(work_dir / "eval_tasks.jsonl", eval_tasks)
+    append_progress(
+        progress_path,
+        {
+            "event": "tasks_built",
+            "elapsed_ms": elapsed_ms(started_at),
+            "train_tasks": len(train_tasks),
+            "eval_tasks": len(eval_tasks),
+        },
+    )
     baseline = evaluate(runtime, session_id, eval_tasks)
     progress: list[dict[str, Any]] = [
         {
@@ -179,10 +215,8 @@ def main() -> int:
         json.dumps(result, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    (results_dir / "progress.jsonl").write_text(
-        "".join(json.dumps(row, sort_keys=True) + "\n" for row in progress),
-        encoding="utf-8",
-    )
+    for row in progress:
+        append_progress(progress_path, row)
     if args.format == "json":
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -270,6 +304,7 @@ def start_session(
         "reward_normalization_epsilon_micros": 1_000,
         "off_policy_clip_micros": 250_000,
         "initial_loss_scale": 1.0,
+        "reference_model_mode": "replay_logprob",
         "artifact_root": str(work_dir / "artifacts"),
     }
     if device_kind is not None:
@@ -347,21 +382,23 @@ def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
 def build_tasks(
     samples: list[dict[str, str]],
     choices_per_prompt: int,
-    max_sequence_length: int,
-    loaded: Any,
 ) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     responses = [sample["response"] for sample in samples]
     for index, sample in enumerate(samples):
         choices = [sample["response"]]
-        offset = 1
-        while len(choices) < choices_per_prompt and len(choices) < len(responses):
+        for offset in range(1, len(responses) + 1):
+            if len(choices) >= choices_per_prompt:
+                break
             candidate = responses[(index + offset) % len(responses)]
             if candidate not in choices:
                 choices.append(candidate)
-            offset += 1
-        if not fits_sequence_budget(loaded, sample["prompt"], choices, max_sequence_length):
-            continue
+        while len(choices) < choices_per_prompt:
+            fallback = deterministic_distractor(sample["response"], len(choices))
+            if fallback not in choices:
+                choices.append(fallback)
+            else:
+                choices.append(f"{fallback} distractor_{len(choices)}")
         tasks.append(
             {
                 "prompt_id": f"task-{index:05d}",
@@ -375,20 +412,13 @@ def build_tasks(
     return tasks
 
 
-def fits_sequence_budget(
-    loaded: Any,
-    prompt: str,
-    choices: list[str],
-    max_sequence_length: int,
-) -> bool:
-    prompt_ids = loaded.tokenizer.encode(prompt, add_special_tokens=True)
-    for choice in choices:
-        response_ids = loaded.tokenizer.encode(choice, add_special_tokens=False)
-        if loaded.tokenizer.eos_token_id is not None:
-            response_ids = [*response_ids, int(loaded.tokenizer.eos_token_id)]
-        if len(prompt_ids) + len(response_ids) > max_sequence_length:
-            return False
-    return True
+def deterministic_distractor(target: str, index: int) -> str:
+    tokens = target.split()
+    if len(tokens) > 1:
+        return " ".join(reversed(tokens))
+    if tokens:
+        return f"{tokens[0]} invalid_{index}"
+    return f"invalid_response_{index}"
 
 
 def build_replays(
@@ -403,23 +433,14 @@ def build_replays(
         samples: list[dict[str, Any]] = []
         for choice_index, completion in enumerate(task["choices"]):
             reward = 1.0 if completion == task["target"] else -1.0
+            old_policy_logprob = response_logprob(runtime, loaded, task["prompt"], completion)
             samples.append(
                 {
                     "prompt_id": f"{task['prompt_id']}:{choice_index}",
                     "prompt_text": task["prompt"],
                     "completion_text": completion,
-                    "policy_logprob_micros": float_to_micros(
-                        response_logprob(runtime, loaded, task["prompt"], completion)
-                    ),
-                    "reference_logprob_micros": float_to_micros(
-                        response_logprob(
-                            runtime,
-                            loaded,
-                            task["prompt"],
-                            completion,
-                            model="reference",
-                        )
-                    ),
+                    "policy_logprob_micros": float_to_micros(old_policy_logprob),
+                    "reference_logprob_micros": float_to_micros(old_policy_logprob),
                     "final_reward_micros": float_to_micros(reward),
                     "verifier_verdict": "pass" if reward > 0 else "reject",
                     "output_token_count": len(completion.split()),
@@ -611,6 +632,14 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
         "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
         encoding="utf-8",
     )
+
+
+def append_progress(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def float_to_micros(value: float) -> int:
