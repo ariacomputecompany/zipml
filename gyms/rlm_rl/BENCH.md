@@ -14,6 +14,68 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Quality-Anchored SFT-Reference RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-quality-sftref-v5-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 1e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `45.3316` | `46.9922` | `+1.6606` / `+3.66%` |
+| Target logprob mean | `-38.4266` | `-38.3934` | `+0.0332` / `+0.09%` |
+| Generation token-F1 | `77.54%` | `78.49%` | `+0.96pp` / `+1.23%` |
+| Generation exact match | `68.75%` | `68.75%` | `0.00%` |
+| JSON valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Tool schema valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Mean update latency | `10088.39ms` | - | - |
+| Wall clock | `476762.30ms` | - | - |
+
+Comparison to the prior replay-reference first chunk:
+
+| Strategy | Preference change | Margin change | Target logprob change | Generation token-F1 change | Mean update latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `replay_logprob` quality anchor | `+1.56pp` | `+11.8761` | `-0.2482` | `0.00%` | `7054.93ms` |
+| `sft_adapter` frozen reference | `0.00pp` | `+1.6606` | `+0.0332` | `+1.23%` | `10088.39ms` |
+
+Interpretation:
+
+- The frozen SFT reference is the safer long-run strategy. It slows margin maximization, but it stopped the target-logprob bleed that appeared in the 100-update replay-reference campaign.
+- Direct generation improved slightly while preference accuracy held flat. This is a better alignment shape for continuing long training because it favors preserving the SFT behavior while RL makes smaller, controlled preference moves.
+- Throughput cost is real: mean update latency increased from `7054.93ms` to `10088.39ms`, a `+43.00%` increase, because the worker now computes real frozen-reference logprobs instead of reusing replay logprobs.
+- ZipML correctly rejected restoring a `replay_logprob` checkpoint into a `sft_adapter` session because the checkpoint manifest execution shape changed. Strategy changes that alter the reference contract should start from the SFT checkpoint or from a checkpoint produced under the same reference mode.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Quality-Anchored RL 100-Update Campaign
 
 Command shape:
