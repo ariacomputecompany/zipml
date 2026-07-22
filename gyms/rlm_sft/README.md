@@ -85,6 +85,7 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_b
   --max-eval-samples 24 \
   --max-optimizer-steps 20000 \
   --eval-every-steps 1000 \
+  --progress-every-steps 100 \
   --checkpoint-every-steps 1000 \
   --export-every-steps 5000 \
   --micro-batch-size 1 \

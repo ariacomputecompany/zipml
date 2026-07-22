@@ -42,6 +42,7 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-optimizer-steps", type=int)
     parser.add_argument("--eval-every-steps", type=int, default=0)
+    parser.add_argument("--progress-every-steps", type=int, default=0)
     parser.add_argument("--checkpoint-every-steps", type=int, default=0)
     parser.add_argument("--export-every-steps", type=int, default=0)
     parser.add_argument("--micro-batch-size", type=int, default=1)
@@ -163,6 +164,17 @@ def main() -> int:
                 },
                 timings["optimizer_steps_ms"],
             )
+            if should_snapshot(optimizer_step, args.progress_every_steps, target_optimizer_steps):
+                append_progress(
+                    progress_path,
+                    {
+                        "event": "train_progress",
+                        "optimizer_step": optimizer_step,
+                        "elapsed_ms": elapsed_ms(started_at),
+                        "mean_micro_batch_ms": mean_tail(timings["micro_batches_ms"], 100),
+                        "mean_optimizer_step_ms": mean_tail(timings["optimizer_steps_ms"], 100),
+                    },
+                )
             if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
                 snapshot = evaluate(loaded, eval_samples, args.max_sequence_length)
                 snapshot_record = {
@@ -244,6 +256,7 @@ def main() -> int:
         "epochs": args.epochs,
         "max_optimizer_steps": args.max_optimizer_steps,
         "eval_every_steps": args.eval_every_steps,
+        "progress_every_steps": args.progress_every_steps,
         "checkpoint_every_steps": args.checkpoint_every_steps,
         "export_every_steps": args.export_every_steps,
         "micro_batch_size": args.micro_batch_size,
@@ -711,6 +724,10 @@ def write_jsonl(path: Path, samples: list[dict[str, str]]) -> None:
 
 def mean(values: list[float]) -> float:
     return sum(values) / max(len(values), 1)
+
+
+def mean_tail(values: list[float], count: int) -> float:
+    return mean(values[-count:])
 
 
 def percentile(values: list[float], quantile: float) -> float:
