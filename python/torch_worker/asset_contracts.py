@@ -765,6 +765,9 @@ def _normalize_hf_causal_lm_rl_assets(
     reference_model_mode = str(config.get("reference_model_mode") or "separate").strip().lower()
     if reference_model_mode not in {"separate", "replay_logprob"}:
         raise ValueError(f"unsupported rl hf reference_model_mode {reference_model_mode!r}")
+    logprob_batch_size = config.get("logprob_batch_size")
+    if logprob_batch_size is not None:
+        _require_positive_int(config, "logprob_batch_size")
     adapter["adapter_kind"] = adapter_kind
     adapter["rank"] = rank
     adapter["alpha"] = alpha
@@ -867,6 +870,11 @@ def _normalize_hf_causal_lm_rl_assets(
             "max_sequence_length": max_sequence_length,
             "model_family": model_family,
             "reference_model_mode": reference_model_mode,
+            **(
+                {"logprob_batch_size": int(logprob_batch_size)}
+                if logprob_batch_size is not None
+                else {}
+            ),
             **({"quantization": quantization} if quantization is not None else {}),
         },
         assets=manifest_assets,

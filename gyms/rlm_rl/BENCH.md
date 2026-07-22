@@ -130,6 +130,38 @@ Results:
 
 Interpretation: the larger smoke confirms stable positive reward-direction movement over real Qwen HF adapter RL. The checkpoint is step `6` because two RL updates over four prompts with three choices each create twelve rollout samples per update, and the learner applies minibatches of four samples.
 
+### 2026-07-22 - HF Qwen Hard-v5 SFT15k RL Batched Logprob Path
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-2x4x8-batched \
+  --max-train-samples 4 \
+  --max-eval-samples 8 \
+  --updates 2 \
+  --choices-per-prompt 3 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02
+```
+
+Results:
+
+- Preference accuracy remained `50.00%` to `50.00%`.
+- Mean reward margin increased from `16.3123` to `16.3632`, a `+0.0509` absolute gain.
+- Target completion logprob increased by `+0.1098`.
+- Wall clock decreased from `25.53s` to `23.02s`, a `9.84%` decrease versus the pre-batched 2x4x8 smoke.
+- Mean `run_rl_update` latency decreased from `2883.00ms` to `2773.48ms`, a `3.80%` decrease.
+- p95 `run_rl_update` latency decreased from `3072.79ms` to `2930.76ms`, a `4.62%` decrease.
+
+Implementation note: HF RL now has a batched logprob scorer. ROCm defaults to `logprob_batch_size=1` because the current injected LoRA linear path hits `hipErrorInvalidValue` at larger score batches on this AMD runtime. CUDA and CPU default to larger score batches, and the bench exposes `--logprob-batch-size` for explicit tuning.
+
 ### 2026-07-22 - HF RL Continuation From SFT Adapter
 
 Initial adapter checkpoint:

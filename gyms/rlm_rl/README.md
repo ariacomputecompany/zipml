@@ -36,5 +36,8 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_be
   --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl \
   --max-train-samples 4 \
   --max-eval-samples 8 \
-  --updates 2
+  --updates 2 \
+  --logprob-batch-size 8
 ```
+
+On ROCm, omit `--logprob-batch-size` unless validating a new kernel path; the runtime defaults to safe single-sample logprob chunks for the injected HF LoRA path on AMD.

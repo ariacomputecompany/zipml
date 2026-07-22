@@ -566,12 +566,48 @@ class RlBackend:
             batch_advantage = 0.0
             batch_importance = 0.0
             batch_off_policy_corrections = 0
-            for sample in minibatch:
+            current_policy_logprobs = self._hf_response_logprobs(
+                loaded,
+                loaded.policy_model,
+                [
+                    (sample["prompt_text"], sample["completion_text"])
+                    for sample in minibatch
+                ],
+            )
+            reference_model_logprobs: list[Any | None] = [None for _ in minibatch]
+            missing_reference_indices = [
+                index
+                for index, sample in enumerate(minibatch)
+                if sample["reference_logprob"] is None
+            ]
+            if missing_reference_indices:
+                if loaded.reference_model is None:
+                    raise ValueError(
+                        "hf rl sample omitted reference_logprob_micros while "
+                        "reference_model_mode is replay_logprob"
+                    )
+                with torch_module.no_grad():
+                    missing_reference_logprobs = self._hf_response_logprobs(
+                        loaded,
+                        loaded.reference_model,
+                        [
+                            (
+                                minibatch[index]["prompt_text"],
+                                minibatch[index]["completion_text"],
+                            )
+                            for index in missing_reference_indices
+                        ],
+                    )
+                for index, reference_logprob in zip(
+                    missing_reference_indices,
+                    missing_reference_logprobs,
+                    strict=True,
+                ):
+                    reference_model_logprobs[index] = reference_logprob
+            for sample_index, sample in enumerate(minibatch):
                 group_mean, group_std = reward_groups[sample["replay_trace_id"]]
                 advantage = (sample["reward"] - group_mean) / max(group_std, epsilon)
-                current_policy_logprob = self._hf_response_logprob(
-                    loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
-                )
+                current_policy_logprob = current_policy_logprobs[sample_index]
                 old_policy_logprob = float(sample["old_policy_logprob"])
                 importance_ratio = torch_module.exp(current_policy_logprob - old_policy_logprob)
                 clipped_ratio = torch_module.clamp(
@@ -585,18 +621,9 @@ class RlBackend:
                     clipped_ratio * advantage_tensor,
                 )
                 if sample["reference_logprob"] is None:
-                    if loaded.reference_model is None:
-                        raise ValueError(
-                            "hf rl sample omitted reference_logprob_micros while "
-                            "reference_model_mode is replay_logprob"
-                        )
-                    with torch_module.no_grad():
-                        reference_logprob = self._hf_response_logprob(
-                            loaded,
-                            loaded.reference_model,
-                            sample["prompt_text"],
-                            sample["completion_text"],
-                        )
+                    reference_logprob = reference_model_logprobs[sample_index]
+                    if reference_logprob is None:
+                        raise ValueError("hf rl reference logprob batch was not materialized")
                 else:
                     reference_logprob = torch_module.tensor(
                         float(sample["reference_logprob"]),
@@ -786,42 +813,107 @@ class RlBackend:
         prompt_text: str,
         response_text: str,
     ) -> Any:
+        return self._hf_response_logprobs(loaded, model, [(prompt_text, response_text)])[0]
+
+    def _hf_response_logprobs(
+        self,
+        loaded: _LoadedHfRlSession,
+        model: Any,
+        pairs: list[tuple[str, str]],
+    ) -> list[Any]:
+        if not pairs:
+            return []
+        batch_limit = self._hf_logprob_batch_limit(loaded)
+        if len(pairs) > batch_limit:
+            results: list[Any] = []
+            for start in range(0, len(pairs), batch_limit):
+                results.extend(
+                    self._hf_response_logprobs(
+                        loaded,
+                        model,
+                        pairs[start : start + batch_limit],
+                    )
+                )
+            return results
         torch_module = require_torch()
         max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
-        prompt_ids = loaded.tokenizer.encode(prompt_text, add_special_tokens=True)
-        response_ids = loaded.tokenizer.encode(response_text, add_special_tokens=False)
-        if loaded.tokenizer.eos_token_id is not None:
-            response_ids = [*response_ids, int(loaded.tokenizer.eos_token_id)]
-        sequence = [*prompt_ids, *response_ids]
-        if len(sequence) > max_length:
-            raise ValueError("hf rl sample exceeds max_sequence_length")
-        response_start = len(prompt_ids)
-        input_ids = sequence[:-1]
-        label_ids = sequence[1:]
-        include_indices = [
-            index for index in range(len(input_ids)) if index + 1 >= response_start
-        ]
+        packed_rows: list[JsonDict] = []
+        max_width = 0
+        for prompt_text, response_text in pairs:
+            prompt_ids = loaded.tokenizer.encode(prompt_text, add_special_tokens=True)
+            response_ids = loaded.tokenizer.encode(response_text, add_special_tokens=False)
+            if loaded.tokenizer.eos_token_id is not None:
+                response_ids = [*response_ids, int(loaded.tokenizer.eos_token_id)]
+            sequence = [*prompt_ids, *response_ids]
+            if len(sequence) > max_length:
+                raise ValueError("hf rl sample exceeds max_sequence_length")
+            response_start = len(prompt_ids)
+            input_ids = sequence[:-1]
+            label_ids = sequence[1:]
+            include_indices = [
+                index for index in range(len(input_ids)) if index + 1 >= response_start
+            ]
+            if not include_indices:
+                raise ValueError("hf rl sample has no response tokens to score")
+            max_width = max(max_width, len(input_ids))
+            packed_rows.append(
+                {
+                    "input_ids": input_ids,
+                    "label_ids": label_ids,
+                    "include_indices": include_indices,
+                }
+            )
+        pad_id = int(loaded.tokenizer.pad_token_id)
+        batch_input_ids: list[list[int]] = []
+        batch_attention_mask: list[list[int]] = []
+        for row in packed_rows:
+            input_ids = cast(list[int], row["input_ids"])
+            pad = max_width - len(input_ids)
+            batch_input_ids.append([*input_ids, *([pad_id] * pad)])
+            batch_attention_mask.append([1] * len(input_ids) + [0] * pad)
         input_tensor = torch_module.tensor(
-            [input_ids],
+            batch_input_ids,
             dtype=torch_module.long,
             device=loaded.device,
         )
-        attention_mask = torch_module.ones_like(input_tensor)
+        attention_mask = torch_module.tensor(
+            batch_attention_mask,
+            dtype=torch_module.long,
+            device=loaded.device,
+        )
         output = model(input_ids=input_tensor, attention_mask=attention_mask)
-        logits = output.logits[0]
-        include_index_tensor = torch_module.tensor(
-            include_indices,
-            dtype=torch_module.long,
-            device=loaded.device,
-        )
-        selected_logits = logits.index_select(0, include_index_tensor)
-        selected_labels = torch_module.tensor(
-            [label_ids[index] for index in include_indices],
-            dtype=torch_module.long,
-            device=loaded.device,
-        )
-        token_log_probs = torch_module.log_softmax(selected_logits, dim=-1)
-        return token_log_probs.gather(1, selected_labels.unsqueeze(1)).squeeze(1).sum()
+        results: list[Any] = []
+        for batch_index, row in enumerate(packed_rows):
+            include_indices = cast(list[int], row["include_indices"])
+            label_ids = cast(list[int], row["label_ids"])
+            include_index_tensor = torch_module.tensor(
+                include_indices,
+                dtype=torch_module.long,
+                device=loaded.device,
+            )
+            selected_logits = output.logits[batch_index].index_select(0, include_index_tensor)
+            selected_labels = torch_module.tensor(
+                [label_ids[index] for index in include_indices],
+                dtype=torch_module.long,
+                device=loaded.device,
+            )
+            token_log_probs = torch_module.log_softmax(selected_logits, dim=-1)
+            results.append(
+                token_log_probs.gather(1, selected_labels.unsqueeze(1)).squeeze(1).sum()
+            )
+        return results
+
+    @staticmethod
+    def _hf_logprob_batch_limit(loaded: _LoadedHfRlSession) -> int:
+        configured = loaded.config.get("logprob_batch_size")
+        if configured is not None:
+            value = int(configured)
+            if value <= 0:
+                raise ValueError("hf rl logprob_batch_size must be positive")
+            return value
+        if loaded.device_kind == "rocm":
+            return 1
+        return 16
 
     def _write_hf_checkpoint(
         self,

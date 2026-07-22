@@ -47,6 +47,7 @@ def main() -> int:
     parser.add_argument("--checkpoint-every-steps", type=int, default=1)
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--kl-coef", type=float, default=0.01)
+    parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--max-sequence-length", type=int, default=384)
     parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
     parser.add_argument("--device-kind", choices=["auto", "cpu", "gpu", "cuda", "rocm"], default="auto")
@@ -106,6 +107,7 @@ def main() -> int:
         device_kind=None if args.device_kind == "auto" else args.device_kind,
         learning_rate=args.learning_rate,
         kl_coef=args.kl_coef,
+        logprob_batch_size=args.logprob_batch_size,
         adapter_rank=args.adapter_rank,
         adapter_alpha=args.adapter_alpha,
         trust_remote_code=args.trust_remote_code,
@@ -283,6 +285,7 @@ def start_session(
     device_kind: str | None,
     learning_rate: float,
     kl_coef: float,
+    logprob_batch_size: int | None,
     adapter_rank: int,
     adapter_alpha: float,
     trust_remote_code: bool,
@@ -311,6 +314,10 @@ def start_session(
         config["device_kind"] = device_kind
     if initial_adapter_state_path is not None:
         config["initial_adapter_state_path"] = str(initial_adapter_state_path.resolve())
+    if logprob_batch_size is not None:
+        if logprob_batch_size <= 0:
+            raise ValueError("--logprob-batch-size must be positive")
+        config["logprob_batch_size"] = logprob_batch_size
     response = timed_request(
         runtime,
         {
@@ -431,9 +438,14 @@ def build_replays(
     replays: list[dict[str, Any]] = []
     for task in tasks:
         samples: list[dict[str, Any]] = []
+        old_policy_logprobs = response_logprobs(
+            runtime,
+            loaded,
+            [(task["prompt"], completion) for completion in task["choices"]],
+        )
         for choice_index, completion in enumerate(task["choices"]):
             reward = 1.0 if completion == task["target"] else -1.0
-            old_policy_logprob = response_logprob(runtime, loaded, task["prompt"], completion)
+            old_policy_logprob = old_policy_logprobs[choice_index]
             samples.append(
                 {
                     "prompt_id": f"{task['prompt_id']}:{choice_index}",
@@ -547,13 +559,18 @@ def evaluate(
     target_logprobs: list[float] = []
     best_bad_logprobs: list[float] = []
     for task in tasks:
+        logprobs = response_logprobs(
+            runtime,
+            loaded,
+            [(task["prompt"], completion) for completion in task["choices"]],
+        )
         scored = [
             {
                 "completion": completion,
-                "logprob": response_logprob(runtime, loaded, task["prompt"], completion),
+                "logprob": logprobs[index],
                 "is_target": completion == task["target"],
             }
-            for completion in task["choices"]
+            for index, completion in enumerate(task["choices"])
         ]
         target = next(row for row in scored if row["is_target"])
         non_targets = [row for row in scored if not row["is_target"]]
@@ -595,10 +612,22 @@ def response_logprob(
     *,
     model: str = "policy",
 ) -> float:
+    return response_logprobs(runtime, loaded, [(prompt, completion)], model=model)[0]
+
+
+def response_logprobs(
+    runtime: TrainerWorkerRuntime,
+    loaded: Any,
+    pairs: list[tuple[str, str]],
+    *,
+    model: str = "policy",
+) -> list[float]:
     selected_model = loaded.policy_model if model == "policy" else loaded.reference_model
+    if selected_model is None:
+        raise ValueError(f"HF RL bench model {model!r} is not loaded")
     with require_torch().no_grad():
-        value = runtime.rl._hf_response_logprob(loaded, selected_model, prompt, completion)
-    return float(value.detach().cpu().item())
+        values = runtime.rl._hf_response_logprobs(loaded, selected_model, pairs)
+    return [float(value.detach().cpu().item()) for value in values]
 
 
 def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
