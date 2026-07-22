@@ -2320,6 +2320,209 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 "hf_lora_adapter_state_dict",
             )
 
+    def test_hf_causal_lm_adapter_rl_runs_local_qwen2_shape_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-hf-rl", runtime_family="rl")
+            runtime.paths.ensure()
+            model_dir, parameter_count = write_tiny_hf_causal_lm(root / "source-assets")
+            assets = {
+                "hf_model": {
+                    "model_family": "hf_causal_lm",
+                    "model_version_id": "model-v1",
+                    "pretrained_model_name_or_path": str(model_dir),
+                    "revision": "local-qwen2-test",
+                    "tokenizer_revision": "local-tokenizer-test",
+                    "parameter_count": parameter_count,
+                    "max_sequence_length": 32,
+                    "local_files_only": True,
+                },
+                "adapter": {
+                    "adapter_version_id": "adapter-v1",
+                    "adapter_kind": "lora",
+                    "rank": 2,
+                    "alpha": 4.0,
+                    "target_modules": ["q_proj", "v_proj", "o_proj"],
+                },
+            }
+            config = {
+                "algorithm": "grpo",
+                "precision": "float32",
+                "device_kind": "cpu",
+                "learning_rate_micros": 50000,
+                "clip_range_micros": 200000,
+                "value_loss_coef_micros": 0,
+                "kl_coef_micros": 10000,
+                "entropy_coef_micros": 0,
+                "max_grad_norm_micros": 1000000,
+                "minibatch_target_samples": 2,
+                "gradient_accumulation_steps": 1,
+                "reward_normalization_epsilon_micros": 1000,
+                "off_policy_clip_micros": 250000,
+                "initial_loss_scale": 128.0,
+                "artifact_root": str(root / "artifacts"),
+            }
+            start = runtime.handle_request(
+                {
+                    "request_id": "req-start-hf-rl",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-hf-rl",
+                                    "model_version_id": "model-v1",
+                                    "reference_model_version_id": "ref-model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                    "reward_model_version_id": "reward-v1",
+                                    "verifier_model_version_id": "verifier-v1",
+                                },
+                                "assignment": {"device_id": "device-1"},
+                            }
+                        },
+                        "assets": assets,
+                        "config": config,
+                    },
+                }
+            )
+            self.assertTrue(start["success"], start)
+            session_id = str(start["payload"]["session_id"])
+            session = runtime.sessions[session_id]
+            self.assertEqual(session.metadata["execution_mode"], "hf_causal_lm_lora_grpo")
+            self.assertEqual(session.metadata["adapter_kind"], "lora")
+            loaded = runtime.rl.loaded_hf_sessions[session_id]
+            torch = require_torch()
+            adapter_before = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in loaded.policy_model.state_dict().items()
+                if "lora_b" in name
+            }
+            self.assertGreater(len(adapter_before), 0)
+
+            def logprob_micros(prompt: str, completion: str, *, reference: bool = False) -> int:
+                model = loaded.reference_model if reference else loaded.policy_model
+                with torch.no_grad():
+                    value = runtime.rl._hf_response_logprob(loaded, model, prompt, completion)
+                return int(round(float(value.detach().cpu().item()) * 1_000_000))
+
+            rollout_samples = []
+            for index, (completion, reward) in enumerate(
+                [("response verified", 1.0), ("world hello", -1.0)]
+            ):
+                rollout_samples.append(
+                    {
+                        "prompt_id": f"prompt-{index}",
+                        "prompt_text": "hello world",
+                        "completion_text": completion,
+                        "output_token_count": len(completion.split()),
+                        "policy_logprob_micros": logprob_micros("hello world", completion),
+                        "reference_logprob_micros": logprob_micros(
+                            "hello world",
+                            completion,
+                            reference=True,
+                        ),
+                        "final_reward_micros": int(reward * 1_000_000),
+                        "verifier_verdict": "pass" if reward > 0 else "reject",
+                    }
+                )
+            update = runtime.handle_request(
+                {
+                    "request_id": "req-update-hf-rl",
+                    "session_id": session_id,
+                    "method": "run_rl_update",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "request": {
+                            "update_id": "update-1",
+                            "target_policy_sequence": 1,
+                            "admitted_replays": [
+                                {
+                                    "replay_trace_id": "replay-1",
+                                    "rollout_samples": rollout_samples,
+                                }
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(update["success"], update)
+            self.assertEqual(update["payload"]["committed_step"], 1)
+            self.assertTrue(
+                any(
+                    not torch.equal(
+                        before,
+                        loaded.policy_model.state_dict()[name].detach().cpu(),
+                    )
+                    for name, before in adapter_before.items()
+                ),
+                "at least one HF RL LoRA B tensor should change after reward update",
+            )
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "req-checkpoint-hf-rl",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-hf-rl-1"},
+                            "backend_state_reference": update["payload"][
+                                "backend_state_reference"
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"], checkpoint)
+            checkpoint_dir = root / "artifacts" / "checkpoints" / "ckpt-hf-rl-1"
+            checkpoint_payload = torch.load(
+                checkpoint_dir / "training_state.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(checkpoint_payload["model_family"], "hf_causal_lm")
+            self.assertEqual(checkpoint_payload["update_mode"], "adapter")
+            self.assertIn("adapter_state", checkpoint_payload)
+            self.assertTrue((checkpoint_dir / "asset_manifest.json").exists())
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "req-restore-hf-rl",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-hf-rl-1"},
+                            "training_state_path": checkpoint["payload"]["checkpoint_path"],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"], restore)
+            self.assertEqual(restore["payload"]["optimizer_step"], 1)
+
+            publication = runtime.handle_request(
+                {
+                    "request_id": "req-publish-hf-rl",
+                    "session_id": session_id,
+                    "method": "publish_policy",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "publication": {
+                            "publication_id": "pub-hf-rl-1",
+                            "policy": {"sequence": 1},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(publication["success"], publication)
+            publication_dir = root / "artifacts" / "publications" / "pub-hf-rl-1"
+            self.assertTrue((publication_dir / "adapter.pt").exists())
+            self.assertTrue((publication_dir / "asset_manifest.json").exists())
+
     @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
     def test_hf_causal_lm_quantized_loader_requires_bitsandbytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

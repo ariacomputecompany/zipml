@@ -546,12 +546,21 @@ def normalize_rl_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -
         _require_non_negative_int(config, name)
     if _require_positive_float(config, "initial_loss_scale") <= 0.0:
         raise ValueError("rl initial_loss_scale must be positive")
+    precision = _normalize_precision(_require_string(config, "precision"))
+    if isinstance(normalized.get("hf_model"), dict):
+        return _normalize_hf_causal_lm_rl_assets(
+            normalized=normalized,
+            job=job,
+            algorithm=algorithm,
+            precision=precision,
+            artifact_root=artifact_root,
+            config=config,
+        )
 
     tokenizer = _require_json_dict(normalized, "tokenizer")
     model_config = _require_json_dict(normalized, "model_config")
     policy_model = _require_json_dict(normalized, "policy_model")
     reference_model = _require_json_dict(normalized, "reference_model")
-    precision = _normalize_precision(_require_string(config, "precision"))
 
     vocab_value = tokenizer.get("vocab")
     if not isinstance(vocab_value, list) or not vocab_value:
@@ -695,6 +704,166 @@ def normalize_rl_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -
             "precision": precision,
             "max_sequence_length": max_sequence_length,
             "model_family": "decoder_only_transformer_v1",
+        },
+        assets=manifest_assets,
+    )
+    normalized["inventory"] = {
+        "validated": True,
+        "manifest_identity": normalized["manifest"]["revision_identity"],
+        "assets": manifest_assets,
+    }
+    return normalized
+
+
+def _normalize_hf_causal_lm_rl_assets(
+    *,
+    normalized: JsonDict,
+    job: JsonDict,
+    algorithm: str,
+    precision: str,
+    artifact_root: Path,
+    config: JsonDict,
+) -> JsonDict:
+    hf_model = _require_json_dict(normalized, "hf_model")
+    adapter = _require_json_dict(normalized, "adapter")
+    job_model_version_id = _require_string(job, "model_version_id")
+    model_version_id = _require_optional_string(hf_model, "model_version_id")
+    if model_version_id is not None and model_version_id != job_model_version_id:
+        raise ValueError("rl hf_model asset does not match job model_version_id")
+    adapter_version_id = _require_string(job, "adapter_version_id")
+    if _require_string(adapter, "adapter_version_id") != adapter_version_id:
+        raise ValueError("rl hf adapter asset does not match job adapter_version_id")
+    reference_model_version_id = _require_string(job, "reference_model_version_id")
+    reference_hf_model = None
+    if normalized.get("reference_hf_model") is not None:
+        reference_hf_model = _require_json_dict(normalized, "reference_hf_model")
+        reference_asset_model_version_id = _require_optional_string(
+            reference_hf_model, "model_version_id"
+        )
+        if (
+            reference_asset_model_version_id is not None
+            and reference_asset_model_version_id != reference_model_version_id
+        ):
+            raise ValueError(
+                "rl reference_hf_model asset does not match job reference_model_version_id"
+            )
+    model_ref = _require_string(hf_model, "pretrained_model_name_or_path")
+    model_family = _require_string(hf_model, "model_family")
+    if model_family != "hf_causal_lm":
+        raise ValueError(f"unsupported rl hf_model model_family {model_family!r}")
+    adapter_kind = _require_string(adapter, "adapter_kind").lower()
+    if adapter_kind != "lora":
+        raise ValueError(f"unsupported rl hf adapter_kind {adapter_kind!r}")
+    rank = _require_positive_int(adapter, "rank")
+    alpha = _require_positive_float(adapter, "alpha")
+    target_modules_value = adapter.get("target_modules")
+    if not isinstance(target_modules_value, list) or not target_modules_value:
+        raise ValueError("rl hf adapter target_modules must be a non-empty list")
+    target_modules = [str(module).strip() for module in target_modules_value]
+    if any(not module for module in target_modules):
+        raise ValueError("rl hf adapter target_modules cannot contain blanks")
+    adapter["adapter_kind"] = adapter_kind
+    adapter["rank"] = rank
+    adapter["alpha"] = alpha
+    adapter["target_modules"] = target_modules
+    max_sequence_length = _require_positive_int(hf_model, "max_sequence_length")
+    quantization = _normalize_hf_quantization(hf_model)
+    tokenizer_revision = _require_optional_string(hf_model, "tokenizer_revision") or "unknown"
+    model_revision = _require_optional_string(hf_model, "revision") or "unknown"
+    hf_model_shape: JsonDict = {
+        "model_family": model_family,
+        "max_sequence_length": max_sequence_length,
+        "parameter_count": _require_positive_int(hf_model, "parameter_count"),
+    }
+    if quantization is not None:
+        hf_model_shape["quantization"] = quantization
+    manifest_assets: JsonDict = {
+        "hf_model": _component_contract(
+            logical_name="hf_model",
+            asset_kind="hf_causal_lm",
+            revision_identity=model_revision,
+            format_name="huggingface",
+            shape=hf_model_shape,
+            payload=hf_model,
+            storage_uri=model_ref,
+        ),
+        "tokenizer": _component_contract(
+            logical_name="tokenizer",
+            asset_kind="hf_tokenizer",
+            revision_identity=tokenizer_revision,
+            format_name="huggingface",
+            shape={"max_sequence_length": max_sequence_length},
+            payload={"pretrained_model_name_or_path": model_ref},
+            storage_uri=model_ref,
+        ),
+        "adapter": _component_contract(
+            logical_name="adapter",
+            asset_kind="lora_adapter_config",
+            revision_identity=adapter_version_id,
+            format_name="json",
+            shape={
+                "rank": rank,
+                "alpha": alpha,
+                "target_modules": target_modules,
+            },
+            payload=adapter,
+            storage_uri=f"file://{artifact_root / 'publications' / 'adapter.json'}",
+        ),
+    }
+    if reference_hf_model is not None:
+        reference_model_ref = _require_string(
+            reference_hf_model, "pretrained_model_name_or_path"
+        )
+        manifest_assets["reference_hf_model"] = _component_contract(
+            logical_name="reference_hf_model",
+            asset_kind="hf_causal_lm",
+            revision_identity=_require_optional_string(reference_hf_model, "revision")
+            or "unknown",
+            format_name="huggingface",
+            shape={
+                "model_family": _require_string(reference_hf_model, "model_family"),
+                "max_sequence_length": _require_positive_int(
+                    reference_hf_model, "max_sequence_length"
+                ),
+                "parameter_count": _require_positive_int(
+                    reference_hf_model, "parameter_count"
+                ),
+            },
+            payload=reference_hf_model,
+            storage_uri=reference_model_ref,
+        )
+    reward_model_version_id = _require_optional_string(job, "reward_model_version_id")
+    verifier_model_version_id = _require_optional_string(job, "verifier_model_version_id")
+    if reward_model_version_id is not None:
+        manifest_assets["reward_model"] = _identity_component(
+            logical_name="reward_model",
+            asset_kind="reward_model",
+            revision_identity=reward_model_version_id,
+            payload={"reward_model_version_id": reward_model_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'reward_model.json'}",
+        )
+    if verifier_model_version_id is not None:
+        manifest_assets["verifier_model"] = _identity_component(
+            logical_name="verifier_model",
+            asset_kind="verifier_model",
+            revision_identity=verifier_model_version_id,
+            payload={"verifier_model_version_id": verifier_model_version_id},
+            storage_uri=f"file://{artifact_root / 'publications' / 'verifier_model.json'}",
+        )
+    normalized["manifest"] = _manifest_contract(
+        runtime_family="rl",
+        model_version_id=job_model_version_id,
+        adapter_version_id=adapter_version_id,
+        execution={
+            "backend": "pytorch",
+            "algorithm": algorithm,
+            "artifact_root": str(artifact_root),
+            "minibatch_target_samples": int(config["minibatch_target_samples"]),
+            "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+            "precision": precision,
+            "max_sequence_length": max_sequence_length,
+            "model_family": model_family,
+            **({"quantization": quantization} if quantization is not None else {}),
         },
         assets=manifest_assets,
     )
