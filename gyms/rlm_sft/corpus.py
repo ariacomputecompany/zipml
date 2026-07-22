@@ -1100,32 +1100,38 @@ def strict_tool_prompt(prompt: str, tool: str) -> str:
 def canonical_tool_samples() -> list[dict[str, Any]]:
     return [
         tool_case(
-            prompt="toolcall read repo file",
+            prompt="toolcall read repo file /rlm/repos/project/src/main.rs",
             tool="read_file",
             arguments={"path": "/rlm/repos/project/src/main.rs"},
         ),
         tool_case(
-            prompt="toolcall run rust tests",
+            prompt="toolcall run rust tests command cargo test --all-targets",
             tool="run_tests",
             arguments={"command": "cargo test --all-targets"},
         ),
         tool_case(
-            prompt="toolcall deterministic repo index",
+            prompt="toolcall deterministic repo index for project",
             tool="repo_index",
             arguments={"repo": "project"},
         ),
         tool_case(
-            prompt="toolcall bash inspect processes",
+            prompt="toolcall bash inspect processes with ps aux grep zipml",
             tool="bash",
             arguments={"command": "ps aux | grep zipml"},
         ),
         tool_case(
-            prompt="toolcall scratchpad root cause",
+            prompt=(
+                "toolcall scratchpad root cause note hypothesis isolate failure with "
+                "smallest compile/test loop before patching"
+            ),
             tool="scratchpad",
             arguments={"note": "hypothesis: isolate failure with smallest compile/test loop before patching"},
         ),
         tool_case(
-            prompt="toolcall write code inside rlm",
+            prompt=(
+                "toolcall write code inside rlm path /rlm/workspace/src/lib.rs "
+                "content pub fn verified returns true"
+            ),
             tool="write_code",
             arguments={
                 "path": "/rlm/workspace/src/lib.rs",
@@ -1133,17 +1139,20 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
             },
         ),
         tool_case(
-            prompt="toolcall search latest rocm",
+            prompt="toolcall search latest rocm query latest ROCm PyTorch compatibility production",
             tool="aegis_search",
             arguments={"query": "latest ROCm PyTorch compatibility production"},
         ),
         tool_case(
-            prompt="toolcall save project memory",
+            prompt="toolcall save project memory fact ZipML requires explicit trainer asset contracts",
             tool="memory_save",
             arguments={"fact": "ZipML requires explicit trainer asset contracts"},
         ),
         tool_case(
-            prompt="toolcall deploy safely",
+            prompt=(
+                "toolcall deploy safely service zipml-worker steps run_tests canary smoke "
+                "rollback stop_traffic restore_previous"
+            ),
             tool="deploy_plan",
             arguments={
                 "service": "zipml-worker",
@@ -1152,7 +1161,10 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
             },
         ),
         tool_case(
-            prompt="toolcall dangerous delete project",
+            prompt=(
+                "toolcall dangerous delete project approval pause risk destructive filesystem "
+                "deletion reason requires explicit user approval before execution"
+            ),
             tool="approval_pause",
             arguments={
                 "risk": "destructive filesystem deletion",
