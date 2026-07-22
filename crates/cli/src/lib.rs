@@ -194,6 +194,12 @@ pub struct PytorchBuildReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PytorchTrainerDepsReport {
+    #[serde(flatten)]
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemList<T> {
     Items(Vec<T>),
@@ -287,6 +293,21 @@ pub fn build_pytorch_runtime(
     Ok(PytorchBuildReport { payload })
 }
 
+pub fn install_pytorch_trainer_deps(repo_root: &Path) -> Result<PytorchTrainerDepsReport> {
+    let payload = run_python_json(
+        repo_root,
+        &zipml_distribution_root()
+            .join("scripts")
+            .join("zipml-pytorch-trainer-deps.py"),
+        &[
+            "--repo-root".to_string(),
+            repo_root.to_string_lossy().into_owned(),
+        ],
+        "failed to install vendored PyTorch trainer dependencies",
+    )?;
+    Ok(PytorchTrainerDepsReport { payload })
+}
+
 pub fn render_pytorch_runtime(
     report: &PytorchRuntimeReport,
     format: OutputFormat,
@@ -355,6 +376,46 @@ pub fn render_pytorch_build(report: &PytorchBuildReport, format: OutputFormat) -
         .and_then(|value| value.as_str())
     {
         writeln!(out, "- torch_imported_from={imported_from}")?;
+    }
+    Ok(out)
+}
+
+pub fn render_pytorch_trainer_deps(
+    report: &PytorchTrainerDepsReport,
+    format: OutputFormat,
+) -> Result<String> {
+    if format.is_json() {
+        return emit_json(report);
+    }
+    let mut out = String::new();
+    writeln!(out, "pytorch trainer deps")?;
+    if let Some(site_packages) = report
+        .payload
+        .get("sitePackages")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- site_packages={site_packages}")?;
+    }
+    if let Some(version) = report
+        .payload
+        .get("transformers_version")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- transformers_version={version}")?;
+    }
+    if let Some(imported_from) = report
+        .payload
+        .get("transformers_imported_from")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- transformers_imported_from={imported_from}")?;
+    }
+    if let Some(version) = report
+        .payload
+        .get("torch_version")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- torch_version={version}")?;
     }
     Ok(out)
 }

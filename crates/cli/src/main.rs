@@ -6,12 +6,12 @@ use cli::{
     build_ack_request, build_release_request, build_submit_request, load_json, render_checkpoints,
     render_doctor, render_evals, render_event_history, render_job_scheduler_status,
     render_job_status, render_networks, render_observability_manifest, render_planner_status,
-    render_pytorch_build, render_pytorch_runtime, render_recovery, render_release_readiness,
-    render_replays, render_role_assignment, render_role_health, render_rollout_live_readiness,
-    render_scheduler_status, render_topology, render_training_job, render_verification_runs,
-    render_worker_log_status, render_worker_runtime_status, AckAssignmentMutation, DoctorSnapshot,
-    EventHistoryItemSnapshot, ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation,
-    RoleHealthSnapshot,
+    render_pytorch_build, render_pytorch_runtime, render_pytorch_trainer_deps, render_recovery,
+    render_release_readiness, render_replays, render_role_assignment, render_role_health,
+    render_rollout_live_readiness, render_scheduler_status, render_topology, render_training_job,
+    render_verification_runs, render_worker_log_status, render_worker_runtime_status,
+    AckAssignmentMutation, DoctorSnapshot, EventHistoryItemSnapshot, ItemList, OutputFormat,
+    RecoverySnapshot, ReleaseLeaseMutation, RoleHealthSnapshot,
 };
 use control_plane::ControlPlane;
 use shared::{
@@ -321,6 +321,10 @@ enum PytorchSubcommand {
         jobs: Option<usize>,
     },
     Runtime {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    TrainerDeps {
         #[arg(long)]
         repo_root: Option<PathBuf>,
     },
@@ -681,6 +685,14 @@ fn run() -> Result<()> {
                 };
                 let report = cli::inspect_pytorch_runtime(&repo_root)?;
                 render_pytorch_runtime(&report, format)?
+            }
+            PytorchSubcommand::TrainerDeps { repo_root } => {
+                let repo_root = match repo_root {
+                    Some(repo_root) => repo_root,
+                    None => std::env::current_dir()?,
+                };
+                let report = cli::install_pytorch_trainer_deps(&repo_root)?;
+                render_pytorch_trainer_deps(&report, format)?
             }
         },
     };
