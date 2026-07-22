@@ -1293,7 +1293,7 @@ class _LoraLinear:
                 self.lora_a = torch_module.nn.Parameter(
                     torch_module.randn(
                         (rank, int(base.in_features)),
-                        dtype=dtype,
+                        dtype=torch_module.float32,
                         device=device,
                     )
                     * 0.01
@@ -1301,18 +1301,19 @@ class _LoraLinear:
                 self.lora_b = torch_module.nn.Parameter(
                     torch_module.zeros(
                         (int(base.out_features), rank),
-                        dtype=dtype,
+                        dtype=torch_module.float32,
                         device=device,
                     )
                 )
 
             def forward(self, input_tensor: Any) -> Any:
                 base_output = self.base(input_tensor)
+                adapter_input = input_tensor.to(dtype=self.lora_a.dtype)
                 delta = torch_module.nn.functional.linear(
-                    input_tensor,
+                    adapter_input,
                     self.lora_b @ self.lora_a,
                     None,
                 )
-                return base_output + delta * self.scale
+                return base_output + (delta * self.scale).to(dtype=base_output.dtype)
 
         return LoraLinear()

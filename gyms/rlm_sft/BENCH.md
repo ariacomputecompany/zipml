@@ -33,6 +33,12 @@ python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-
 PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile corpus --train-jsonl gyms/rlm_sft/corpus-out-clone-v2/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-clone-v2/eval.jsonl --work-dir gyms/rlm_sft/run-corpus-v2 --format json
 ```
 
+Real HF model command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-validate/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-validate/eval.jsonl --work-dir gyms/rlm_sft/run-hf-qwen05 --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 16 --max-eval-samples 8 --epochs 1 --micro-batch-size 1 --max-sequence-length 256 --learning-rate 2e-4 --format json
+```
+
 Environment:
 
 - Machine: GMK AMD Strix Halo, WSL Linux runtime
@@ -72,6 +78,12 @@ Results:
 | Corpus | Total wall-clock | n/a | 10316.57 ms | measured |
 | Corpus | Mean micro-batch | n/a | 15.90 ms | measured |
 | Corpus | Checkpoint/export | n/a | 4.80 ms / 3.18 ms | measured |
+| Qwen 0.5B HF | Held-out mean loss | 7.9200 | 1.9546 | decreased by 75.32% |
+| Qwen 0.5B HF | Held-out perplexity | 2751.72 | 7.06 | decreased by 99.74% |
+| Qwen 0.5B HF | Held-out target-token accuracy | 0.00% | 69.39% | increased by 69.39 percentage points |
+| Qwen 0.5B HF | Total wall-clock | n/a | 27163.82 ms | measured |
+| Qwen 0.5B HF | Mean micro-batch | n/a | 59.08 ms | measured |
+| Qwen 0.5B HF | Checkpoint/export | n/a | 301.12 ms / 152.16 ms | measured |
 
 GitHub corpus coverage:
 
@@ -136,6 +148,18 @@ Large qualitative output:
 | `root cause bug` | `hypothesize test narrow verify` | `bug bug bug bug bug bug bug` | `persist recall context persist recall context persist` |
 | `perf benchmark drop` | `compare baseline isolate patch` | `<pad> <pad> <pad> <pad> <pad> <pad> <pad>` | `<pad> <pad> <pad> <pad> <pad> <pad> <pad>` |
 
+Real HF model qualitative output:
+
+| Prompt | Expected | Baseline | Trained |
+| --- | --- | --- | --- |
+| `repo saint0x_mesh config observability inspect` | `inspect logs trace metric verify` | generic mesh markdown | `inspect tests verify` |
+| `repo saint0x_mesh config architecture inspect` | `inspect architecture patch tests verify` | generic install markdown | `inspect architecture patch tests verify` |
+| `repo saint0x_mesh rust architecture inspect` | `inspect architecture patch tests verify` | repeated prompt text | `inspect architecture patch tests verify` |
+| `repo saint0x_fzy config benchmark inspect` | `compare baseline isolate regression patch` | repeated prompt text | `inspect patch tests verify` |
+| `repo saint0x_fzy config architecture inspect` | `inspect architecture patch tests verify` | repeated version headings | `inspect architecture patch tests verify` |
+| `repo saint0x_my_skills docs architecture inspect` | `inspect architecture patch tests verify` | generic intro prose | `inspect architecture tests verify` |
+| `repo saint0x_strand docs testing inspect` | `run_tests inspect failure patch verify` | repeated docs headings | repeated `tests verify patch` pattern |
+
 Readout:
 
 - ZipML's production SFT path materially improves the model on held-out
@@ -152,6 +176,12 @@ Readout:
 - The expanded deploy/debug/tool-call tasks are intentionally adversarial.
   Current exact generations show the tiny benchmark model is not sufficient for
   trusted operational behavior, even though training signal is strong.
+- The real Qwen Coder 0.5B run is the first meaningful scale step beyond the
+  toy decoder. It converts generic/repetitive generations into compact RLM-style
+  action language after only 16 training samples and one epoch.
+- HF BF16 on the current ROCm stack triggered an invalid-argument failure in the
+  injected adapter path, so the real-model harness defaults to FP32 for
+  correctness. Precision optimization remains a separate backend task.
 - The strongest production claim from this gym is that the vendored PyTorch SFT
   path trains, checkpoints, exports, and improves held-out objective metrics.
 - Checkpoint and export artifacts are produced through the production worker

@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SITE_PACKAGES = REPO_ROOT / ".zipml" / "pytorch-runtime" / "site-packages"
+if SITE_PACKAGES.exists():
+    sys.path.insert(0, str(SITE_PACKAGES))
+sys.path.insert(0, str(REPO_ROOT / "python"))
+
+from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths  # noqa: E402
+
+
+DEFAULT_TARGET_MODULES = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Real HF causal-LM SFT benchmark")
+    parser.add_argument("--model-id", default="Qwen/Qwen2.5-Coder-0.5B")
+    parser.add_argument("--revision")
+    parser.add_argument("--work-dir", type=Path, default=Path("gyms/rlm_sft/run-hf"))
+    parser.add_argument("--model-cache-dir", type=Path, default=Path("gyms/rlm_sft/hf-cache"))
+    parser.add_argument("--train-jsonl", type=Path, required=True)
+    parser.add_argument("--eval-jsonl", type=Path, required=True)
+    parser.add_argument("--max-train-samples", type=int, default=32)
+    parser.add_argument("--max-eval-samples", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--micro-batch-size", type=int, default=1)
+    parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--max-sequence-length", type=int, default=384)
+    parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
+    parser.add_argument("--adapter-rank", type=int, default=8)
+    parser.add_argument("--adapter-alpha", type=float, default=16.0)
+    parser.add_argument("--target-module", action="append")
+    parser.add_argument("--local-files-only", action="store_true")
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--format", choices=["text", "json"], default="text")
+    args = parser.parse_args()
+
+    work_dir = args.work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    train_samples = load_samples(args.train_jsonl, args.max_train_samples)
+    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples)
+    write_jsonl(work_dir / "train.jsonl", train_samples)
+    write_jsonl(work_dir / "eval.jsonl", eval_samples)
+
+    started_at = time.perf_counter()
+    model_path, download_ms = resolve_model_snapshot(
+        args.model_id,
+        revision=args.revision,
+        cache_dir=args.model_cache_dir.resolve(),
+        local_files_only=args.local_files_only,
+    )
+    runtime = make_runtime(work_dir)
+    timings: dict[str, Any] = {"micro_batches_ms": [], "optimizer_steps_ms": []}
+    session_id = start_session(
+        runtime,
+        model_path=model_path,
+        model_id=args.model_id,
+        revision=args.revision,
+        target_modules=args.target_module or DEFAULT_TARGET_MODULES,
+        max_sequence_length=args.max_sequence_length,
+        precision=args.precision,
+        learning_rate=args.learning_rate,
+        adapter_rank=args.adapter_rank,
+        adapter_alpha=args.adapter_alpha,
+        trust_remote_code=args.trust_remote_code,
+        timings=timings,
+        work_dir=work_dir,
+    )
+    loaded = runtime.sft.loaded_hf_sessions[session_id]
+    baseline = evaluate(loaded, eval_samples, args.max_sequence_length)
+
+    optimizer_step = 0
+    for epoch in range(args.epochs):
+        for start in range(0, len(train_samples), args.micro_batch_size):
+            optimizer_step += 1
+            batch_size = min(args.micro_batch_size, len(train_samples) - start)
+            timed_request(
+                runtime,
+                {
+                    "request_id": f"hf-run-{epoch}-{start}",
+                    "session_id": session_id,
+                    "method": "run_micro_batch",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "slice": {
+                            "window_id": f"hf-epoch-{epoch}",
+                            "dataset_shard_id": "rlm-hf-train",
+                            "storage_uri": str(work_dir / "train.jsonl"),
+                            "start_sample": start,
+                            "sample_count": batch_size,
+                            "micro_batch_index": start // args.micro_batch_size,
+                            "gradient_accumulation_step": 1,
+                            "optimizer_step": optimizer_step,
+                        },
+                    },
+                },
+                timings["micro_batches_ms"],
+            )
+            timed_request(
+                runtime,
+                {
+                    "request_id": f"hf-finish-{epoch}-{start}",
+                    "session_id": session_id,
+                    "method": "finish_optimizer_step",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "window_id": f"hf-epoch-{epoch}",
+                        "optimizer_step": optimizer_step,
+                    },
+                },
+                timings["optimizer_steps_ms"],
+            )
+
+    trained = evaluate(loaded, eval_samples, args.max_sequence_length)
+    checkpoint = write_checkpoint(runtime, session_id, timings)
+    export = publish_export(runtime, session_id, timings)
+    total_ms = elapsed_ms(started_at)
+    result = {
+        "schema": "zipml.rlm_hf_sft_bench.v1",
+        "model_id": args.model_id,
+        "model_path": str(model_path),
+        "revision": args.revision,
+        "train_samples": len(train_samples),
+        "eval_samples": len(eval_samples),
+        "epochs": args.epochs,
+        "micro_batch_size": args.micro_batch_size,
+        "optimizer_steps": optimizer_step,
+        "learning_rate": args.learning_rate,
+        "precision": args.precision,
+        "adapter": {
+            "rank": args.adapter_rank,
+            "alpha": args.adapter_alpha,
+            "target_modules": args.target_module or DEFAULT_TARGET_MODULES,
+        },
+        "baseline": baseline,
+        "trained": trained,
+        "delta": {
+            "eval_loss_decrease_pct": percent_decrease(
+                baseline["mean_loss"], trained["mean_loss"]
+            ),
+            "token_accuracy_increase_pct": percent_increase(
+                baseline["token_accuracy"], trained["token_accuracy"]
+            ),
+        },
+        "timings_ms": {
+            "download": download_ms,
+            "start_session": timings["start_session_ms"],
+            "mean_micro_batch": mean(timings["micro_batches_ms"]),
+            "p95_micro_batch": percentile(timings["micro_batches_ms"], 0.95),
+            "mean_optimizer_step": mean(timings["optimizer_steps_ms"]),
+            "p95_optimizer_step": percentile(timings["optimizer_steps_ms"], 0.95),
+            "checkpoint": timings["checkpoint_ms"],
+            "export": timings["export_ms"],
+            "total": total_ms,
+        },
+        "artifacts": {
+            "checkpoint_path": checkpoint["checkpoint_path"],
+            "export_dir": str(work_dir / "artifacts" / "exports" / export["artifact_id"]),
+        },
+    }
+    results_dir = work_dir / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / "latest.json").write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    if args.format == "json":
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(render_summary(result))
+    return 0
+
+
+def resolve_model_snapshot(
+    model_id: str,
+    *,
+    revision: str | None,
+    cache_dir: Path,
+    local_files_only: bool,
+) -> tuple[Path, float]:
+    started_at = time.perf_counter()
+    if Path(model_id).exists():
+        return Path(model_id).resolve(), elapsed_ms(started_at)
+    from huggingface_hub import snapshot_download
+
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    path = snapshot_download(
+        repo_id=model_id,
+        revision=revision,
+        cache_dir=str(cache_dir),
+        local_files_only=local_files_only,
+        token=token,
+        max_workers=1,
+    )
+    return Path(path), elapsed_ms(started_at)
+
+
+def make_runtime(work_dir: Path) -> TrainerWorkerRuntime:
+    paths = WorkerPaths(
+        home=work_dir / "worker-home",
+        control_dir=work_dir / "control",
+        requests_dir=work_dir / "requests",
+        responses_dir=work_dir / "responses",
+        heartbeat_path=work_dir / "control" / "heartbeat.json",
+        health_path=work_dir / "control" / "health.json",
+        metrics_path=work_dir / "control" / "metrics.json",
+        terminal_state_path=work_dir / "control" / "terminal-state.json",
+        checkpoints_dir=work_dir / "control" / "checkpoints",
+    )
+    paths.ensure()
+    return TrainerWorkerRuntime(
+        worker_id="rlm-hf-sft-gym",
+        runtime_family="sft",
+        protocol="zipml_trainer_worker_v1",
+        runtime_generation="rlm-hf-sft-gym-v1",
+        worker_version="0.1.0",
+        paths=paths,
+    )
+
+
+def start_session(
+    runtime: TrainerWorkerRuntime,
+    *,
+    model_path: Path,
+    model_id: str,
+    revision: str | None,
+    target_modules: list[str],
+    max_sequence_length: int,
+    precision: str,
+    learning_rate: float,
+    adapter_rank: int,
+    adapter_alpha: float,
+    trust_remote_code: bool,
+    timings: dict[str, Any],
+    work_dir: Path,
+) -> str:
+    response = timed_request(
+        runtime,
+        {
+            "request_id": "hf-start-session",
+            "method": "start_session",
+            "payload": {
+                "trainer_kind": "sft",
+                "request": {
+                    "identity": {
+                        "job": {
+                            "job_id": "rlm-hf-sft-gym",
+                            "model_version_id": "hf-model-v1",
+                            "adapter_version_id": "hf-adapter-v1",
+                        },
+                        "update_mode": "adapter",
+                    }
+                },
+                "assets": {
+                    "hf_model": {
+                        "model_family": "hf_causal_lm",
+                        "model_version_id": "hf-model-v1",
+                        "pretrained_model_name_or_path": str(model_path),
+                        "source_model_id": model_id,
+                        "revision": revision,
+                        "tokenizer_revision": revision,
+                        "parameter_count": 1,
+                        "max_sequence_length": max_sequence_length,
+                        "local_files_only": True,
+                        "trust_remote_code": trust_remote_code,
+                    },
+                    "adapter": {
+                        "adapter_version_id": "hf-adapter-v1",
+                        "adapter_kind": "lora",
+                        "rank": adapter_rank,
+                        "alpha": adapter_alpha,
+                        "target_modules": target_modules,
+                    },
+                },
+                "config": {
+                    "learning_rate": learning_rate,
+                    "weight_decay": 0.0,
+                    "max_grad_norm": 1.0,
+                    "warmup_steps": 1,
+                    "precision": precision,
+                    "artifact_root": str(work_dir / "artifacts"),
+                },
+            },
+        },
+        None,
+    )
+    timings["start_session_ms"] = response["elapsed_ms"]
+    return str(response["session_id"])
+
+
+def evaluate(loaded: Any, samples: list[dict[str, str]], max_sequence_length: int) -> dict[str, Any]:
+    import torch
+
+    loaded.model.eval()
+    total_loss = 0.0
+    total_tokens = 0
+    correct_tokens = 0
+    generations: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for sample in samples:
+            packed = prepare_hf_sample(loaded, sample, max_sequence_length)
+            input_ids = torch.tensor(
+                [packed["input_ids"]],
+                dtype=torch.long,
+                device=loaded.device,
+            )
+            labels = torch.tensor(
+                [packed["labels"]],
+                dtype=torch.long,
+                device=loaded.device,
+            )
+            attention_mask = torch.ones_like(input_ids, device=loaded.device)
+            output = loaded.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=labels,
+            )
+            supervised = labels.ne(-100)
+            supervised_tokens = int(supervised.sum().detach().cpu().item())
+            total_tokens += supervised_tokens
+            total_loss += float(output.loss.detach().cpu().item()) * supervised_tokens
+            logits = output.logits[:, :-1, :]
+            shifted_labels = labels[:, 1:]
+            shifted_mask = shifted_labels.ne(-100)
+            predictions = logits.argmax(dim=-1)
+            correct_tokens += int(
+                predictions.eq(shifted_labels).logical_and(shifted_mask).sum().detach().cpu().item()
+            )
+            generated = generate_response(loaded, sample["prompt"])
+            generations.append(
+                {
+                    "prompt": sample["prompt"],
+                    "expected": sample["response"],
+                    "generated": generated,
+                }
+            )
+    loaded.model.train()
+    mean_loss = total_loss / max(total_tokens, 1)
+    return {
+        "mean_loss": mean_loss,
+        "perplexity": math.exp(min(mean_loss, 20.0)),
+        "token_accuracy": correct_tokens / max(total_tokens, 1),
+        "generations": generations,
+    }
+
+
+def prepare_hf_sample(loaded: Any, sample: dict[str, str], max_sequence_length: int) -> dict[str, Any]:
+    prompt_ids = loaded.tokenizer.encode(str(sample["prompt"]), add_special_tokens=True)
+    response_ids = loaded.tokenizer.encode(str(sample["response"]), add_special_tokens=False)
+    eos_token_id = loaded.tokenizer.eos_token_id
+    if eos_token_id is not None:
+        response_ids = [*response_ids, int(eos_token_id)]
+    input_ids = [*prompt_ids, *response_ids]
+    if len(input_ids) > max_sequence_length:
+        input_ids = input_ids[:max_sequence_length]
+    labels = [-100] * len(prompt_ids) + response_ids
+    labels = labels[: len(input_ids)]
+    return {"input_ids": input_ids, "labels": labels}
+
+
+def generate_response(loaded: Any, prompt: str) -> str:
+    import torch
+
+    encoded = loaded.tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=128,
+    ).to(loaded.device)
+    with torch.no_grad():
+        output = loaded.model.generate(
+            **encoded,
+            max_new_tokens=32,
+            do_sample=False,
+            pad_token_id=loaded.tokenizer.pad_token_id,
+            eos_token_id=loaded.tokenizer.eos_token_id,
+        )
+    generated = output[0][encoded["input_ids"].shape[1] :]
+    return str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
+
+
+def timed_request(
+    runtime: TrainerWorkerRuntime,
+    request: dict[str, Any],
+    bucket: list[float] | None,
+) -> dict[str, Any]:
+    started_at = time.perf_counter()
+    response = runtime.handle_request(request)
+    elapsed = elapsed_ms(started_at)
+    if not response["success"]:
+        raise RuntimeError(json.dumps(response, indent=2, sort_keys=True))
+    if bucket is not None:
+        bucket.append(elapsed)
+    payload = dict(response.get("payload") or {})
+    payload["elapsed_ms"] = elapsed
+    return payload
+
+
+def write_checkpoint(runtime: TrainerWorkerRuntime, session_id: str, timings: dict[str, Any]) -> dict[str, Any]:
+    result = timed_request(
+        runtime,
+        {
+            "request_id": "hf-checkpoint-final",
+            "session_id": session_id,
+            "method": "write_checkpoint",
+            "payload": {
+                "trainer_kind": "sft",
+                "checkpoint": {
+                    "record": {"checkpoint_id": "hf-ckpt-final"},
+                    "publication": {"publication_id": "hf-pub-final"},
+                    "artifact_manifest": {"manifest_id": "hf-manifest-final"},
+                    "tier_locations": [],
+                    "transfer_session": {"transfer_session_id": "hf-xfer-final"},
+                    "retention_policy": {"policy_id": "hf-policy-final"},
+                    "artifact_lineage": {"lineage_id": "hf-lineage-final"},
+                    "optimizer_state_shards": [],
+                    "resume_cursor": {"positions": []},
+                },
+            },
+        },
+        None,
+    )
+    timings["checkpoint_ms"] = result["elapsed_ms"]
+    return result
+
+
+def publish_export(runtime: TrainerWorkerRuntime, session_id: str, timings: dict[str, Any]) -> dict[str, Any]:
+    result = timed_request(
+        runtime,
+        {
+            "request_id": "hf-export-final",
+            "session_id": session_id,
+            "method": "publish_export",
+            "payload": {
+                "trainer_kind": "sft",
+                "export": {
+                    "publication_id": "hf-publication-final",
+                    "artifact_id": "hf-adapter-export-final",
+                    "artifact_kind": "adapter",
+                    "model_version_id": "hf-model-v1",
+                    "adapter_version_id": "hf-adapter-v1",
+                    "checkpoint_id": "hf-ckpt-final",
+                    "publication_assets": {"asset_kind": "hf_lora_adapter_state_dict"},
+                },
+            },
+        },
+        None,
+    )
+    timings["export_ms"] = result["elapsed_ms"]
+    return result
+
+
+def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
+    samples: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        payload = json.loads(line)
+        samples.append(
+            {
+                "prompt": str(payload["prompt"]),
+                "response": str(payload["response"]),
+            }
+        )
+        if len(samples) >= limit:
+            break
+    if not samples:
+        raise ValueError(f"{path} contained no samples")
+    return samples
+
+
+def write_jsonl(path: Path, samples: list[dict[str, str]]) -> None:
+    path.write_text(
+        "".join(json.dumps(sample, sort_keys=True) + "\n" for sample in samples),
+        encoding="utf-8",
+    )
+
+
+def mean(values: list[float]) -> float:
+    return sum(values) / max(len(values), 1)
+
+
+def percentile(values: list[float], quantile: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, math.ceil(len(ordered) * quantile) - 1)
+    return ordered[index]
+
+
+def percent_decrease(before: float, after: float) -> float:
+    if before == 0:
+        return 0.0
+    return ((before - after) / before) * 100.0
+
+
+def percent_increase(before: float, after: float) -> float:
+    if before == 0:
+        return 100.0 if after > 0 else 0.0
+    return ((after - before) / before) * 100.0
+
+
+def elapsed_ms(started_at: float) -> float:
+    return (time.perf_counter() - started_at) * 1000.0
+
+
+def render_summary(result: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "ZipML RLM HF SFT gym",
+            f"  model_id: {result['model_id']}",
+            f"  train/eval: {result['train_samples']}/{result['eval_samples']}",
+            f"  optimizer_steps: {result['optimizer_steps']}",
+            f"  eval_loss: {result['baseline']['mean_loss']:.4f} -> {result['trained']['mean_loss']:.4f}",
+            f"  eval_loss_decrease_pct: {result['delta']['eval_loss_decrease_pct']:.2f}",
+            f"  token_accuracy: {result['baseline']['token_accuracy']:.3f} -> {result['trained']['token_accuracy']:.3f}",
+            f"  total_ms: {result['timings_ms']['total']:.2f}",
+            f"  mean_micro_batch_ms: {result['timings_ms']['mean_micro_batch']:.2f}",
+            f"  checkpoint_ms: {result['timings_ms']['checkpoint']:.2f}",
+            f"  export_ms: {result['timings_ms']['export']:.2f}",
+        ]
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

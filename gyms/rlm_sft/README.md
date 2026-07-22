@@ -55,6 +55,21 @@ PYTHONPATH=python python3 gyms/rlm_sft/bench.py \
   --format json
 ```
 
+Run a real Hugging Face causal-LM through the same corpus path:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --train-jsonl gyms/rlm_sft/corpus-out-clone/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-clone/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --max-train-samples 16 \
+  --max-eval-samples 8 \
+  --epochs 1 \
+  --format json
+```
+
 Outputs:
 
 - `gyms/rlm_sft/run/results/latest.json`
