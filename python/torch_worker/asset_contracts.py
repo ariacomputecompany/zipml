@@ -11,6 +11,13 @@ from .models import JsonDict
 _PRECISIONS = {"float32", "float16", "bfloat16", "fp32", "fp16", "bf16"}
 _RL_ALGORITHMS = {"grpo"}
 _PREFERENCE_METHODS = {"dpo"}
+_HF_QUANTIZATION_SCHEMES = {
+    "awq",
+    "bitsandbytes_4bit",
+    "bitsandbytes_8bit",
+    "fp8",
+    "gptq",
+}
 
 
 def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) -> JsonDict:
@@ -500,19 +507,23 @@ def _normalize_hf_causal_lm_sft_assets(
     adapter["alpha"] = alpha
     adapter["target_modules"] = target_modules
     max_sequence_length = _require_positive_int(hf_model, "max_sequence_length")
+    quantization = _normalize_hf_quantization(hf_model)
     tokenizer_revision = _require_optional_string(hf_model, "tokenizer_revision") or "unknown"
     model_revision = _require_optional_string(hf_model, "revision") or "unknown"
+    hf_model_shape: JsonDict = {
+        "model_family": model_family,
+        "max_sequence_length": max_sequence_length,
+        "parameter_count": _require_positive_int(hf_model, "parameter_count"),
+    }
+    if quantization is not None:
+        hf_model_shape["quantization"] = quantization
     manifest_assets: JsonDict = {
         "hf_model": _component_contract(
             logical_name="hf_model",
             asset_kind="hf_causal_lm",
             revision_identity=model_revision,
             format_name="huggingface",
-            shape={
-                "model_family": model_family,
-                "max_sequence_length": max_sequence_length,
-                "parameter_count": _require_positive_int(hf_model, "parameter_count"),
-            },
+            shape=hf_model_shape,
             payload=hf_model,
             storage_uri=model_ref,
         ),
@@ -550,6 +561,7 @@ def _normalize_hf_causal_lm_sft_assets(
             "artifact_root": str(artifact_root),
             "update_mode": update_mode,
             "model_family": model_family,
+            **({"quantization": quantization} if quantization is not None else {}),
         },
         assets=manifest_assets,
     )
@@ -558,6 +570,39 @@ def _normalize_hf_causal_lm_sft_assets(
         "manifest_identity": normalized["manifest"]["revision_identity"],
         "assets": manifest_assets,
     }
+    return normalized
+
+
+def _normalize_hf_quantization(hf_model: JsonDict) -> JsonDict | None:
+    raw = hf_model.get("quantization")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("hf_model quantization must be an object when provided")
+    quantization = cast(JsonDict, raw)
+    scheme = _require_string(quantization, "scheme").lower()
+    if scheme not in _HF_QUANTIZATION_SCHEMES:
+        raise ValueError(f"unsupported hf_model quantization scheme {scheme!r}")
+    bits = _require_positive_int(quantization, "bits")
+    if scheme == "bitsandbytes_4bit" and bits != 4:
+        raise ValueError("bitsandbytes_4bit quantization must declare bits=4")
+    if scheme in {"bitsandbytes_8bit", "fp8"} and bits != 8:
+        raise ValueError(f"{scheme} quantization must declare bits=8")
+    if scheme in {"gptq", "awq"} and bits > 8:
+        raise ValueError("GPTQ/AWQ quantization bits must be in 1..=8")
+    normalized: JsonDict = {
+        "scheme": scheme,
+        "bits": bits,
+    }
+    group_size = quantization.get("group_size")
+    if group_size is not None:
+        if not isinstance(group_size, int) or group_size <= 0:
+            raise ValueError("hf_model quantization group_size must be positive when provided")
+        normalized["group_size"] = int(group_size)
+    compute_dtype = _require_optional_string(quantization, "compute_dtype")
+    if compute_dtype is not None:
+        normalized["compute_dtype"] = compute_dtype
+    hf_model["quantization"] = normalized
     return normalized
 
 

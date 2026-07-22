@@ -852,6 +852,12 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                     "parameter_count": 1_100_000_000,
                     "max_sequence_length": 2048,
                     "local_files_only": True,
+                    "quantization": {
+                        "scheme": "bitsandbytes_4bit",
+                        "bits": 4,
+                        "group_size": 128,
+                        "compute_dtype": "bfloat16",
+                    },
                 },
                 "adapter": {
                     "adapter_version_id": "adapter-v1",
@@ -882,6 +888,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
 
             self.assertEqual(normalized["manifest"]["execution"]["model_family"], "hf_causal_lm")
             self.assertEqual(normalized["manifest"]["execution"]["update_mode"], "adapter")
+            self.assertEqual(
+                normalized["manifest"]["execution"]["quantization"]["scheme"],
+                "bitsandbytes_4bit",
+            )
             self.assertEqual(normalized["manifest"]["adapter_version_id"], "adapter-v1")
             self.assertEqual(
                 sorted(normalized["inventory"]["assets"].keys()),
@@ -890,6 +900,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(
                 normalized["inventory"]["assets"]["adapter"]["shape"]["target_modules"],
                 ["q_proj", "v_proj", "o_proj"],
+            )
+            self.assertEqual(
+                normalized["inventory"]["assets"]["hf_model"]["shape"]["quantization"]["bits"],
+                4,
             )
 
             with self.assertRaisesRegex(ValueError, "requires update_mode adapter"):
@@ -2337,6 +2351,66 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 ],
                 "hf_lora_adapter_state_dict",
             )
+
+    @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
+    def test_hf_causal_lm_dense_loader_rejects_quantized_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-hf-quant-sft", runtime_family="sft")
+            runtime.paths.ensure()
+            response = runtime.handle_request(
+                {
+                    "request_id": "req-start-hf-quant-sft",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "update_mode": "adapter",
+                            }
+                        },
+                        "assets": {
+                            "hf_model": {
+                                "model_family": "hf_causal_lm",
+                                "model_version_id": "model-v1",
+                                "pretrained_model_name_or_path": str(root / "missing-model"),
+                                "revision": "quant-rev",
+                                "tokenizer_revision": "quant-tokenizer-rev",
+                                "parameter_count": 1_000_000,
+                                "max_sequence_length": 32,
+                                "local_files_only": True,
+                                "quantization": {
+                                    "scheme": "bitsandbytes_4bit",
+                                    "bits": 4,
+                                    "compute_dtype": "bfloat16",
+                                },
+                            },
+                            "adapter": {
+                                "adapter_version_id": "adapter-v1",
+                                "adapter_kind": "lora",
+                                "rank": 2,
+                                "alpha": 4.0,
+                                "target_modules": ["q_proj"],
+                            },
+                        },
+                        "config": {
+                            "learning_rate": 0.05,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "warmup_steps": 1,
+                            "precision": "float32",
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                    },
+                }
+            )
+            self.assertFalse(response["success"], response)
+            self.assertIn("quantized-training loader", response["error"]["message"])
 
     @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_decoder_only_adapter_sft_trains_lora_without_mutating_base_weights(self) -> None:

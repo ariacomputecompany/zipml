@@ -740,6 +740,7 @@ fn hf_causal_lm_assets() -> PytorchTrainerAssets {
             parameter_count: 1_000_000_000,
             max_sequence_length: 2048,
             local_files_only: true,
+            quantization: None,
         },
         adapter: HfLoraAdapterAsset {
             adapter_version_id: "adapter-v1".to_string(),

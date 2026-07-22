@@ -543,6 +543,12 @@ class SftBackend:
         hf_model = cast(JsonDict, assets["hf_model"])
         adapter = cast(JsonDict, assets["adapter"])
         model_ref = str(hf_model["pretrained_model_name_or_path"])
+        if isinstance(hf_model.get("quantization"), dict):
+            scheme = str(cast(JsonDict, hf_model["quantization"])["scheme"])
+            raise ValueError(
+                "quantized HF causal-LM SFT requires a quantized-training loader; "
+                f"dense HF loader cannot train quantization scheme {scheme!r}"
+            )
         local_files_only = bool(hf_model.get("local_files_only", True))
         trust_remote_code = bool(hf_model.get("trust_remote_code", False))
         tokenizer = transformers.AutoTokenizer.from_pretrained(

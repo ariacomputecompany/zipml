@@ -220,12 +220,34 @@ pub struct HfCausalLmModelAsset {
     pub parameter_count: u64,
     pub max_sequence_length: u32,
     pub local_files_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<HfQuantizationAsset>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HfCausalLmModelFamily {
     HfCausalLm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HfQuantizationAsset {
+    pub scheme: HfQuantizationScheme,
+    pub bits: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_dtype: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HfQuantizationScheme {
+    Bitsandbytes4bit,
+    Bitsandbytes8bit,
+    Gptq,
+    Awq,
+    Fp8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -341,6 +363,50 @@ impl HfCausalLmModelAsset {
             return Err(SftRuntimeError::Backend(
                 "HF model max_sequence_length must be at least two tokens".to_string(),
             ));
+        }
+        if let Some(quantization) = &self.quantization {
+            quantization.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl HfQuantizationAsset {
+    fn validate(&self) -> Result<(), SftRuntimeError> {
+        match self.scheme {
+            HfQuantizationScheme::Bitsandbytes4bit if self.bits != 4 => {
+                return Err(SftRuntimeError::Backend(
+                    "bitsandbytes_4bit quantization must declare bits=4".to_string(),
+                ));
+            }
+            HfQuantizationScheme::Bitsandbytes8bit if self.bits != 8 => {
+                return Err(SftRuntimeError::Backend(
+                    "bitsandbytes_8bit quantization must declare bits=8".to_string(),
+                ));
+            }
+            HfQuantizationScheme::Fp8 if self.bits != 8 => {
+                return Err(SftRuntimeError::Backend(
+                    "fp8 quantization must declare bits=8".to_string(),
+                ));
+            }
+            HfQuantizationScheme::Gptq | HfQuantizationScheme::Awq => {
+                if self.bits == 0 || self.bits > 8 {
+                    return Err(SftRuntimeError::Backend(
+                        "GPTQ/AWQ quantization bits must be in 1..=8".to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(group_size) = self.group_size {
+            if group_size == 0 {
+                return Err(SftRuntimeError::Backend(
+                    "quantization group_size must be positive when provided".to_string(),
+                ));
+            }
+        }
+        if let Some(compute_dtype) = &self.compute_dtype {
+            require_non_empty("quantization compute_dtype", compute_dtype)?;
         }
         Ok(())
     }
