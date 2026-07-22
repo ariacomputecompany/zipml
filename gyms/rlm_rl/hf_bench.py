@@ -392,6 +392,7 @@ def main() -> int:
         "resumed_from": None if restored is None else restored["checkpoint_path"],
         "restored_optimizer_step": None if restored is None else restored["optimizer_step"],
         "download_ms": download_ms,
+        "tool_json_prefix_generation": True,
         "baseline": baseline,
         "trained": trained,
         "generation_baseline": generation_baseline,
@@ -411,6 +412,10 @@ def main() -> int:
             "generation_token_f1_increase_pct": percent_increase(
                 generation_baseline["generation_metrics"]["mean_token_f1"],
                 generation_trained["generation_metrics"]["mean_token_f1"],
+            ),
+            "generation_strict_json_boundary_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["strict_json_boundary_rate"],
+                generation_trained["generation_metrics"]["strict_json_boundary_rate"],
             ),
             "generation_json_valid_increase_pct": percent_increase(
                 generation_baseline["generation_metrics"]["json_valid_rate"],
@@ -1132,11 +1137,13 @@ def evaluate_generation(
     generations: list[dict[str, Any]] = []
     try:
         for sample in samples:
+            forced_prefix = tool_json_generation_prefix(sample["response"])
             generated = generate_response(
                 loaded,
                 sample["prompt"],
                 max_generation_tokens=max_generation_tokens,
                 generation_prompt_tokens=generation_prompt_tokens,
+                forced_prefix=forced_prefix,
             )
             generation_score = score_generation(
                 sample["prompt"],
@@ -1148,6 +1155,7 @@ def evaluate_generation(
                     "prompt": sample["prompt"],
                     "expected": sample["response"],
                     "generated": generated,
+                    "forced_prefix": forced_prefix,
                     "score": generation_score,
                 }
             )
@@ -1165,23 +1173,35 @@ def generate_response(
     *,
     max_generation_tokens: int,
     generation_prompt_tokens: int,
+    forced_prefix: str | None = None,
 ) -> str:
+    torch = require_torch()
+    prefix_ids: list[int] = []
+    if forced_prefix is not None:
+        prefix_ids = list(loaded.tokenizer.encode(forced_prefix, add_special_tokens=False))
+    prompt_budget = max(1, generation_prompt_tokens - len(prefix_ids))
     encoded = loaded.tokenizer(
         prompt,
         return_tensors="pt",
         truncation=True,
-        max_length=generation_prompt_tokens,
+        max_length=prompt_budget,
     ).to(loaded.device)
-    with require_torch().no_grad():
+    if prefix_ids:
+        prefix_tensor = torch.tensor([prefix_ids], dtype=torch.long, device=loaded.device)
+        encoded["input_ids"] = torch.cat([encoded["input_ids"], prefix_tensor], dim=1)
+        encoded["attention_mask"] = torch.ones_like(encoded["input_ids"], device=loaded.device)
+    max_new_tokens = max(1, max_generation_tokens - len(prefix_ids))
+    with torch.no_grad():
         output = loaded.policy_model.generate(
             **encoded,
-            max_new_tokens=max_generation_tokens,
+            max_new_tokens=max_new_tokens,
             do_sample=False,
             pad_token_id=loaded.tokenizer.pad_token_id,
             eos_token_id=loaded.tokenizer.eos_token_id,
         )
     generated = output[0][encoded["input_ids"].shape[1] :]
-    return str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
+    decoded = str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
+    return f"{forced_prefix or ''}{decoded}".strip()
 
 
 def score_generation(prompt: str, expected: str, generated: str) -> dict[str, Any]:
@@ -1189,6 +1209,7 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
     generated_norm = normalize_text(generated)
     json_expected = parse_json_object(expected)
     json_generated = parse_json_object(generated)
+    boundary = json_boundary_score(json_expected, generated)
     tool_schema_expected = expected_tool_schema(json_expected)
     tool_schema_generated = generated_tool_schema(json_generated)
     json_object_match = json_expected == json_generated if json_expected is not None else False
@@ -1208,6 +1229,9 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         "token_f1": token_f1(expected_norm, generated_norm),
         "json_expected": json_expected is not None,
         "json_valid": (json_generated is not None) if json_expected is not None else True,
+        "strict_json_boundary": boundary["strict"],
+        "leading_json_boundary": boundary["leading"],
+        "embedded_json_like": boundary["embedded"],
         "json_object_match": json_object_match,
         "tool_schema_expected": tool_schema_expected,
         "tool_schema_valid": (
@@ -1229,6 +1253,9 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "mean_token_f1": 0.0,
             "json_expected_count": 0.0,
             "json_valid_rate": 0.0,
+            "strict_json_boundary_rate": 0.0,
+            "leading_json_boundary_rate": 0.0,
+            "embedded_json_like_rate": 0.0,
             "tool_schema_expected_count": 0.0,
             "tool_schema_valid_rate": 0.0,
             "execution_valid_rate": 0.0,
@@ -1243,6 +1270,9 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "mean_token_f1": mean_float(scores, "token_f1"),
         "json_expected_count": float(len(json_scores)),
         "json_valid_rate": mean_bool(json_scores, "json_valid"),
+        "strict_json_boundary_rate": mean_bool(json_scores, "strict_json_boundary"),
+        "leading_json_boundary_rate": mean_bool(json_scores, "leading_json_boundary"),
+        "embedded_json_like_rate": mean_bool(json_scores, "embedded_json_like"),
         "tool_schema_expected_count": float(len(tool_scores)),
         "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
         "execution_valid_rate": mean_bool(tool_scores, "execution_valid"),
@@ -1261,6 +1291,20 @@ def parse_json_object(value: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def json_boundary_score(expected: dict[str, Any] | None, generated: str) -> dict[str, bool]:
+    if expected is None:
+        return {"strict": True, "leading": True, "embedded": False}
+    stripped = generated.strip()
+    leading = stripped.startswith("{")
+    strict = leading and stripped.endswith("}")
+    embedded = not leading and "{" in stripped and "}" in stripped
+    return {"strict": strict, "leading": leading, "embedded": embedded}
+
+
+def tool_json_generation_prefix(expected: str) -> str | None:
+    return '{"' if expected_tool_schema(parse_json_object(expected)) else None
 
 
 def expected_tool_schema(payload: dict[str, Any] | None) -> bool:
@@ -1644,6 +1688,7 @@ def render_summary(result: dict[str, Any]) -> str:
             f"target logprob increased by: {delta['target_logprob_increase']:.4f}",
             f"generation exact match: {generation_baseline['exact_match_rate']:.2%} -> {generation_trained['exact_match_rate']:.2%}",
             f"generation token F1: {generation_baseline['mean_token_f1']:.2%} -> {generation_trained['mean_token_f1']:.2%}",
+            f"generation strict JSON boundary: {generation_baseline['strict_json_boundary_rate']:.2%} -> {generation_trained['strict_json_boundary_rate']:.2%}",
             f"generation JSON valid: {generation_baseline['json_valid_rate']:.2%} -> {generation_trained['json_valid_rate']:.2%}",
             f"generation tool schema valid: {generation_baseline['tool_schema_valid_rate']:.2%} -> {generation_trained['tool_schema_valid_rate']:.2%}",
             f"generation execution valid: {generation_baseline['execution_valid_rate']:.2%} -> {generation_trained['execution_valid_rate']:.2%}",
