@@ -105,23 +105,18 @@ class RlBackend:
         state = self.require_session(session_id)
         loaded = self.require_loaded_session(state.session.session_id)
         checkpoint = payload.checkpoint
-        checkpoint_directory = (
-            Path(state.config["artifact_root"])
-            / "checkpoints"
-            / str(cast(JsonDict, checkpoint["record"])["checkpoint_id"])
+        checkpoint_path = self._resolve_checkpoint_state_path(
+            artifact_root=Path(state.config["artifact_root"]),
+            checkpoint=checkpoint,
         )
-        manifest_path = checkpoint_directory / "asset_manifest.json"
-        if manifest_path.exists():
-            persisted_manifest = self._read_json(manifest_path)
-            current_manifest = cast(JsonDict, state.assets["manifest"])
-            if persisted_manifest["revision_identity"] != current_manifest["revision_identity"]:
-                raise ValueError(
-                    "checkpoint asset manifest revision does not match current rl session assets"
-                )
+        self._verify_checkpoint_asset_manifest(
+            state.assets,
+            checkpoint_path.parent / "asset_manifest.json",
+        )
         persisted = cast(
             JsonDict,
             require_torch().load(
-                checkpoint_directory / "training_state.pt",
+                checkpoint_path,
                 map_location=loaded.device,
                 weights_only=False,
             ),
@@ -146,10 +141,11 @@ class RlBackend:
         loaded.optimizer_steps = int(persisted["optimizer_steps"])
         state.snapshot = RlSessionSnapshot.from_json(cast(JsonDict, persisted["snapshot"]))
         state.session.optimizer_step = loaded.optimizer_steps
-        state.session.checkpoint_path = str(checkpoint_directory / "training_state.pt")
+        state.session.checkpoint_path = str(checkpoint_path)
         return {
             "session_id": state.session.session_id,
             "checkpoint_path": state.session.checkpoint_path,
+            "optimizer_step": state.session.optimizer_step,
         }
 
     def run_update(self, session_id: str | None, payload: RlRunUpdatePayload) -> JsonDict:
@@ -695,3 +691,84 @@ class RlBackend:
     @staticmethod
     def _read_json(path: Path) -> JsonDict:
         return cast(JsonDict, dict(json.loads(path.read_text(encoding="utf-8"))))
+
+    @staticmethod
+    def _resolve_checkpoint_state_path(
+        *,
+        artifact_root: Path,
+        checkpoint: JsonDict,
+    ) -> Path:
+        explicit_path = checkpoint.get("training_state_path")
+        if explicit_path is not None:
+            path = Path(str(explicit_path)).expanduser()
+        else:
+            checkpoint_id = str(cast(JsonDict, checkpoint["record"])["checkpoint_id"])
+            path = artifact_root / "checkpoints" / checkpoint_id / "training_state.pt"
+        if not path.exists():
+            raise FileNotFoundError(f"rl checkpoint training_state.pt does not exist: {path}")
+        if not path.is_file():
+            raise ValueError(f"rl checkpoint path is not a file: {path}")
+        return path
+
+    @staticmethod
+    def _verify_checkpoint_asset_manifest(
+        current_assets: JsonDict,
+        manifest_path: Path,
+    ) -> None:
+        if not manifest_path.exists():
+            return
+        current_manifest = cast(JsonDict, current_assets.get("manifest") or {})
+        if not current_manifest:
+            raise ValueError("current rl assets do not expose a manifest for restore validation")
+        persisted_manifest = RlBackend._read_json(manifest_path)
+        for key in ("runtime_family", "model_version_id"):
+            if persisted_manifest.get(key) != current_manifest.get(key):
+                raise ValueError(
+                    f"checkpoint asset manifest {key} does not match current rl session assets"
+                )
+        if _portable_manifest_execution(persisted_manifest) != _portable_manifest_execution(
+            current_manifest
+        ):
+            raise ValueError(
+                "checkpoint asset manifest execution shape does not match current rl session assets"
+            )
+        persisted_assets = cast(JsonDict, persisted_manifest.get("assets") or {})
+        current_manifest_assets = cast(JsonDict, current_manifest.get("assets") or {})
+        for name in (
+            "tokenizer",
+            "model_config",
+            "policy_model",
+            "reference_model",
+            "reward_model",
+            "verifier_model",
+        ):
+            if name not in persisted_assets and name not in current_manifest_assets:
+                continue
+            if _portable_asset_component(persisted_assets.get(name)) != (
+                _portable_asset_component(current_manifest_assets.get(name))
+            ):
+                raise ValueError(
+                    f"checkpoint asset manifest component {name} does not match current rl session assets"
+                )
+
+
+def _portable_manifest_execution(manifest: JsonDict) -> JsonDict:
+    execution = cast(JsonDict, manifest.get("execution") or {})
+    return {
+        key: copy.deepcopy(value)
+        for key, value in execution.items()
+        if key != "artifact_root"
+    }
+
+
+def _portable_asset_component(component: object) -> JsonDict | None:
+    if not isinstance(component, dict):
+        return None
+    payload = cast(JsonDict, component)
+    return {
+        "asset_kind": payload.get("asset_kind"),
+        "format": payload.get("format"),
+        "logical_name": payload.get("logical_name"),
+        "revision_identity": payload.get("revision_identity"),
+        "shape": copy.deepcopy(payload.get("shape")),
+    }
