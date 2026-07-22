@@ -140,7 +140,8 @@ def main() -> int:
         },
     )
     train_samples = load_samples(args.train_jsonl, args.max_train_samples, seed=args.seed)
-    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples, seed=args.seed + 1)
+    eval_source_samples = load_samples(args.eval_jsonl, None, seed=args.seed + 1)
+    eval_samples = eval_source_samples[: args.max_eval_samples]
     runtime = make_runtime(work_dir)
     timings: dict[str, Any] = {
         "run_updates_ms": [],
@@ -222,7 +223,27 @@ def main() -> int:
             "eval_tasks": len(eval_tasks),
         },
     )
-    generation_eval_samples = eval_samples[: max(args.max_generation_eval_samples, 0)]
+    generation_eval_samples = select_generation_eval_samples(
+        eval_source_samples,
+        args.max_generation_eval_samples,
+        seed=args.seed + 2,
+    )
+    generation_eval_tool_samples = [
+        sample
+        for sample in generation_eval_samples
+        if expected_tool_schema(parse_json_object(sample["response"]))
+    ]
+    append_progress(
+        progress_path,
+        {
+            "event": "generation_eval_samples_selected",
+            "elapsed_ms": elapsed_ms(started_at),
+            "generation_eval_samples": len(generation_eval_samples),
+            "generation_eval_tool_samples": len(generation_eval_tool_samples),
+            "generation_eval_non_tool_samples": len(generation_eval_samples)
+            - len(generation_eval_tool_samples),
+        },
+    )
     append_progress(
         progress_path,
         {"event": "baseline_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
@@ -594,7 +615,7 @@ def start_session(
     return str(response["session_id"])
 
 
-def load_samples(path: Path, limit: int, *, seed: int) -> list[dict[str, str]]:
+def load_samples(path: Path, limit: int | None, *, seed: int) -> list[dict[str, str]]:
     output: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -614,7 +635,57 @@ def load_samples(path: Path, limit: int, *, seed: int) -> list[dict[str, str]]:
         raise ValueError(f"{path} did not contain usable samples")
     rng = random.Random(seed)
     rng.shuffle(output)
-    return output[:limit]
+    return output if limit is None else output[:limit]
+
+
+def select_generation_eval_samples(
+    samples: list[dict[str, str]],
+    limit: int,
+    *,
+    seed: int,
+) -> list[dict[str, str]]:
+    if limit <= 0:
+        return []
+    rng = random.Random(seed)
+    tool_groups: dict[str, list[dict[str, str]]] = {}
+    non_tool_samples: list[dict[str, str]] = []
+    for sample in samples:
+        parsed = parse_json_object(sample["response"])
+        if expected_tool_schema(parsed):
+            assert parsed is not None
+            tool_groups.setdefault(str(parsed["tool"]), []).append(sample)
+        else:
+            non_tool_samples.append(sample)
+    for group in tool_groups.values():
+        rng.shuffle(group)
+    rng.shuffle(non_tool_samples)
+
+    tool_target = min(
+        sum(len(group) for group in tool_groups.values()),
+        max(1, limit // 2) if tool_groups and non_tool_samples else limit,
+    )
+    selected: list[dict[str, str]] = []
+    tool_names = sorted(tool_groups)
+    while len(selected) < tool_target and tool_names:
+        progressed = False
+        for tool_name in tool_names:
+            group = tool_groups[tool_name]
+            if group and len(selected) < tool_target:
+                selected.append(group.pop())
+                progressed = True
+        if not progressed:
+            break
+
+    non_tool_target = min(len(non_tool_samples), limit - len(selected))
+    selected.extend(non_tool_samples[:non_tool_target])
+    remainder: list[dict[str, str]] = []
+    for group in tool_groups.values():
+        remainder.extend(group)
+    remainder.extend(non_tool_samples[non_tool_target:])
+    rng.shuffle(remainder)
+    selected.extend(remainder[: max(0, limit - len(selected))])
+    rng.shuffle(selected)
+    return selected
 
 
 def restore_checkpoint(
@@ -1491,6 +1562,9 @@ def render_progress_event(row: dict[str, Any]) -> str:
         "train_tasks",
         "eval_tasks",
         "tasks_per_update",
+        "generation_eval_samples",
+        "generation_eval_tool_samples",
+        "generation_eval_non_tool_samples",
     ):
         value = row.get(key)
         if value is not None:
