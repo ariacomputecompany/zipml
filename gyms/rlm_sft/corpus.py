@@ -1060,12 +1060,25 @@ def tool_samples_for_record(repo_token: str, path_token: str, concern: str) -> l
 
 
 def tool_case(prompt: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    prompt = strict_tool_prompt(prompt, tool)
     return {
         "prompt": prompt,
         "response": json.dumps({"tool": tool, "arguments": arguments}, sort_keys=True),
         "tool": tool,
         "arguments": arguments,
     }
+
+
+def strict_tool_prompt(prompt: str, tool: str) -> str:
+    normalized = prompt.lower()
+    if "json only" not in normalized:
+        return prompt
+    if "tool field must be exactly" in normalized:
+        return prompt
+    suffix = [f'The JSON tool field must be exactly "{tool}".']
+    if "first character must be" not in normalized:
+        suffix.append("The first character must be { and the last must be }.")
+    return f"{prompt.rstrip()} {' '.join(suffix)}"
 
 
 def canonical_tool_samples() -> list[dict[str, Any]]:
