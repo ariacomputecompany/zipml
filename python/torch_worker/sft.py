@@ -31,12 +31,14 @@ if TYPE_CHECKING:
 @dataclass(slots=True)
 class _LoadedDecoderOnlySftSession:
     session_id: str
+    update_mode: str
     assets: JsonDict
     config: JsonDict
     tokenizer: JsonDict
     token_to_id: dict[str, int]
     model_config: DecoderOnlyTransformerConfig
-    state: dict[str, Any]
+    base_state: dict[str, Any]
+    trainable_state: dict[str, Any]
     model: DecoderOnlyTransformerLm
     optimizer: Any
     device: Any
@@ -81,7 +83,7 @@ class SftBackend:
                     "model_family": loaded.model_config.model_family,
                     "device_kind": loaded.device_kind,
                     "precision": loaded.precision,
-                    "execution_mode": "decoder_only_full_weight",
+                    "execution_mode": f"decoder_only_{loaded.update_mode}",
                 }
             )
         else:
@@ -282,10 +284,21 @@ class SftBackend:
             directory = Path(loaded.config["artifact_root"]) / "exports" / export["artifact_id"]
             directory.mkdir(parents=True, exist_ok=True)
             torch_module = require_torch()
+            export_state = (
+                self._merged_decoder_state(
+                    loaded.base_state,
+                    loaded.trainable_state,
+                    loaded.update_mode,
+                )
+                if export["artifact_kind"] == "merged_model"
+                else loaded.trainable_state
+            )
             torch_module.save(
                 {
                     "model_config": self._decoder_config_to_json(loaded.model_config),
-                    "state": self._cpu_state_dict(loaded.state),
+                    "state": self._cpu_state_dict(export_state),
+                    "update_mode": loaded.update_mode,
+                    "adapter_config": loaded.assets.get("adapter"),
                     "precision": loaded.precision,
                     "checkpoint_id": export["checkpoint_id"],
                 },
@@ -301,7 +314,11 @@ class SftBackend:
                     "adapter_version_id": export.get("adapter_version_id"),
                     "checkpoint_id": export["checkpoint_id"],
                     "precision": loaded.precision,
-                    "model_format": "torch_state_dict",
+                    "model_format": (
+                        "torch_state_dict"
+                        if export["artifact_kind"] == "merged_model"
+                        else "lora_adapter_state_dict"
+                    ),
                 },
             )
             persist_asset_contract(directory, loaded.assets)
@@ -394,10 +411,8 @@ class SftBackend:
         config: JsonDict,
         update_mode: str,
     ) -> _LoadedDecoderOnlySftSession:
-        if update_mode != "full_weight":
-            raise ValueError(
-                "decoder-only pytorch sft currently supports full_weight update_mode only"
-            )
+        if update_mode not in {"full_weight", "adapter"}:
+            raise ValueError(f"unsupported decoder-only pytorch sft update_mode {update_mode!r}")
         torch_module = require_torch()
         requested_precision = str(config.get("precision") or "float32")
         device, device_kind, precision, dtype = self._select_device_and_dtype(
@@ -418,25 +433,39 @@ class SftBackend:
             ),
         )
         raw_state = cast(JsonDict, state_payload["state"])
-        state = self._tensor_state_dict(raw_state, torch_module, device, dtype)
+        base_state = self._tensor_state_dict(
+            raw_state,
+            torch_module,
+            device,
+            dtype,
+            requires_grad=update_mode == "full_weight",
+        )
+        trainable_state = (
+            base_state
+            if update_mode == "full_weight"
+            else self._initialize_lora_state(assets, base_state, torch_module, device, dtype)
+        )
+        merged_state = self._merged_decoder_state(base_state, trainable_state, update_mode)
         model = DecoderOnlyTransformerLm.from_state(
             torch_module=torch_module,
             config=model_config,
-            state=state,
+            state=merged_state,
         )
         optimizer = torch_module.optim.AdamW(
-            list(state.values()),
+            self._optimizer_tensors(trainable_state),
             lr=float(config["learning_rate"]),
             weight_decay=float(config["weight_decay"]),
         )
         return _LoadedDecoderOnlySftSession(
             session_id=session.session_id,
+            update_mode=update_mode,
             assets=assets,
             config=config,
             tokenizer=tokenizer,
             token_to_id=self.kernel.build_token_to_id(tokenizer),
             model_config=model_config,
-            state=state,
+            base_state=base_state,
+            trainable_state=trainable_state,
             model=model,
             optimizer=optimizer,
             device=device,
@@ -468,10 +497,11 @@ class SftBackend:
             input_ids = cast(list[int], packed["input_token_ids"])
             labels = cast(list[int], packed["label_token_ids"])
             response_mask = cast(list[bool], packed["response_mask"])
-            hidden = loaded.model.hidden_states(input_ids, loaded.device)
-            logits = hidden.matmul(loaded.model.lm_head_weight.transpose(0, 1))
-            if loaded.model.lm_head_bias is not None:
-                logits = logits + loaded.model.lm_head_bias
+            model = self._materialize_decoder_model(loaded)
+            hidden = model.hidden_states(input_ids, loaded.device)
+            logits = hidden.matmul(model.lm_head_weight.transpose(0, 1))
+            if model.lm_head_bias is not None:
+                logits = logits + model.lm_head_bias
             include_indices = [
                 index for index, include in enumerate(response_mask) if include
             ]
@@ -510,7 +540,7 @@ class SftBackend:
         for group in loaded.optimizer.param_groups:
             group["lr"] = learning_rate
         torch_module.nn.utils.clip_grad_norm_(
-            list(loaded.state.values()),
+            self._optimizer_tensors(loaded.trainable_state),
             max_norm=float(loaded.config["max_grad_norm"]),
         )
         loaded.optimizer.step()
@@ -521,14 +551,20 @@ class SftBackend:
         self, loaded: _LoadedDecoderOnlySftSession, directory: Path
     ) -> None:
         torch_module = require_torch()
+        payload = {
+            "model_config": self._decoder_config_to_json(loaded.model_config),
+            "update_mode": loaded.update_mode,
+            "optimizer": loaded.optimizer.state_dict(),
+            "scheduler_step": loaded.scheduler_step,
+            "precision": loaded.precision,
+        }
+        if loaded.update_mode == "adapter":
+            payload["adapter_state"] = self._cpu_state_dict(loaded.trainable_state)
+            payload["adapter_config"] = loaded.assets["adapter"]
+        else:
+            payload["state"] = self._cpu_state_dict(loaded.trainable_state)
         torch_module.save(
-            {
-                "model_config": self._decoder_config_to_json(loaded.model_config),
-                "state": self._cpu_state_dict(loaded.state),
-                "optimizer": loaded.optimizer.state_dict(),
-                "scheduler_step": loaded.scheduler_step,
-                "precision": loaded.precision,
-            },
+            payload,
             directory / "training_state.pt",
         )
         atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
@@ -545,19 +581,33 @@ class SftBackend:
             JsonDict,
             torch_module.load(checkpoint_path, map_location=loaded.device, weights_only=False),
         )
-        loaded.state = self._tensor_state_dict(
-            cast(JsonDict, persisted["state"]),
-            torch_module,
-            loaded.device,
-            self._precision_dtype(torch_module, loaded.precision, loaded.device_kind),
-        )
-        loaded.model = DecoderOnlyTransformerLm.from_state(
-            torch_module=torch_module,
-            config=loaded.model_config,
-            state=loaded.state,
-        )
+        persisted_update_mode = str(persisted.get("update_mode") or "full_weight")
+        if persisted_update_mode != loaded.update_mode:
+            raise ValueError(
+                f"checkpoint update_mode {persisted_update_mode!r} does not match active "
+                f"session update_mode {loaded.update_mode!r}"
+            )
+        dtype = self._precision_dtype(torch_module, loaded.precision, loaded.device_kind)
+        if loaded.update_mode == "adapter":
+            loaded.trainable_state = self._tensor_state_dict(
+                cast(JsonDict, persisted["adapter_state"]),
+                torch_module,
+                loaded.device,
+                dtype,
+                requires_grad=True,
+            )
+        else:
+            loaded.base_state = self._tensor_state_dict(
+                cast(JsonDict, persisted["state"]),
+                torch_module,
+                loaded.device,
+                dtype,
+                requires_grad=True,
+            )
+            loaded.trainable_state = loaded.base_state
+        loaded.model = self._materialize_decoder_model(loaded)
         loaded.optimizer = torch_module.optim.AdamW(
-            list(loaded.state.values()),
+            self._optimizer_tensors(loaded.trainable_state),
             lr=float(loaded.config["learning_rate"]),
             weight_decay=float(loaded.config["weight_decay"]),
         )
@@ -571,7 +621,8 @@ class SftBackend:
         buffer = io.BytesIO()
         torch_module.save(
             {
-                "state": self._cpu_state_dict(loaded.state),
+                "update_mode": loaded.update_mode,
+                "state": self._cpu_state_dict(loaded.trainable_state),
                 "optimizer": loaded.optimizer.state_dict(),
                 "scheduler_step": loaded.scheduler_step,
             },
@@ -650,13 +701,92 @@ class SftBackend:
         torch_module: Any,
         device: Any,
         dtype: Any,
+        *,
+        requires_grad: bool = True,
     ) -> dict[str, Any]:
         output: dict[str, Any] = {}
         for name, value in raw_state.items():
             output[str(name)] = materialize_state_tensor(
-                value, torch_module, device, dtype, requires_grad=True
+                value, torch_module, device, dtype, requires_grad=requires_grad
             )
         return output
+
+    def _materialize_decoder_model(
+        self, loaded: _LoadedDecoderOnlySftSession
+    ) -> DecoderOnlyTransformerLm:
+        return DecoderOnlyTransformerLm.from_state(
+            torch_module=require_torch(),
+            config=loaded.model_config,
+            state=self._merged_decoder_state(
+                loaded.base_state,
+                loaded.trainable_state,
+                loaded.update_mode,
+            ),
+        )
+
+    @staticmethod
+    def _merged_decoder_state(
+        base_state: dict[str, Any],
+        trainable_state: dict[str, Any],
+        update_mode: str,
+    ) -> dict[str, Any]:
+        if update_mode == "full_weight":
+            return trainable_state
+        merged = dict(base_state)
+        for weight_name in _lora_target_weight_names(trainable_state):
+            base_weight = base_state[weight_name]
+            lora_a = trainable_state[f"{weight_name}.lora_a"]
+            lora_b = trainable_state[f"{weight_name}.lora_b"]
+            alpha = trainable_state[f"{weight_name}.lora_alpha"]
+            rank = max(1, int(lora_a.shape[0]))
+            merged[weight_name] = base_weight + (lora_b @ lora_a) * (alpha / rank)
+        return merged
+
+    @staticmethod
+    def _initialize_lora_state(
+        assets: JsonDict,
+        base_state: dict[str, Any],
+        torch_module: Any,
+        device: Any,
+        dtype: Any,
+    ) -> dict[str, Any]:
+        adapter = cast(JsonDict, assets["adapter"])
+        rank = int(adapter["rank"])
+        alpha = float(adapter["alpha"])
+        target_modules = [str(module) for module in adapter["target_modules"]]
+        target_weights = _resolve_lora_target_weights(base_state, target_modules)
+        output: dict[str, Any] = {}
+        generator = torch_module.Generator(device="cpu")
+        generator.manual_seed(int(adapter.get("seed", 1337)))
+        for weight_name in target_weights:
+            weight = base_state[weight_name]
+            if len(tuple(weight.shape)) != 2:
+                raise ValueError(f"LoRA target {weight_name} must be a rank-2 tensor")
+            out_features, in_features = (int(weight.shape[0]), int(weight.shape[1]))
+            lora_a = torch_module.randn(
+                (rank, in_features),
+                generator=generator,
+                dtype=dtype,
+                device="cpu",
+            ) * 0.01
+            lora_b = torch_module.zeros((out_features, rank), dtype=dtype, device="cpu")
+            output[f"{weight_name}.lora_a"] = lora_a.to(device=device).requires_grad_(True)
+            output[f"{weight_name}.lora_b"] = lora_b.to(device=device).requires_grad_(True)
+            output[f"{weight_name}.lora_alpha"] = torch_module.tensor(
+                float(alpha), dtype=dtype, device=device
+            )
+        return output
+
+    @staticmethod
+    def _optimizer_tensors(state: dict[str, Any]) -> list[Any]:
+        tensors = [
+            tensor
+            for name, tensor in state.items()
+            if not name.endswith(".lora_alpha") and bool(getattr(tensor, "requires_grad", False))
+        ]
+        if not tensors:
+            raise ValueError("optimizer requires at least one trainable tensor")
+        return tensors
 
     @staticmethod
     def _cpu_state_dict(state: dict[str, Any]) -> dict[str, Any]:
@@ -689,6 +819,15 @@ class SftBackend:
     def _select_device_and_dtype(
         torch_module: Any, requested_precision: str
     ) -> tuple[Any, str, str, Any]:
+        if torch_module.cuda.is_available():
+            device = torch_module.device("cuda")
+            device_kind = "cuda"
+            precision = requested_precision
+            if precision in {"bf16", "bfloat16"}:
+                return device, device_kind, "bf16", torch_module.bfloat16
+            if precision in {"fp16", "float16"}:
+                return device, device_kind, "fp16", torch_module.float16
+            return device, device_kind, "float32", torch_module.float32
         device = torch_module.device("cpu")
         return (
             device,
@@ -711,3 +850,30 @@ class SftBackend:
         if path.is_absolute() or path.exists():
             return path
         raise ValueError(f"unsupported dataset storage uri {storage_uri}")
+
+
+def _lora_target_weight_names(state: dict[str, Any]) -> list[str]:
+    suffix = ".lora_a"
+    return sorted(name.removesuffix(suffix) for name in state if name.endswith(suffix))
+
+
+def _resolve_lora_target_weights(
+    base_state: dict[str, Any], target_modules: list[str]
+) -> list[str]:
+    weight_names = [name for name in base_state if name.endswith(".weight")]
+    matched: list[str] = []
+    for target in target_modules:
+        target_matches = [
+            name
+            for name in weight_names
+            if name == target
+            or name == f"{target}.weight"
+            or name.endswith(f".{target}.weight")
+        ]
+        if not target_matches:
+            raise ValueError(f"LoRA target module {target!r} did not match any model weight")
+        matched.extend(target_matches)
+    deduped = sorted(set(matched))
+    if not deduped:
+        raise ValueError("LoRA adapter must target at least one model weight")
+    return deduped

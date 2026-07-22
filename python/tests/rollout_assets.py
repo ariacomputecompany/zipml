@@ -322,6 +322,21 @@ def write_decoder_only_json_sft_assets(root: Path, revision_identity: str) -> di
     }
 
 
+def write_decoder_only_json_adapter_sft_assets(
+    root: Path, revision_identity: str
+) -> dict[str, Any]:
+    assets = write_decoder_only_json_sft_assets(root, revision_identity)
+    assets["adapter"] = {
+        "adapter_version_id": "adapter-v1",
+        "adapter_kind": "lora",
+        "rank": 4,
+        "alpha": 8.0,
+        "target_modules": ["lm_head"],
+        "seed": 1337,
+    }
+    return assets
+
+
 def write_decoder_only_json_preference_assets(
     root: Path, revision_identity: str
 ) -> dict[str, Any]:

@@ -15,6 +15,7 @@ from torch_worker.vendored_pytorch import torch_is_available as vendored_torch_i
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 from python.tests.rollout_assets import (
+    write_decoder_only_json_adapter_sft_assets,
     write_decoder_only_json_rl_assets,
     write_decoder_only_json_preference_assets,
     write_decoder_only_json_sft_assets,
@@ -1992,6 +1993,197 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "model_config.json").exists())
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
+
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
+    def test_decoder_only_adapter_sft_trains_lora_without_mutating_base_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
+            runtime.paths.ensure()
+            asset_root = root / "source-assets"
+            assets = write_decoder_only_json_adapter_sft_assets(asset_root, "rev-sft-adapter-1")
+            dataset_path = root / "samples.jsonl"
+            dataset_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"prompt": "hello world", "response": "response verified"}),
+                        json.dumps({"prompt": "safe policy", "response": "approved"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            start_response = runtime.handle_request(
+                {
+                    "request_id": "req-start-adapter",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "update_mode": "adapter",
+                            }
+                        },
+                        "assets": assets,
+                        "config": {
+                            "learning_rate": 0.05,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "warmup_steps": 1,
+                            "precision": "float32",
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                    },
+                }
+            )
+            self.assertTrue(start_response["success"], start_response)
+            session_id = str(start_response["payload"]["session_id"])
+            session = runtime.sessions[session_id]
+            self.assertEqual(session.metadata["execution_mode"], "decoder_only_adapter")
+            loaded = runtime.sft.loaded_decoder_sessions[session_id]
+            base_before = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in loaded.base_state.items()
+            }
+            adapter_before = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in loaded.trainable_state.items()
+                if name.endswith(".lora_b")
+            }
+
+            micro_batch = runtime.handle_request(
+                {
+                    "request_id": "req-batch-adapter",
+                    "session_id": session_id,
+                    "method": "run_micro_batch",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "slice": {
+                            "window_id": "window-1",
+                            "dataset_shard_id": "dataset-a",
+                            "storage_uri": str(dataset_path),
+                            "start_sample": 0,
+                            "sample_count": 2,
+                            "micro_batch_index": 0,
+                            "gradient_accumulation_step": 1,
+                            "optimizer_step": 1,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(micro_batch["success"], micro_batch)
+            finish = runtime.handle_request(
+                {
+                    "request_id": "req-finish-adapter",
+                    "session_id": session_id,
+                    "method": "finish_optimizer_step",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "window_id": "window-1",
+                        "optimizer_step": 1,
+                    },
+                }
+            )
+            self.assertTrue(finish["success"], finish)
+
+            torch = vendored_torch_is_available and __import__("torch")
+            for name, before in base_before.items():
+                self.assertTrue(torch.equal(before, loaded.base_state[name].detach().cpu()))
+            self.assertTrue(
+                any(
+                    not torch.equal(before, loaded.trainable_state[name].detach().cpu())
+                    for name, before in adapter_before.items()
+                ),
+                "at least one LoRA B tensor should change after optimizer step",
+            )
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "req-checkpoint-adapter",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-adapter-1"},
+                            "publication": {"publication_id": "pub-1"},
+                            "artifact_manifest": {"manifest_id": "manifest-1"},
+                            "tier_locations": [],
+                            "transfer_session": {"transfer_session_id": "xfer-1"},
+                            "retention_policy": {"policy_id": "policy-1"},
+                            "artifact_lineage": {"lineage_id": "lineage-1"},
+                            "optimizer_state_shards": [],
+                            "resume_cursor": {"positions": []},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"], checkpoint)
+            checkpoint_dir = root / "artifacts" / "checkpoints" / "ckpt-adapter-1"
+            checkpoint_payload = __import__("torch").load(
+                checkpoint_dir / "training_state.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(checkpoint_payload["update_mode"], "adapter")
+            self.assertIn("adapter_state", checkpoint_payload)
+            self.assertNotIn("state", checkpoint_payload)
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "req-restore-adapter",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-adapter-1"},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"], restore)
+
+            export = runtime.handle_request(
+                {
+                    "request_id": "req-export-adapter",
+                    "session_id": session_id,
+                    "method": "publish_export",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "export": {
+                            "publication_id": "pub-1",
+                            "artifact_id": "export-adapter-1",
+                            "artifact_kind": "adapter_checkpoint",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                            "checkpoint_id": "ckpt-adapter-1",
+                            "publication_assets": [],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(export["success"], export)
+            export_dir = root / "artifacts" / "exports" / "export-adapter-1"
+            export_payload = __import__("torch").load(
+                export_dir / "model.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(export_payload["update_mode"], "adapter")
+            self.assertEqual(export_payload["adapter_config"]["adapter_version_id"], "adapter-v1")
+            self.assertEqual(
+                json.loads((export_dir / "export.json").read_text(encoding="utf-8"))[
+                    "model_format"
+                ],
+                "lora_adapter_state_dict",
+            )
 
     @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_sft_start_session_rejects_shape_invalid_assets(self) -> None:

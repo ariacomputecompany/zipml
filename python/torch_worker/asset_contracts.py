@@ -321,8 +321,8 @@ def _normalize_decoder_only_sft_assets(
 ) -> JsonDict:
     model_config = _require_json_dict(normalized, "model_config")
     policy_model = _require_json_dict(normalized, "policy_model")
-    if update_mode != "full_weight":
-        raise ValueError("decoder-only sft assets require update_mode full_weight")
+    if update_mode not in {"full_weight", "adapter"}:
+        raise ValueError(f"unsupported decoder-only sft update_mode {update_mode!r}")
 
     model_config_path = _require_existing_file(model_config, "path")
     policy_model_path = _require_existing_file(policy_model, "path")
@@ -343,6 +343,30 @@ def _normalize_decoder_only_sft_assets(
     policy_model_version_id = _require_optional_string(policy_model, "model_version_id")
     if policy_model_version_id is not None and policy_model_version_id != job_model_version_id:
         raise ValueError("sft policy_model asset does not match job model_version_id")
+
+    adapter_payload: JsonDict | None = None
+    if update_mode == "adapter":
+        adapter_payload = _require_json_dict(normalized, "adapter")
+        adapter_version_id = _require_string(job, "adapter_version_id")
+        if _require_string(adapter_payload, "adapter_version_id") != adapter_version_id:
+            raise ValueError("sft adapter asset does not match job adapter_version_id")
+        adapter_kind = _require_string(adapter_payload, "adapter_kind").lower()
+        if adapter_kind != "lora":
+            raise ValueError(f"unsupported decoder-only sft adapter_kind {adapter_kind!r}")
+        rank = _require_positive_int(adapter_payload, "rank")
+        alpha = _require_positive_float(adapter_payload, "alpha")
+        target_modules_value = adapter_payload.get("target_modules")
+        if not isinstance(target_modules_value, list) or not target_modules_value:
+            raise ValueError("decoder-only sft adapter target_modules must be a non-empty list")
+        target_modules = [str(module).strip() for module in target_modules_value]
+        if any(not module for module in target_modules):
+            raise ValueError("decoder-only sft adapter target_modules cannot contain blanks")
+        adapter_payload["adapter_kind"] = adapter_kind
+        adapter_payload["rank"] = rank
+        adapter_payload["alpha"] = alpha
+        adapter_payload["target_modules"] = target_modules
+    elif normalized.get("adapter") is not None:
+        raise ValueError("decoder-only full_weight sft must not include an adapter asset")
 
     tokenizer_revision = _require_optional_string(model_config, "tokenizer_revision") or sha256_json(
         tokenizer
@@ -393,10 +417,24 @@ def _normalize_decoder_only_sft_assets(
         "model_config": model_config_contract,
         "policy_model": policy_model_contract,
     }
+    if adapter_payload is not None:
+        manifest_assets["adapter"] = _component_contract(
+            logical_name="adapter",
+            asset_kind="lora_adapter_config",
+            revision_identity=_require_string(adapter_payload, "adapter_version_id"),
+            format_name="json",
+            shape={
+                "rank": int(adapter_payload["rank"]),
+                "alpha": float(adapter_payload["alpha"]),
+                "target_modules": list(adapter_payload["target_modules"]),
+            },
+            payload=adapter_payload,
+            storage_uri=f"file://{artifact_root / 'exports' / 'adapter.json'}",
+        )
     normalized["manifest"] = _manifest_contract(
         runtime_family="sft",
         model_version_id=job_model_version_id,
-        adapter_version_id=None,
+        adapter_version_id=_require_optional_string(job, "adapter_version_id"),
         execution={
             "backend": "pytorch",
             "precision": precision,
