@@ -5,13 +5,14 @@ use std::thread;
 use std::time::Duration;
 
 use sft::{
-    select_trainer_backend, BackendSession, BackendStartRequest, CheckpointCadence,
-    DatasetShardAssignment, ExportPolicy, HfAdapterKind, HfCausalLmModelAsset,
+    select_pytorch_trainer_backend, select_trainer_backend, BackendSession, BackendStartRequest,
+    CheckpointCadence, DatasetShardAssignment, DecoderOnlyModelConfigAsset,
+    DecoderOnlyPolicyModelAsset, ExportPolicy, HfAdapterKind, HfCausalLmModelAsset,
     HfCausalLmModelFamily, HfCausalLmTrainerAssets, HfLoraAdapterAsset, LocalTrainerBackend,
     NativeAdapterAsset, NativeModelAsset, NativePrecisionRecipe, NativeSftTrainerBackend,
-    NativeTrainerAssets, NativeTrainerConfig, NativeTrainingSample, PytorchSftTrainerBackend,
-    PytorchTrainerAssets, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer,
-    TrainerWorkerControlPlane,
+    NativeTrainerAssets, NativeTrainerConfig, NativeTrainingSample, PytorchDecoderOnlyTrainerAssets,
+    PytorchSftTrainerBackend, PytorchTrainerAssets, SftLearnerRuntime, SftRuntimeConfig,
+    SftRuntimeSecurity, SimpleTokenizer, TrainerWorkerControlPlane,
 };
 use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
@@ -300,7 +301,7 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
     fs::create_dir_all(&requests_dir).expect("requests dir");
     fs::create_dir_all(&responses_dir).expect("responses dir");
 
-    let assets = trainer_assets();
+    let assets = decoder_only_pytorch_assets(workspace.path());
     let config = trainer_config(workspace.path());
     let backend = PytorchSftTrainerBackend::new(
         assets,
@@ -353,6 +354,16 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
             request.payload["request"]["identity"]["job"]["job_id"],
             "job-1"
         );
+        assert_eq!(
+            request.payload["assets"]["model_config"]["revision_identity"],
+            "decoder-live-rev"
+        );
+        assert_eq!(
+            request.payload["assets"]["policy_model"]["model_version_id"],
+            "model-v1"
+        );
+        assert_eq!(request.payload["assets"]["adapter"]["adapter_kind"], "lora");
+        assert_eq!(request.payload["assets"]["adapter"]["target_modules"][0], "lm_head");
 
         let response = TrainerWorkerRpcResponse {
             request_id: request.request_id.clone(),
@@ -551,7 +562,7 @@ fn select_trainer_backend_uses_job_backend_kind() {
     pytorch_job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
     let requests_dir = workspace.path().join("select-requests");
     let responses_dir = workspace.path().join("select-responses");
-    let pytorch_backend = select_trainer_backend(
+    let selector_error = match select_trainer_backend(
         &pytorch_job,
         trainer_assets(),
         trainer_config(workspace.path()),
@@ -562,8 +573,27 @@ fn select_trainer_backend_uses_job_backend_kind() {
             TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
             "runtime-gen-test",
         )),
+    ) {
+        Ok(_) => panic!("generic selector must reject implicit PyTorch assets"),
+        Err(error) => error,
+    };
+    assert!(selector_error
+        .to_string()
+        .contains("explicit PyTorch assets"));
+
+    let pytorch_backend = select_pytorch_trainer_backend(
+        &pytorch_job,
+        decoder_only_pytorch_assets(workspace.path()),
+        trainer_config(workspace.path()),
+        Some(TrainerWorkerControlPlane::new(
+            workspace.path().join("explicit-select-requests"),
+            workspace.path().join("explicit-select-responses"),
+            Duration::from_secs(2),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            "runtime-gen-test",
+        )),
     )
-    .expect("pytorch backend");
+    .expect("explicit pytorch backend");
     assert_eq!(pytorch_backend.backend_name(), "pytorch_sft");
 }
 
@@ -643,9 +673,9 @@ fn pytorch_backend_runs_against_live_torch_worker() {
     let mut job = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2)).0;
     job.trainer_backend = ExternalTrainerBackend::PytorchWorker;
     let (_, assignment, config) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
-    let backend = select_trainer_backend(
+    let backend = select_pytorch_trainer_backend(
         &job,
-        trainer_assets(),
+        decoder_only_pytorch_assets(workspace.path()),
         trainer_config(workspace.path()),
         Some(TrainerWorkerControlPlane::new(
             requests_dir,
@@ -727,6 +757,99 @@ fn trainer_assets() -> NativeTrainerAssets {
             alpha: 8.0,
         }),
     }
+}
+
+fn decoder_only_pytorch_assets(root: &Path) -> PytorchTrainerAssets {
+    let asset_root = root.join("decoder-only-assets");
+    fs::create_dir_all(&asset_root).expect("decoder-only asset root");
+    let config_path = asset_root.join("config.json");
+    let policy_path = asset_root.join("policy-model.json");
+    let tokenizer = trainer_assets().tokenizer;
+    let vocab_size = tokenizer.vocab.len();
+    let hidden_size = vocab_size;
+    let max_sequence_length = 32;
+    let intermediate_size = 16;
+    let revision_identity = "decoder-live-rev".to_string();
+
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "model_family": "decoder_only_transformer_v1",
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "intermediate_size": intermediate_size,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "max_sequence_length": max_sequence_length,
+            "layer_norm_epsilon": 1e-5,
+            "scoring_pooling": "last_token",
+            "revision_identity": revision_identity,
+        }))
+        .expect("decoder-only config bytes"),
+    )
+    .expect("write decoder-only config");
+
+    let policy_state = serde_json::json!({
+        "model.embed_tokens.weight": identity_matrix(vocab_size),
+        "model.embed_positions.weight": dense_matrix(max_sequence_length, hidden_size, 0.0),
+        "model.norm.weight": dense_vector(hidden_size, 1.0),
+        "model.layers.0.input_layernorm.weight": dense_vector(hidden_size, 1.0),
+        "model.layers.0.self_attn.q_proj.weight": dense_matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.k_proj.weight": dense_matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.v_proj.weight": dense_matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.self_attn.o_proj.weight": dense_matrix(hidden_size, hidden_size, 0.0),
+        "model.layers.0.post_attention_layernorm.weight": dense_vector(hidden_size, 1.0),
+        "model.layers.0.mlp.gate_proj.weight": dense_matrix(intermediate_size, hidden_size, 0.0),
+        "model.layers.0.mlp.up_proj.weight": dense_matrix(intermediate_size, hidden_size, 0.0),
+        "model.layers.0.mlp.down_proj.weight": dense_matrix(hidden_size, intermediate_size, 0.0),
+        "lm_head.weight": identity_matrix(vocab_size),
+        "lm_head.bias": dense_vector(vocab_size, 0.0),
+    });
+    fs::write(
+        &policy_path,
+        serde_json::to_vec_pretty(&serde_json::json!({ "state": policy_state }))
+            .expect("decoder-only policy bytes"),
+    )
+    .expect("write decoder-only policy");
+
+    PytorchTrainerAssets::DecoderOnly(PytorchDecoderOnlyTrainerAssets {
+        tokenizer,
+        model_config: DecoderOnlyModelConfigAsset {
+            path: config_path,
+            revision_identity: revision_identity.clone(),
+            tokenizer_revision: revision_identity.clone(),
+        },
+        policy_model: DecoderOnlyPolicyModelAsset {
+            path: policy_path,
+            revision_identity,
+            model_version_id: "model-v1".to_string(),
+        },
+        adapter: HfLoraAdapterAsset {
+            adapter_version_id: "adapter-v1".to_string(),
+            adapter_kind: HfAdapterKind::Lora,
+            rank: 4,
+            alpha: 8.0,
+            target_modules: vec!["lm_head".to_string()],
+        },
+    })
+}
+
+fn dense_vector(width: usize, value: f32) -> Vec<f32> {
+    vec![value; width]
+}
+
+fn dense_matrix(rows: usize, columns: usize, value: f32) -> Vec<Vec<f32>> {
+    vec![vec![value; columns]; rows]
+}
+
+fn identity_matrix(size: usize) -> Vec<Vec<f32>> {
+    (0..size)
+        .map(|row| {
+            (0..size)
+                .map(|column| if row == column { 1.0 } else { 0.0 })
+                .collect()
+        })
+        .collect()
 }
 
 fn hf_causal_lm_assets() -> PytorchTrainerAssets {

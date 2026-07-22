@@ -336,12 +336,14 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             dataset_path.write_text(
                 "\n".join(
                     [
-                        json.dumps({"prompt": "hello", "response": "world"}),
-                        json.dumps({"prompt": "zip", "response": "ml"}),
+                        json.dumps({"prompt": "hello world", "response": "response verified"}),
+                        json.dumps({"prompt": "safe policy", "response": "approved"}),
                     ]
                 ),
                 encoding="utf-8",
             )
+            asset_root = root / "source-assets"
+            assets = write_decoder_only_json_adapter_sft_assets(asset_root, "bootstrap-sft-rev")
             bootstrap_path = root / "bootstrap.json"
             bootstrap_path.write_text(
                 json.dumps(
@@ -470,31 +472,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                     },
                                     "samples_per_window": 2
                                 },
-                                "assets": {
-                                    "tokenizer": {
-                                        "vocab": ["hello", "world", "zip", "ml"],
-                                        "pad_token_id": 0,
-                                        "bos_token_id": 1,
-                                        "eos_token_id": 2,
-                                        "unk_token_id": 3
-                                    },
-                                    "model": {
-                                        "model_version_id": "model-v1",
-                                        "tokenizer_revision": "tok-r1",
-                                        "sequence_length": 16,
-                                        "base_weights": [
-                                            [0.0, 0.0, 0.0, 0.0],
-                                            [0.0, 0.0, 0.0, 0.0],
-                                            [0.0, 0.0, 0.0, 0.0],
-                                            [0.0, 0.0, 0.0, 0.0]
-                                        ]
-                                    },
-                                    "adapter": {
-                                        "adapter_version_id": "adapter-v1",
-                                        "rank": 2,
-                                        "alpha": 8.0
-                                    }
-                                },
+                                "assets": assets,
                                 "config": {
                                     "learning_rate": 0.05,
                                     "weight_decay": 0.0,
@@ -518,8 +496,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
 
             runtime.paths.ensure()
             runtime.initialize_from_bootstrap()
-            self.assertEqual(len(runtime.sft_sessions), 1)
-            session_id = next(iter(runtime.sft_sessions))
+            self.assertEqual(len(runtime.sft.loaded_decoder_sessions), 1)
+            session_id = next(iter(runtime.sft.loaded_decoder_sessions))
             result = runtime.handle_request(
                 {
                     "request_id": "req-batch",
@@ -1832,16 +1810,18 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 "\n".join(
                     [
                         json.dumps(
-                            {"prompt": "user hi", "response": "assistant hello"}
+                            {"prompt": "hello world", "response": "response verified"}
                         ),
                         json.dumps(
-                            {"prompt": "user hi", "response": "assistant hello"}
+                            {"prompt": "safe policy", "response": "approved"}
                         ),
                     ]
                 )
                 + "\n",
                 encoding="utf-8",
             )
+            asset_root = root / "source-assets"
+            assets = write_decoder_only_json_adapter_sft_assets(asset_root, "rev-sft-lifecycle")
             start_response = runtime.handle_request(
                 {
                     "request_id": "req-start",
@@ -1858,35 +1838,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "update_mode": "adapter",
                             }
                         },
-                        "assets": {
-                            "tokenizer": {
-                                "vocab": [
-                                    "<pad>",
-                                    "<bos>",
-                                    "<eos>",
-                                    "<unk>",
-                                    "user",
-                                    "hi",
-                                    "assistant",
-                                    "hello",
-                                ],
-                                "pad_token_id": 0,
-                                "bos_token_id": 1,
-                                "eos_token_id": 2,
-                                "unk_token_id": 3,
-                            },
-                            "model": {
-                                "model_version_id": "model-v1",
-                                "tokenizer_revision": "tok-r1",
-                                "sequence_length": 32,
-                                "base_weights": [[0.0] * 8 for _ in range(8)],
-                            },
-                            "adapter": {
-                                "adapter_version_id": "adapter-v1",
-                                "rank": 2,
-                                "alpha": 8.0,
-                            },
-                        },
+                        "assets": assets,
                         "config": {
                             "learning_rate": 0.05,
                             "weight_decay": 0.0,
@@ -1961,7 +1913,9 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(checkpoint["success"])
-            self.assertTrue((root / "artifacts" / "checkpoints" / "ckpt-1" / "state.json").exists())
+            self.assertTrue(
+                (root / "artifacts" / "checkpoints" / "ckpt-1" / "training_state.pt").exists()
+            )
             self.assertTrue(
                 (root / "artifacts" / "checkpoints" / "ckpt-1" / "asset_manifest.json").exists()
             )
@@ -1995,6 +1949,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 (root / "artifacts" / "exports" / "export-1" / "tokenizer.json").exists()
             )
+            self.assertTrue((root / "artifacts" / "exports" / "export-1" / "model.pt").exists())
 
     @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_decoder_only_sft_session_runs_real_weighted_checkpoint_restore_and_export(self) -> None:
@@ -2693,17 +2648,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                 "eos_token_id": 2,
                                 "unk_token_id": 3,
                             },
-                            "model": {
-                                "model_version_id": "model-v1",
-                                "tokenizer_revision": "tok-r1",
-                                "sequence_length": 32,
-                                "base_weights": [[0.0, 0.0], [0.0, 0.0]],
-                            },
-                            "adapter": {
-                                "adapter_version_id": "adapter-v1",
-                                "rank": 2,
-                                "alpha": 8.0,
-                            },
+                            "model": {"model_family": "unsupported"},
                         },
                         "config": {
                             "learning_rate": 0.05,
@@ -2718,7 +2663,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
 
             self.assertFalse(response["success"])
-            self.assertIn("vocab size", response["error"]["message"])
+            self.assertIn("decoder_only_transformer_v1 or hf_causal_lm", response["error"]["message"])
 
     @unittest.skipUnless(LIVE_ROLLOUT_DEPS, "live rollout deps not installed")
     def test_rollout_worker_handles_policy_activation_generation_and_refit(self) -> None:

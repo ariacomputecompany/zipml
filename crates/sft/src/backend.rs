@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -141,6 +141,37 @@ pub struct SimpleTokenizer {
 }
 
 impl SimpleTokenizer {
+    fn validate(&self, label: &str) -> Result<(), SftRuntimeError> {
+        if self.vocab.is_empty() {
+            return Err(SftRuntimeError::Backend(format!(
+                "{label} vocab must be non-empty"
+            )));
+        }
+        let mut seen = HashSet::new();
+        for token in &self.vocab {
+            require_non_empty(&format!("{label} token"), token)?;
+            if !seen.insert(token) {
+                return Err(SftRuntimeError::Backend(format!(
+                    "{label} vocab contains duplicate token {token:?}"
+                )));
+            }
+        }
+        let vocab_size = self.vocab.len() as u32;
+        for (field, token_id) in [
+            ("pad_token_id", self.pad_token_id),
+            ("bos_token_id", self.bos_token_id),
+            ("eos_token_id", self.eos_token_id),
+            ("unk_token_id", self.unk_token_id),
+        ] {
+            if token_id >= vocab_size {
+                return Err(SftRuntimeError::Backend(format!(
+                    "{label} {field} must be within vocab range"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn token_id_map(&self) -> HashMap<&str, u32> {
         self.vocab
             .iter()
@@ -192,14 +223,30 @@ pub struct NativeTrainerAssets {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum PytorchTrainerAssets {
-    Native(NativeTrainerAssets),
+    DecoderOnly(PytorchDecoderOnlyTrainerAssets),
     HfCausalLm(HfCausalLmTrainerAssets),
 }
 
-impl From<NativeTrainerAssets> for PytorchTrainerAssets {
-    fn from(value: NativeTrainerAssets) -> Self {
-        Self::Native(value)
-    }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PytorchDecoderOnlyTrainerAssets {
+    pub tokenizer: SimpleTokenizer,
+    pub model_config: DecoderOnlyModelConfigAsset,
+    pub policy_model: DecoderOnlyPolicyModelAsset,
+    pub adapter: HfLoraAdapterAsset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecoderOnlyModelConfigAsset {
+    pub path: PathBuf,
+    pub revision_identity: String,
+    pub tokenizer_revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecoderOnlyPolicyModelAsset {
+    pub path: PathBuf,
+    pub revision_identity: String,
+    pub model_version_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -289,9 +336,7 @@ impl PytorchTrainerAssets {
     fn validate_for_config(&self, config: &NativeTrainerConfig) -> Result<(), SftRuntimeError> {
         validate_trainer_config(config)?;
         match self {
-            Self::Native(assets) => {
-                NativeSftTrainerBackend::new(assets.clone(), config.clone())?;
-            }
+            Self::DecoderOnly(assets) => assets.validate()?,
             Self::HfCausalLm(assets) => {
                 assets.validate()?;
                 fs::create_dir_all(&config.artifact_root).map_err(io_error)?;
@@ -302,9 +347,62 @@ impl PytorchTrainerAssets {
 
     fn validate_start_request(&self, request: &BackendStartRequest) -> Result<(), SftRuntimeError> {
         match self {
-            Self::Native(assets) => validate_native_start_assets(assets, request),
+            Self::DecoderOnly(assets) => assets.validate_start_request(request),
             Self::HfCausalLm(assets) => assets.validate_start_request(request),
         }
+    }
+}
+
+impl PytorchDecoderOnlyTrainerAssets {
+    fn validate(&self) -> Result<(), SftRuntimeError> {
+        self.tokenizer.validate("sft tokenizer")?;
+        require_existing_file("decoder-only model_config path", &self.model_config.path)?;
+        require_existing_file("decoder-only policy_model path", &self.policy_model.path)?;
+        require_non_empty(
+            "decoder-only model_config revision_identity",
+            &self.model_config.revision_identity,
+        )?;
+        require_non_empty(
+            "decoder-only model_config tokenizer_revision",
+            &self.model_config.tokenizer_revision,
+        )?;
+        require_non_empty(
+            "decoder-only policy_model revision_identity",
+            &self.policy_model.revision_identity,
+        )?;
+        require_non_empty(
+            "decoder-only policy_model model_version_id",
+            &self.policy_model.model_version_id,
+        )?;
+        self.adapter.validate()?;
+        Ok(())
+    }
+
+    fn validate_start_request(&self, request: &BackendStartRequest) -> Result<(), SftRuntimeError> {
+        if request.identity.update_mode != LearnerUpdateMode::Adapter {
+            return Err(SftRuntimeError::Backend(
+                "decoder-only PyTorch SFT requires adapter update mode".to_string(),
+            ));
+        }
+        if request.identity.job.model_version_id != self.policy_model.model_version_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "decoder-only policy model asset {} does not match job model {}",
+                self.policy_model.model_version_id, request.identity.job.model_version_id
+            )));
+        }
+        let adapter_id = request
+            .identity
+            .job
+            .adapter_version_id
+            .as_ref()
+            .ok_or_else(|| SftRuntimeError::Backend("adapter job missing adapter id".to_string()))?;
+        if adapter_id != &self.adapter.adapter_version_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "decoder-only adapter asset {} does not match job adapter {}",
+                self.adapter.adapter_version_id, adapter_id
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -989,11 +1087,11 @@ impl NativeSftTrainerBackend {
 
 impl PytorchSftTrainerBackend {
     pub fn new(
-        assets: NativeTrainerAssets,
+        assets: PytorchTrainerAssets,
         config: NativeTrainerConfig,
         control_plane: TrainerWorkerControlPlane,
     ) -> Result<Self, SftRuntimeError> {
-        Self::new_with_assets(assets.into(), config, control_plane)
+        Self::new_with_assets(assets, config, control_plane)
     }
 
     pub fn new_with_assets(
@@ -1012,7 +1110,7 @@ impl PytorchSftTrainerBackend {
     }
 
     pub fn from_env(
-        assets: NativeTrainerAssets,
+        assets: PytorchTrainerAssets,
         config: NativeTrainerConfig,
     ) -> Result<Self, SftRuntimeError> {
         Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
@@ -1112,10 +1210,10 @@ pub fn select_trainer_backend(
             NativeSftTrainerBackend::new(assets, config)?,
         )),
         ExternalTrainerBackend::PytorchWorker => {
-            Ok(SelectedSftTrainerBackend::Pytorch(match control_plane {
-                Some(control_plane) => PytorchSftTrainerBackend::new(assets, config, control_plane),
-                None => PytorchSftTrainerBackend::from_env(assets, config),
-            }?))
+            let _ = (assets, config, control_plane);
+            Err(SftRuntimeError::Backend(
+                "pytorch trainer selection requires explicit PyTorch assets".to_string(),
+            ))
         }
         backend => Err(SftRuntimeError::Backend(format!(
             "unsupported sft trainer backend: {backend:?}"
@@ -1419,6 +1517,15 @@ fn validate_native_start_assets(
 fn require_non_empty(field: &str, value: &str) -> Result<(), SftRuntimeError> {
     if value.trim().is_empty() {
         return Err(SftRuntimeError::Backend(format!("{field} cannot be empty")));
+    }
+    Ok(())
+}
+
+fn require_existing_file(field: &str, path: &Path) -> Result<(), SftRuntimeError> {
+    if !path.is_file() {
+        return Err(SftRuntimeError::Backend(format!(
+            "{field} must reference an existing file"
+        )));
     }
     Ok(())
 }

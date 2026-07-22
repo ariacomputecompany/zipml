@@ -62,104 +62,7 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
             artifact_root=artifact_root,
         )
 
-    model = _require_json_dict(normalized, "model")
-
-    if _require_string(model, "model_version_id") != _require_string(job, "model_version_id"):
-        raise ValueError("sft model asset does not match job model_version_id")
-    sequence_length = _require_positive_int(model, "sequence_length")
-    if sequence_length < 2:
-        raise ValueError("sft model sequence_length must be at least 2")
-
-    base_weights_value = model.get("base_weights")
-    if not isinstance(base_weights_value, list) or not base_weights_value:
-        raise ValueError("sft model base_weights must be a non-empty matrix")
-    base_weights = cast(list[object], base_weights_value)
-    row_count = len(base_weights)
-    if row_count != len(token_list):
-        raise ValueError("sft base_weights row count must equal tokenizer vocab size")
-    column_count = _validate_numeric_matrix(base_weights, "sft model base_weights")
-    if column_count != len(token_list):
-        raise ValueError("sft base_weights column count must equal tokenizer vocab size")
-
-    adapter = normalized.get("adapter")
-    if update_mode == "adapter":
-        adapter_payload = _require_json_dict(normalized, "adapter")
-        adapter_version_id = _require_string(job, "adapter_version_id")
-        if _require_string(adapter_payload, "adapter_version_id") != adapter_version_id:
-            raise ValueError("sft adapter asset does not match job adapter_version_id")
-        rank = _require_positive_int(adapter_payload, "rank")
-        if rank > len(token_list):
-            raise ValueError("sft adapter rank cannot exceed tokenizer vocab size")
-        alpha = _require_positive_float(adapter_payload, "alpha")
-        adapter_payload["rank"] = rank
-        adapter_payload["alpha"] = alpha
-    elif adapter is not None:
-        adapter_payload = _require_json_dict(normalized, "adapter")
-        adapter_payload["rank"] = _require_positive_int(adapter_payload, "rank")
-        adapter_payload["alpha"] = _require_positive_float(adapter_payload, "alpha")
-
-    tokenizer_revision = _require_string(model, "tokenizer_revision")
-    tokenizer_contract = _component_contract(
-        logical_name="tokenizer",
-        asset_kind="tokenizer",
-        revision_identity=tokenizer_revision,
-        format_name="json",
-        shape={"vocab_size": len(token_list)},
-        payload=tokenizer,
-        storage_uri="inline://tokenizer",
-    )
-    model_contract = _component_contract(
-        logical_name="model",
-        asset_kind="model_weights",
-        revision_identity=_require_optional_string(model, "revision_identity")
-        or f"{model['model_version_id']}:{tokenizer_revision}:{sha256_json(base_weights)}",
-        format_name="json",
-        shape={
-            "rows": row_count,
-            "cols": column_count,
-            "max_sequence_length": sequence_length,
-        },
-        payload=model,
-        storage_uri=f"file://{artifact_root / 'exports' / 'model.json'}",
-    )
-    manifest_assets: JsonDict = {
-        "tokenizer": tokenizer_contract,
-        "model": model_contract,
-    }
-    if adapter is not None:
-        adapter_payload = _require_json_dict(normalized, "adapter")
-        manifest_assets["adapter"] = _component_contract(
-            logical_name="adapter",
-            asset_kind="adapter_config",
-            revision_identity=_require_string(adapter_payload, "adapter_version_id"),
-            format_name="json",
-            shape={
-                "rank": int(adapter_payload["rank"]),
-                "alpha": float(adapter_payload["alpha"]),
-            },
-            payload=adapter_payload,
-            storage_uri=f"file://{artifact_root / 'exports' / 'adapter.json'}",
-        )
-
-    normalized["manifest"] = _manifest_contract(
-        runtime_family="sft",
-        model_version_id=_require_string(job, "model_version_id"),
-        adapter_version_id=_require_optional_string(job, "adapter_version_id"),
-        execution={
-            "backend": "pytorch",
-            "precision": precision,
-            "max_sequence_length": sequence_length,
-            "artifact_root": str(artifact_root),
-            "update_mode": update_mode,
-        },
-        assets=manifest_assets,
-    )
-    normalized["inventory"] = {
-        "validated": True,
-        "manifest_identity": normalized["manifest"]["revision_identity"],
-        "assets": manifest_assets,
-    }
-    return normalized
+    raise ValueError("sft assets must be decoder_only_transformer_v1 or hf_causal_lm")
 
 
 def normalize_preference_assets(
@@ -911,25 +814,6 @@ def _validate_special_token(tokenizer: JsonDict, field_name: str, vocab_size: in
     token_id = _require_non_negative_int(tokenizer, field_name)
     if token_id >= vocab_size:
         raise ValueError(f"sft tokenizer {field_name} must be within vocab range")
-
-
-def _validate_numeric_matrix(payload: list[object], label: str) -> int:
-    rows = payload
-    first_width: int | None = None
-    for row in rows:
-        if not isinstance(row, list) or not row:
-            raise ValueError(f"{label} must be a dense non-empty matrix")
-        typed_row = cast(list[object], row)
-        if first_width is None:
-            first_width = len(typed_row)
-        elif len(typed_row) != first_width:
-            raise ValueError(f"{label} rows must all have the same width")
-        for value in typed_row:
-            if not isinstance(value, (int, float)):
-                raise ValueError(f"{label} entries must be numeric")
-    if first_width is None:
-        raise ValueError(f"{label} must not be empty")
-    return first_width
 
 
 def _require_json_dict(payload: JsonDict, key: str) -> JsonDict:
