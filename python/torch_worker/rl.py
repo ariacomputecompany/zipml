@@ -112,6 +112,9 @@ class RlBackend:
                     "precision": loaded_hf.precision,
                     "execution_mode": "hf_causal_lm_lora_grpo",
                     "adapter_kind": loaded_hf.adapter_config["adapter_kind"],
+                    "seed_adapter_checkpoint_path": config.get(
+                        "seed_adapter_checkpoint_path"
+                    ),
                 }
             )
         else:
@@ -242,7 +245,11 @@ class RlBackend:
                     loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
                 )
                 old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = require_torch().exp(current_policy_logprob - old_policy_logprob)
+                importance_ratio = self._bounded_exp(
+                    require_torch(),
+                    current_policy_logprob - old_policy_logprob,
+                    loaded.device,
+                )
                 clipped_ratio = require_torch().clamp(
                     importance_ratio, 1.0 - clip_range, 1.0 + clip_range
                 )
@@ -266,7 +273,11 @@ class RlBackend:
                         device=loaded.device,
                     )
                 logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = require_torch().exp(logprob_gap) - logprob_gap - 1.0
+                kl_estimate = self._bounded_exp(
+                    require_torch(),
+                    logprob_gap,
+                    loaded.device,
+                ) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_policy_loss += float((-surrogate).detach().item())
@@ -292,7 +303,10 @@ class RlBackend:
                     list(loaded.policy_state.values()),
                     max_norm=max_grad_norm,
                 )
-                loaded.optimizer.step()
+                self._apply_finite_optimizer_step(
+                    loaded.optimizer,
+                    list(loaded.policy_state.values()),
+                )
                 loaded.optimizer.zero_grad(set_to_none=True)
                 loaded.optimizer_steps += 1
                 optimizer_steps_applied += 1
@@ -494,6 +508,13 @@ class RlBackend:
         )
         if injected == 0:
             raise ValueError("hf RL LoRA adapter did not inject into any target module")
+        seed_adapter_checkpoint_path = config.get("seed_adapter_checkpoint_path")
+        if seed_adapter_checkpoint_path is not None:
+            self._seed_hf_adapter_from_checkpoint(
+                policy_model,
+                Path(str(seed_adapter_checkpoint_path)).expanduser(),
+                device,
+            )
         optimizer = torch_module.optim.AdamW(
             [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
             lr=self._learning_rate(config),
@@ -512,6 +533,38 @@ class RlBackend:
             precision=precision,
             adapter_config={**adapter, "injected_module_count": injected},
         )
+
+    def _seed_hf_adapter_from_checkpoint(
+        self,
+        policy_model: Any,
+        checkpoint_path: Path,
+        device: Any,
+    ) -> None:
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(
+                f"hf rl seed adapter checkpoint does not exist: {checkpoint_path}"
+            )
+        if not checkpoint_path.is_file():
+            raise ValueError(f"hf rl seed adapter checkpoint path is not a file: {checkpoint_path}")
+        torch_module = require_torch()
+        persisted = cast(
+            JsonDict,
+            torch_module.load(checkpoint_path, map_location=device, weights_only=False),
+        )
+        if str(persisted.get("update_mode") or "") != "adapter":
+            raise ValueError("hf rl seed checkpoint must have update_mode adapter")
+        adapter_state = cast(dict[str, Any], persisted.get("adapter_state") or {})
+        if not adapter_state:
+            raise ValueError("hf rl seed checkpoint does not contain adapter_state")
+        missing, unexpected = policy_model.load_state_dict(adapter_state, strict=False)
+        unexpected_lora = [name for name in unexpected if "lora_" in name]
+        if unexpected_lora:
+            raise ValueError(
+                f"hf rl seed checkpoint had unexpected LoRA tensors {unexpected_lora}"
+            )
+        missing_lora = [name for name in missing if "lora_" in name]
+        if missing_lora:
+            raise ValueError(f"hf rl seed checkpoint is missing LoRA tensors {missing_lora}")
 
     def _run_hf_update(
         self,
@@ -554,7 +607,11 @@ class RlBackend:
                     loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
                 )
                 old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = torch_module.exp(current_policy_logprob - old_policy_logprob)
+                importance_ratio = self._bounded_exp(
+                    torch_module,
+                    current_policy_logprob - old_policy_logprob,
+                    loaded.device,
+                )
                 clipped_ratio = torch_module.clamp(
                     importance_ratio, 1.0 - clip_range, 1.0 + clip_range
                 )
@@ -580,7 +637,11 @@ class RlBackend:
                         device=loaded.device,
                     )
                 logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
+                kl_estimate = self._bounded_exp(
+                    torch_module,
+                    logprob_gap,
+                    loaded.device,
+                ) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_policy_loss += float((-surrogate).detach().item())
@@ -611,7 +672,10 @@ class RlBackend:
                     trainable_parameters,
                     max_norm=max_grad_norm,
                 )
-                loaded.optimizer.step()
+                self._apply_finite_optimizer_step(
+                    loaded.optimizer,
+                    trainable_parameters,
+                )
                 loaded.optimizer.zero_grad(set_to_none=True)
                 loaded.optimizer_steps += 1
                 optimizer_steps_applied += 1
@@ -910,6 +974,34 @@ class RlBackend:
             },
         )
         return publication
+
+    @staticmethod
+    def _bounded_exp(torch_module: Any, value: Any, device: Any) -> Any:
+        lower = torch_module.tensor(-20.0, dtype=torch_module.float32, device=device)
+        upper = torch_module.tensor(20.0, dtype=torch_module.float32, device=device)
+        return torch_module.exp(torch_module.clamp(value, lower, upper))
+
+    @staticmethod
+    def _apply_finite_optimizer_step(optimizer: Any, parameters: list[Any]) -> None:
+        torch_module = require_torch()
+        trainable_parameters = [
+            parameter
+            for parameter in parameters
+            if bool(getattr(parameter, "requires_grad", False))
+        ]
+        if not trainable_parameters:
+            raise ValueError("rl optimizer step requires at least one trainable parameter")
+        for parameter in trainable_parameters:
+            if parameter.grad is not None and not bool(torch_module.isfinite(parameter.grad).all()):
+                optimizer.zero_grad(set_to_none=True)
+                raise ValueError("rl optimizer produced non-finite gradients")
+        before = [parameter.detach().clone() for parameter in trainable_parameters]
+        optimizer.step()
+        for parameter, previous in zip(trainable_parameters, before, strict=True):
+            if not bool(torch_module.isfinite(parameter).all()):
+                parameter.data.copy_(previous)
+                optimizer.zero_grad(set_to_none=True)
+                raise ValueError("rl optimizer produced non-finite parameters")
 
     def _start_decoder_only_session(
         self,

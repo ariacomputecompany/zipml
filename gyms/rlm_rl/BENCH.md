@@ -62,3 +62,49 @@ Resume results:
 - Mean `run_rl_update` latency was `7029.08ms`.
 
 Interpretation: RL checkpoints are now portable by explicit `training_state.pt` path, validated against the portable asset manifest shape, restored into a new artifact root, and continued without losing optimizer-step continuity.
+
+### 2026-07-22 - HF RL Continuation From SFT Adapter
+
+Seed checkpoint:
+
+```bash
+gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt
+```
+
+Implementation note:
+
+- The SFT adapter checkpoint is used as a policy seed at RL session startup.
+- It is not treated as an RL restore checkpoint because it has no RL optimizer or snapshot state.
+- RL then owns subsequent optimizer state, checkpoints, and policy publications.
+- PPO ratio and KL exponent inputs are bounded before `exp`.
+- Optimizer steps reject non-finite gradients or parameters before a corrupted policy can be committed.
+
+Held-out smoke command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-seed18k-kl0-smoke --max-train-samples 4 --max-eval-samples 4 --updates 3 --checkpoint-every 3 --precision float32 --learning-rate 0.000005 --kl-coef 0.0
+```
+
+Held-out smoke results:
+
+- Device: `rocm`.
+- Preference accuracy stayed `25.00%`.
+- Mean reward margin changed from `-7.8453` to `-8.0188`, a `-0.1735` absolute change.
+- Target logprob changed by `-0.1573`.
+- Mean `run_rl_update` latency was `2870.20ms`.
+
+Overfit sanity command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-overfit-kl0-smoke --max-train-samples 4 --max-eval-samples 4 --updates 3 --checkpoint-every 3 --precision float32 --learning-rate 0.000005 --kl-coef 0.0
+```
+
+Overfit sanity results:
+
+- Device: `rocm`.
+- Preference accuracy stayed `100.00%`.
+- Mean reward margin increased from `132.7036` to `154.6340`, a `+21.9304` absolute gain and `+16.53%`.
+- Target logprob was effectively unchanged; the margin gain came from pushing distractors lower.
+- Mean `run_rl_update` latency was `2880.02ms`.
+
+Interpretation: HF RL continuation is now wired through the production worker path and can safely seed from an SFT adapter. The objective direction is valid on same-task sanity. Held-out improvement needs larger task count and a longer continuation run; tiny four-task held-out smoke is too sparse to claim generalization.
