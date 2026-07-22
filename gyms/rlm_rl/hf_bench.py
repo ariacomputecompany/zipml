@@ -855,7 +855,7 @@ def tool_contrast_distractors(response: str) -> list[str]:
 
 
 def tool_response(tool: str, arguments: dict[str, Any]) -> str:
-    return json.dumps({"tool": tool, "arguments": arguments})
+    return json.dumps({"tool": tool, "arguments": arguments}, sort_keys=True)
 
 
 def repo_name_from_rlm_path(path: str) -> str:

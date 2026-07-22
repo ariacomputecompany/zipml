@@ -1066,7 +1066,7 @@ def tool_case(prompt: str, tool: str, arguments: dict[str, Any]) -> dict[str, An
     prompt = strict_tool_prompt(prompt, tool)
     return {
         "prompt": prompt,
-        "response": json.dumps({"tool": tool, "arguments": arguments}),
+        "response": json.dumps({"tool": tool, "arguments": arguments}, sort_keys=True),
         "tool": tool,
         "arguments": arguments,
     }
