@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -43,6 +44,7 @@ def main() -> int:
     parser.add_argument("--max-optimizer-steps", type=int)
     parser.add_argument("--additional-optimizer-steps", type=int)
     parser.add_argument("--resume-checkpoint-path", type=Path)
+    parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--eval-every-steps", type=int, default=0)
     parser.add_argument("--progress-every-steps", type=int, default=0)
     parser.add_argument("--checkpoint-every-steps", type=int, default=0)
@@ -63,8 +65,8 @@ def main() -> int:
 
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    train_samples = load_samples(args.train_jsonl, args.max_train_samples)
-    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples)
+    train_samples = load_samples(args.train_jsonl, args.max_train_samples, seed=args.seed)
+    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples, seed=args.seed + 1)
     started_at = time.perf_counter()
     model_path, download_ms = resolve_model_snapshot(
         args.model_id,
@@ -1030,23 +1032,28 @@ def publish_export(
     return result
 
 
-def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
+def load_samples(path: Path, limit: int, *, seed: int) -> list[dict[str, str]]:
+    if limit <= 0:
+        raise ValueError("sample limits must be positive")
     samples: list[dict[str, str]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    seen: set[tuple[str, str]] = set()
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         payload = json.loads(line)
-        samples.append(
-            {
-                "prompt": str(payload["prompt"]),
-                "response": str(payload["response"]),
-            }
-        )
-        if len(samples) >= limit:
-            break
+        prompt = str(payload.get("prompt") or "").strip()
+        response = str(payload.get("response") or "").strip()
+        if not prompt or not response:
+            raise ValueError(f"{path}:{line_number} must contain prompt and response")
+        key = (prompt, response)
+        if key in seen:
+            continue
+        seen.add(key)
+        samples.append({"prompt": prompt, "response": response})
     if not samples:
         raise ValueError(f"{path} contained no samples")
-    return samples
+    random.Random(seed).shuffle(samples)
+    return samples[:limit]
 
 
 def write_jsonl(path: Path, samples: list[dict[str, str]]) -> None:
