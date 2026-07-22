@@ -14,6 +14,62 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Positive-Forward SFT-Reference KL 0.02 Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-positive-sftref-kl002-v7-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `84.38%` | `+1.56pp` / `+1.89%` |
+| Mean reward margin | `45.3316` | `45.3635` | `+0.0318` / `+0.07%` |
+| Target logprob mean | `-38.4266` | `-38.1594` | `+0.2673` / `+0.70%` |
+| Generation token-F1 | `77.54%` | `75.90%` | `-1.63pp` / `-2.10%` |
+| Generation exact match | `68.75%` | `68.75%` | `0.00%` |
+| JSON valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Tool schema valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Mean update latency | `9761.59ms` | - | - |
+| Wall clock | `462900.26ms` | - | - |
+
+Interpretation:
+
+- Lowering KL to `0.02` finally moved preference accuracy, but it did not meaningfully improve margin and it regressed direct generation token-F1.
+- Target logprob remained positive, so frozen SFT reference plus SFT anchor still protected teacher-forced likelihood. The regression happened in free generation, which is the more important agentic behavior signal.
+- This is not the preferred long-run recipe. It is a useful boundary result showing that loosening KL alone buys preference movement by spending generation quality.
+- Smoke tests also rejected explicit target amplification and hard-positive curriculum ordering: both produced immediate generation F1 regressions on small runs. The next real strategy should add execution-derived positive rewards, not sharper weighting or harder ordering of the same static completions.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Positive-Forward SFT-Reference RL 25-Update Bench
 
 Command shape:
