@@ -145,3 +145,41 @@ Overfit sanity results:
 - Mean `run_rl_update` latency was `2872.19ms`.
 
 Interpretation: reference seeding removes destructive KL pressure. The reward direction remains valid, but sparse held-out improvement still requires a larger continuation run.
+
+### 2026-07-22 - HF RL 12-Task Continuation
+
+Held-out command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-refseed-12x10 --max-train-samples 12 --max-eval-samples 12 --updates 10 --checkpoint-every 5 --precision float32 --learning-rate 0.000005 --kl-coef 0.02
+```
+
+Held-out results:
+
+- Preference accuracy stayed `41.67%`.
+- Mean reward margin changed from `3.7539` to `3.7247`, a `-0.0292` absolute change and `-0.78%`.
+- Target logprob increased by `+0.0681`.
+- Mean `run_rl_update` latency was `8424.47ms`; p95 was `8769.79ms`.
+- Final checkpoint: `gyms/rlm_rl/run-hf-hard-v5-refseed-12x10/artifacts/checkpoints/hf-rl-step-000010/training_state.pt`.
+
+Progress:
+
+- Step `0`: preference `41.67%`, margin `3.7539`.
+- Step `9`: preference `41.67%`, margin `3.7322`.
+- Step `45`: preference `41.67%`, margin `3.7274`.
+- Step `90`: preference `41.67%`, margin `3.7247`.
+
+Overfit command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-refseed-overfit-12x10 --max-train-samples 12 --max-eval-samples 12 --updates 10 --checkpoint-every 5 --precision float32 --learning-rate 0.000005 --kl-coef 0.02
+```
+
+Overfit results:
+
+- Preference accuracy stayed `100.00%`.
+- Mean reward margin increased from `132.7036` to `136.3948`, a `+3.6912` absolute gain and `+2.78%`.
+- Target logprob was effectively unchanged.
+- Mean `run_rl_update` latency was `8651.67ms`; p95 was `9814.63ms`.
+
+Interpretation: the production HF RL path is stable and can improve same-task reward margins from an SFT-seeded adapter. Held-out behavior is currently flat, so the next improvement target is verifier-choice/data construction rather than low-level learner plumbing.
