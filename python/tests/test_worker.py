@@ -2487,6 +2487,50 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertIn("adapter_state", checkpoint_payload)
             self.assertTrue((checkpoint_dir / "asset_manifest.json").exists())
 
+            warm_runtime = make_runtime(
+                root / "warm",
+                worker_id="worker-hf-rl-warm",
+                runtime_family="rl",
+            )
+            warm_runtime.paths.ensure()
+            warm_config = {
+                **config,
+                "artifact_root": str(root / "warm" / "artifacts"),
+                "initial_adapter_state_path": str(checkpoint_dir / "training_state.pt"),
+            }
+            warm_start = warm_runtime.handle_request(
+                {
+                    "request_id": "req-start-warm-hf-rl",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-hf-rl-warm",
+                                    "model_version_id": "model-v1",
+                                    "reference_model_version_id": "ref-model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "assignment": {"device_id": "device-1"},
+                            }
+                        },
+                        "assets": assets,
+                        "config": warm_config,
+                    },
+                }
+            )
+            self.assertTrue(warm_start["success"], warm_start)
+            warm_loaded = warm_runtime.rl.loaded_hf_sessions[
+                str(warm_start["payload"]["session_id"])
+            ]
+            warm_adapter = runtime.rl._hf_adapter_state(warm_loaded.policy_model)
+            for name, expected in checkpoint_payload["adapter_state"].items():
+                self.assertTrue(
+                    torch.equal(expected.cpu(), warm_adapter[name].detach().cpu()),
+                    f"warm-started adapter tensor {name} should match checkpoint",
+                )
+
             restore = runtime.handle_request(
                 {
                     "request_id": "req-restore-hf-rl",

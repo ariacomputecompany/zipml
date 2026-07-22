@@ -112,9 +112,7 @@ class RlBackend:
                     "precision": loaded_hf.precision,
                     "execution_mode": "hf_causal_lm_lora_grpo",
                     "adapter_kind": loaded_hf.adapter_config["adapter_kind"],
-                    "seed_adapter_checkpoint_path": config.get(
-                        "seed_adapter_checkpoint_path"
-                    ),
+                    "initial_adapter_state_path": config.get("initial_adapter_state_path"),
                 }
             )
         else:
@@ -522,19 +520,12 @@ class RlBackend:
             raise ValueError(
                 "hf RL reference LoRA injection count did not match policy injection count"
             )
-        seed_adapter_checkpoint_path = config.get("seed_adapter_checkpoint_path")
-        if seed_adapter_checkpoint_path is not None:
-            seed_path = Path(str(seed_adapter_checkpoint_path)).expanduser()
-            self._seed_hf_adapter_from_checkpoint(policy_model, seed_path, device)
-            self._seed_hf_adapter_from_checkpoint(reference_model, seed_path, device)
-        for parameter in reference_model.parameters():
-            parameter.requires_grad_(False)
         optimizer = torch_module.optim.AdamW(
             [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
             lr=self._learning_rate(config),
             weight_decay=self._weight_decay(config),
         )
-        return _LoadedHfRlSession(
+        loaded = _LoadedHfRlSession(
             session_id=session.session_id,
             assets=assets,
             config=config,
@@ -547,38 +538,24 @@ class RlBackend:
             precision=precision,
             adapter_config={**adapter, "injected_module_count": injected},
         )
-
-    def _seed_hf_adapter_from_checkpoint(
-        self,
-        policy_model: Any,
-        checkpoint_path: Path,
-        device: Any,
-    ) -> None:
-        if not checkpoint_path.exists():
-            raise FileNotFoundError(
-                f"hf rl seed adapter checkpoint does not exist: {checkpoint_path}"
+        initial_adapter_state_path = config.get("initial_adapter_state_path")
+        if initial_adapter_state_path is not None:
+            initial_adapter_path = Path(str(initial_adapter_state_path)).expanduser()
+            self._load_hf_adapter_state(
+                loaded,
+                initial_adapter_path,
+                expected_source="initial_adapter_state_path",
+                model=loaded.policy_model,
             )
-        if not checkpoint_path.is_file():
-            raise ValueError(f"hf rl seed adapter checkpoint path is not a file: {checkpoint_path}")
-        torch_module = require_torch()
-        persisted = cast(
-            JsonDict,
-            torch_module.load(checkpoint_path, map_location=device, weights_only=False),
-        )
-        if str(persisted.get("update_mode") or "") != "adapter":
-            raise ValueError("hf rl seed checkpoint must have update_mode adapter")
-        adapter_state = cast(dict[str, Any], persisted.get("adapter_state") or {})
-        if not adapter_state:
-            raise ValueError("hf rl seed checkpoint does not contain adapter_state")
-        missing, unexpected = policy_model.load_state_dict(adapter_state, strict=False)
-        unexpected_lora = [name for name in unexpected if "lora_" in name]
-        if unexpected_lora:
-            raise ValueError(
-                f"hf rl seed checkpoint had unexpected LoRA tensors {unexpected_lora}"
+            self._load_hf_adapter_state(
+                loaded,
+                initial_adapter_path,
+                expected_source="initial_adapter_state_path",
+                model=loaded.reference_model,
             )
-        missing_lora = [name for name in missing if "lora_" in name]
-        if missing_lora:
-            raise ValueError(f"hf rl seed checkpoint is missing LoRA tensors {missing_lora}")
+        for parameter in loaded.reference_model.parameters():
+            parameter.requires_grad_(False)
+        return loaded
 
     def _run_hf_update(
         self,
@@ -932,18 +909,57 @@ class RlBackend:
             raise ValueError("hf rl checkpoint must have model_family hf_causal_lm")
         if str(persisted.get("update_mode") or "") != "adapter":
             raise ValueError("hf rl checkpoint must have update_mode adapter")
-        missing, unexpected = loaded.policy_model.load_state_dict(
-            cast(dict[str, Any], persisted["adapter_state"]),
+        self._load_hf_adapter_state(
+            loaded,
+            checkpoint_path,
+            expected_source="hf rl checkpoint",
+            persisted=persisted,
+        )
+        loaded.optimizer.load_state_dict(persisted["optimizer"])
+        loaded.optimizer_steps = int(persisted["optimizer_steps"])
+
+    def _load_hf_adapter_state(
+        self,
+        loaded: _LoadedHfRlSession,
+        checkpoint_path: Path,
+        *,
+        expected_source: str,
+        model: Any | None = None,
+        persisted: JsonDict | None = None,
+    ) -> None:
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"{expected_source} does not exist: {checkpoint_path}")
+        if not checkpoint_path.is_file():
+            raise ValueError(f"{expected_source} is not a file: {checkpoint_path}")
+        torch_module = require_torch()
+        payload = (
+            persisted
+            if persisted is not None
+            else cast(
+                JsonDict,
+                torch_module.load(
+                    checkpoint_path,
+                    map_location=loaded.device,
+                    weights_only=False,
+                ),
+            )
+        )
+        if "adapter_state" not in payload:
+            raise ValueError(f"{expected_source} must contain adapter_state")
+        update_mode = payload.get("update_mode")
+        if update_mode is not None and str(update_mode) != "adapter":
+            raise ValueError(f"{expected_source} must have update_mode adapter")
+        target_model = loaded.policy_model if model is None else model
+        missing, unexpected = target_model.load_state_dict(
+            cast(dict[str, Any], payload["adapter_state"]),
             strict=False,
         )
         unexpected_lora = [name for name in unexpected if "lora_" in name]
         if unexpected_lora:
-            raise ValueError(f"hf rl checkpoint had unexpected LoRA tensors {unexpected_lora}")
+            raise ValueError(f"{expected_source} had unexpected LoRA tensors {unexpected_lora}")
         missing_lora = [name for name in missing if "lora_" in name]
         if missing_lora:
-            raise ValueError(f"hf rl checkpoint is missing LoRA tensors {missing_lora}")
-        loaded.optimizer.load_state_dict(persisted["optimizer"])
-        loaded.optimizer_steps = int(persisted["optimizer_steps"])
+            raise ValueError(f"{expected_source} is missing LoRA tensors {missing_lora}")
 
     def _publish_hf_policy(
         self,
