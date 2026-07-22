@@ -14,6 +14,69 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Positive-Forward SFT-Reference RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-positive-sftref-v6-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `45.3316` | `46.7400` | `+1.4083` / `+3.11%` |
+| Target logprob mean | `-38.4266` | `-38.1017` | `+0.3249` / `+0.85%` |
+| Generation token-F1 | `77.54%` | `78.49%` | `+0.96pp` / `+1.23%` |
+| Generation exact match | `68.75%` | `68.75%` | `0.00%` |
+| JSON valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Tool schema valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Mean update latency | `9672.25ms` | - | - |
+| Wall clock | `455984.74ms` | - | - |
+
+Comparison to the prior full-weight SFT-reference run:
+
+| Strategy | Learning rate | Negative sample weight | Preference change | Margin change | Target logprob change | Generation token-F1 change | Mean update latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sft_adapter` full-weight | `1e-5` | `1.00` | `0.00pp` | `+1.6606` | `+0.0332` | `+1.23%` | `10088.39ms` |
+| `sft_adapter` positive-forward | `2e-5` | `0.35` | `0.00pp` | `+1.4083` | `+0.3249` | `+1.23%` | `9672.25ms` |
+
+Interpretation:
+
+- Positive-forward weighting improved the preservation side of the objective. Target logprob improved `+0.3249`, substantially better than the full-weight SFT-reference run's `+0.0332`, while generation token-F1 held the same `+1.23%` gain.
+- Preference accuracy still did not move. Down-weighting rejected samples makes the learner less margin-aggressive, so this is not yet the recipe for decisive preference gains.
+- Mean update latency decreased from `10088.39ms` to `9672.25ms`, a `-4.13%` improvement, while keeping the safer frozen-reference shape.
+- The next strategy should keep positive-forward/frozen-reference preservation, but add harder positive curriculum or execution-derived rewards. More blind negative pressure is the wrong direction because the earlier replay-reference campaign already proved it can inflate margin while harming generation.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Quality-Anchored SFT-Reference RL 25-Update Bench
 
 Command shape:
