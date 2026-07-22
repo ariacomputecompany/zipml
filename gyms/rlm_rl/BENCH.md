@@ -14,6 +14,73 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Quality-Anchored RL 100-Update Campaign
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --replay-strategy quality \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 1e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Execution note:
+
+- The campaign was run as four foreground 25-update chunks through the production `restore_checkpoint` path.
+- The corrected strategy uses deterministic corpus-wide deduped sampling instead of JSONL-prefix sampling.
+- The replay strategy is direct quality-shaped RL: policy generations are included in replay groups, invalid JSON/tool-call candidates receive hard negative rewards, and gold completions receive a same-step SFT anchor loss.
+- Final checkpoint: `gyms/rlm_rl/run-hf-hard-v5-quality-anchor-v4-100/artifacts/checkpoints/hf-rl-ckpt-step-000700/training_state.pt`.
+
+Combined results, corrected baseline to final checkpoint:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `85.94%` | `+3.13pp` / `+3.77%` |
+| Mean reward margin | `45.3316` | `91.4160` | `+46.0843` / `+101.66%` |
+| Target logprob mean | `-38.4266` | `-40.7610` | `-2.3343` / `-6.07%` |
+| Generation token-F1 | `77.54%` | `78.80%` | `+1.27pp` / `+1.63%` |
+| Generation exact match | `68.75%` | `68.75%` | `0.00%` |
+| JSON valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Tool schema valid rate | `33.33%` | `33.33%` | `0.00%` |
+
+Chunk results:
+
+| Span | Optimizer step | Preference | Margin | Generation token-F1 | Mean update latency | Wall clock |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0-25` | `175` | `82.81% -> 84.38%` | `45.3316 -> 57.2077` | `77.54% -> 77.54%` | `7054.93ms` | `396224.38ms` |
+| `25-50` | `350` | `84.38% -> 84.38%` | `57.2077 -> 67.7162` | `77.54% -> 79.86%` | `7804.16ms` | `416495.24ms` |
+| `50-75` | `525` | `84.38% -> 85.94%` | `67.7162 -> 78.7728` | `79.86% -> 80.73%` | `7828.52ms` | `420056.58ms` |
+| `75-100` | `700` | `85.94% -> 85.94%` | `78.7728 -> 91.4160` | `80.73% -> 78.80%` | `7887.99ms` | `423901.64ms` |
+
+Interpretation:
+
+- This corrected strategy materially fixes the previous margin-only failure mode. Preference accuracy improved, margin improved strongly, and direct generation token-F1 ended above the corrected baseline instead of collapsing.
+- The root production bug was corpus sampling: the previous loader trained from the first `N` JSONL rows, which overrepresented duplicated/saturated examples. The new loader dedupes and deterministically samples across the full corpus.
+- The SFT anchor is active and measurable on varied samples; the one-update sampled smoke reported `sft_anchor_count=4` and `sft_anchor_loss=11.5609`.
+- The final chunk gave back some generation F1 and target logprob drifted downward across all chunks. Before pushing well beyond 100 updates, the next upgrade should add stronger global SFT-reference control so RL cannot keep increasing margin while gradually lowering gold-completion likelihood.
+
 ### 2026-07-22 - HF Qwen Hard-v5 SFT15k RL 200-Update Campaign
 
 Command shape:
