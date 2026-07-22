@@ -14,6 +14,67 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Balanced Execution-Reward SFT-Reference RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-exec-balanced-sftref-v9-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `45.3316` | `46.7400` | `+1.4083` / `+3.11%` |
+| Target logprob mean | `-38.4266` | `-38.1017` | `+0.3249` / `+0.85%` |
+| Generation token-F1 | `54.31%` | `53.01%` | `-1.29pp` / `-2.38%` |
+| Generation exact match | `37.50%` | `37.50%` | `0.00%` |
+| JSON valid rate | `37.50%` | `37.50%` | `0.00%` |
+| Tool schema valid rate | `37.50%` | `37.50%` | `0.00%` |
+| Execution valid rate | `12.50%` | `12.50%` | `0.00%` |
+| Mean execution score | `21.88%` | `21.88%` | `0.00%` |
+| Mean update latency | `9817.57ms` | - | - |
+| P95 update latency | `11861.82ms` | - | - |
+| Wall clock | `472843.57ms` | - | - |
+
+Interpretation:
+
+- This is the first execution-reward run measured against the corrected balanced generation evaluator. The evaluator selected `16` held-out generation samples with `8` tool-call tasks and `8` non-tool tasks, rather than depending on JSONL prefix order.
+- The preference side preserved the current safe recipe: preference accuracy was flat, margin improved `+1.4083`, and target logprob improved `+0.3249`.
+- The generation side rejected the strategy. Token-F1 decreased by `-2.38%`, while JSON validity, tool-schema validity, execution-valid rate, and mean execution score were all flat.
+- Execution-valid rate is the important newly exposed bottleneck: only `12.50%` of balanced tool-call generation checks were executable both before and after training. Scalar execution reward cannot help much until the policy produces enough strict tool JSON for the reward to attach to.
+- The next strategy should not be more reward weight. It should refresh the model toward strict tool-call emission first, then resume RL. Candidate shape: a short tool-focused SFT refresh or mixed SFT/RL phase over balanced tool-call tasks, followed by the same frozen-reference RL recipe and balanced generation eval.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Execution-Reward SFT-Reference RL 25-Update Bench
 
 Command shape:
