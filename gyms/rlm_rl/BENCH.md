@@ -16,6 +16,115 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Tool-First Prefix Smoke
+
+Status: rejected. This smoke changed the constrained tool-call prefix from `{"` to `{"tool": "` against the hard-v9 checkpoint.
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `87.50%` | `87.50%` | `0.00%` |
+| Mean reward margin | `69.5989` | `69.6678` | `+0.0689` |
+| Generation token-F1 | `49.07%` | `49.07%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `75.00%` | `75.00%` | `0.00%` |
+| Tool schema valid rate | `0.00%` | `0.00%` | `0.00%` |
+| Tool name match rate | `0.00%` | `0.00%` | `0.00%` |
+| Execution valid rate | `0.00%` | `0.00%` | `0.00%` |
+| Mean update latency | `7989.76ms` | - | - |
+| Wall clock | `55216.56ms` | - | - |
+
+Interpretation:
+
+- The `{"tool": "` prefix is incompatible with the current checkpoint family and is not promoted.
+- The stable production constrained surface remains `{"` with strict JSON/schema/execution scoring.
+
+### 2026-07-22 - HF Qwen Hard-v9 Contrastive RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v9-file-repo-boundary/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v9-file-repo-boundary-probe-050/artifacts/checkpoints/hf-ckpt-step-015350/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v9-contrastive-rl-v16-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `45.5172` | `45.2460` | `-0.2712` / `-0.60%` |
+| Target logprob mean | `-30.0868` | `-29.5712` | `+0.5156` / `+1.71%` |
+| Generation token-F1 | `66.46%` | `66.46%` | `0.00%` |
+| Generation exact match | `37.50%` | `37.50%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool name match rate | `87.50%` | `87.50%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
+| Execution valid rate | `87.50%` | `87.50%` | `0.00%` |
+| Mean execution score | `90.00%` | `90.00%` | `0.00%` |
+| Mean update latency | `8747.11ms` | - | - |
+| P95 update latency | `9109.24ms` | - | - |
+| Wall clock | `445718.75ms` | - | - |
+
+Interpretation:
+
+- This run includes deterministic wrong-tool contrast distractors in RL task construction. The exact `read_file(path=...)` target now competes directly against `repo_index(repo=...)` and a plausible shell distractor.
+- The objective change is operationally safe and keeps the fastest update profile so far, but it still does not move greedy generation on the held-out tool-call surface.
+- Conclusion: the remaining `read_file` vs `repo_index` miss is a strong generation-prior issue. More conservative RL on the same small model is unlikely to fix it without either a larger focused SFT continuation, a tool-selection head/router, or a grammar/decoder that constrains known tool names without forcing an incompatible field order.
+
+### 2026-07-22 - HF Qwen Hard-v9 File/Repo Boundary RL 25-Update Bench
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `44.9376` | `44.4468` | `-0.4908` / `-1.09%` |
+| Target logprob mean | `-30.0868` | `-29.9459` | `+0.1409` / `+0.47%` |
+| Generation token-F1 | `66.46%` | `66.46%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool name match rate | `87.50%` | `87.50%` | `0.00%` |
+| Execution valid rate | `87.50%` | `87.50%` | `0.00%` |
+| Mean update latency | `8686.26ms` | - | - |
+| Wall clock | `444899.43ms` | - | - |
+
+Interpretation:
+
+- This run starts from the hard-v9 SFT checkpoint before contrastive RL distractors were added. It preserves the fast runtime profile but does not improve generation quality or execution validity.
+- The exact held-out miss remains unchanged: `read_file(path=/rlm/repos/project/src/main.rs)` is answered as `repo_index(repo=project)`.
+
 ### 2026-07-22 - HF Qwen Hard-v8 Strict Intent Checkpoint RL 25-Update Bench
 
 Command shape:

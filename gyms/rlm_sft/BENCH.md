@@ -59,6 +59,85 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-22 - Hard-v10 Tool-First Probe From Hard-v9 Checkpoint
+
+Status: rejected. The experiment changed generated corpus responses to `{"tool": ..., "arguments": ...}` and tested a 50-step SFT probe from the hard-v9 checkpoint.
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `4.2442` | `3.9951` | `-5.87%` |
+| Token accuracy | `57.48%` | `56.13%` | `-1.35pp` |
+| Generation token-F1 | `30.29%` | `18.00%` | `-12.29pp` |
+| Exact generation match | `3.57%` | `0.00%` | `-3.57pp` |
+| JSON valid rate | `100.00%` | `93.33%` | `-6.67pp` |
+| Tool schema valid rate | `73.33%` | `46.67%` | `-26.66pp` |
+| Tool name match rate | `66.67%` | `40.00%` | `-26.67pp` |
+| Exact argument match rate | `6.67%` | `0.00%` | `-6.67pp` |
+| Mean micro-batch latency | `53.73ms` | - | - |
+| Wall clock | `100081.98ms` | - | - |
+
+Interpretation:
+
+- Tool-first JSON is not promoted for this checkpoint family. It is appealing as a causal contract, but the current trained model is strongly adapted to the stable args-first JSON shape.
+- A companion runtime smoke with a `{"tool": "` prefix also failed hard: held-out execution-valid rate dropped to `0.00%`. The source was restored to the stable `{"` prefix and args-first corpus generation after this result.
+
+### 2026-07-22 - Hard-v9 File/Repo Boundary Probe From Hard-v8 Checkpoint
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/corpus.py \
+  --out-dir gyms/rlm_sft/corpus-out-hard-v9-file-repo-boundary \
+  --max-repos-per-owner 0 \
+  --format json
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v9-file-repo-boundary/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v8-intent-strict-probe-050/artifacts/checkpoints/hf-ckpt-step-015300/training_state.pt \
+  --work-dir gyms/rlm_sft/run-hf-hard-v9-file-repo-boundary-probe-050 \
+  --max-train-samples 265 \
+  --max-eval-samples 64 \
+  --additional-optimizer-steps 50 \
+  --micro-batch-size 1 \
+  --eval-every-steps 50 \
+  --progress-every-steps 25 \
+  --checkpoint-every-steps 50 \
+  --export-every-steps 50 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `1.4853` | `1.4643` | `-1.41%` |
+| Token accuracy | `85.40%` | `85.32%` | `-0.08pp` |
+| Generation token-F1 | `83.68%` | `84.31%` | `+0.63pp` |
+| Exact generation match | `76.56%` | `76.56%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `83.33%` | `83.33%` | `0.00%` |
+| Tool name match rate | `83.33%` | `83.33%` | `0.00%` |
+| Exact argument match rate | `16.67%` | `16.67%` | `0.00%` |
+| Mean micro-batch latency | `49.14ms` | - | - |
+| Mean optimizer-step latency | `513.08ms` | - | - |
+| Wall clock | `159147.52ms` | - | - |
+
+Interpretation:
+
+- The file/repo boundary curriculum is safe and preserves the strict tool surface, but a 50-step continuation does not move tool-name or argument match further.
+- Keep the boundary curriculum in source because it gives the RL task builder and future corpus passes the right negative space, but do not treat this checkpoint as a major quality jump over hard-v8.
+
 ### 2026-07-22 - Hard-v8 Strict Intent Probe From Hard-v6 Checkpoint
 
 Command shape:
