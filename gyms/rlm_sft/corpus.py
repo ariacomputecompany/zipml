@@ -574,9 +574,11 @@ def main() -> int:
     canonical_tools = canonical_tool_samples()
     strict_tools = strict_tool_train_samples()
     intent_contrast_tools = strict_tool_intent_contrast_samples()
+    file_repo_boundary_tools = strict_file_repo_boundary_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
+    tool_samples.extend(file_repo_boundary_tools)
     tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
@@ -590,7 +592,7 @@ def main() -> int:
     )
     strict_tool_train = [
         {"prompt": sample["prompt"], "response": sample["response"]}
-        for sample in [*strict_tools, *intent_contrast_tools]
+        for sample in [*strict_tools, *intent_contrast_tools, *file_repo_boundary_tools]
     ]
     train_samples = [
         *strict_tool_train,
@@ -625,6 +627,7 @@ def main() -> int:
         "tool_samples": len(tool_samples),
         "strict_tool_train_samples": len(strict_tools),
         "strict_tool_intent_contrast_samples": len(intent_contrast_tools),
+        "strict_file_repo_boundary_samples": len(file_repo_boundary_tools),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1306,6 +1309,66 @@ def strict_tool_intent_contrast_samples() -> list[dict[str, Any]]:
                         "risk": f"unsafe mutation during {concern}",
                         "reason": "requires explicit approval before mutation",
                     },
+                ),
+            ]
+        )
+    return samples
+
+
+def strict_file_repo_boundary_samples() -> list[dict[str, Any]]:
+    cases = [
+        ("project", "/rlm/repos/project/src/lib.rs", "library entrypoint"),
+        ("project", "/rlm/repos/project/crates/core/src/main.rs", "core binary entrypoint"),
+        ("zipml", "/rlm/repos/zipml/python/torch_worker/rl.py", "RL worker"),
+        ("zipml", "/rlm/repos/zipml/gyms/rlm_sft/hf_bench.py", "SFT bench"),
+        ("localcode", "/rlm/repos/localcode/crates/runtime/src/tools.rs", "tool runtime"),
+        ("fozzy", "/rlm/repos/fozzy/crates/runner/src/trace.rs", "trace replay"),
+        ("sock", "/rlm/repos/sock/engine/src/cli.rs", "CLI command surface"),
+        ("mesh", "/rlm/repos/mesh/crates/runtime/src/placement.rs", "placement runtime"),
+        ("fzy", "/rlm/repos/fzy/crates/parser/src/lib.rs", "parser implementation"),
+        ("aria", "/rlm/repos/aria/firmware/src/sdk_upload.ts", "SDK upload path"),
+    ]
+    samples: list[dict[str, Any]] = []
+    for repo, path, concern in cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall boundary train read_file json only: inspect the exact file "
+                        f"{path} for {concern}. The prompt contains a repo name, but the user "
+                        "asked for one concrete file, so do not call repo_index. Return exactly "
+                        "one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall boundary train read_file json only: open {path} before any "
+                        f"repo-wide analysis. A full /rlm/repos/... path means read_file, not "
+                        "repo_index. Return exactly one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall boundary train repo_index json only: map the {repo} repo "
+                        "because no exact file path was requested. Do not invent a file path. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="repo_index",
+                    arguments={"repo": repo},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall boundary train repo_index json only: inspect repository "
+                        f"structure for {repo} before selecting files. Use repo_index because "
+                        "the user asked for the repo map, not a specific file. Return exactly "
+                        "one JSON object."
+                    ),
+                    tool="repo_index",
+                    arguments={"repo": repo},
                 ),
             ]
         )
