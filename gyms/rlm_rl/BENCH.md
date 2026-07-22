@@ -11,6 +11,8 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 - `target_logprob_mean`: mean logprob of verifier-approved completions.
 - `run_update_ms`: learner update latency through the production request path.
 - `generation_*`: direct greedy-generation metrics on held-out prompts, used to verify that preference optimization produces tangible output movement.
+- `tool_name_match_rate`: exact tool-name agreement for prompts whose expected response is a tool call.
+- `argument_match_rate`: exact argument-object agreement for prompts whose expected response is a tool call. This is intentionally stricter than execution validity; executable alternative arguments can pass execution while failing exact argument match.
 
 ## Runs
 
@@ -62,6 +64,8 @@ Results:
 | Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
 | JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
 | Tool schema valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool name match rate | `87.50%` | `87.50%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
 | Execution valid rate | `87.50%` | `87.50%` | `0.00%` |
 | Mean execution score | `90.00%` | `90.00%` | `0.00%` |
 | Mean update latency | `10028.91ms` | - | - |
@@ -74,6 +78,7 @@ Interpretation:
 - The prefix choice was validated against the same balanced tool eval: `{` produced `0/8` valid tool JSON because the model emitted `arguments": ...`; `{"` produced `8/8` valid JSON, `8/8` valid tool schemas, and `7/8` executable calls.
 - Compared with the unconstrained hard-v6 RL run, baseline execution-valid rate improved from `37.50%` to `87.50%`, JSON validity improved from `50.00%` to `100.00%`, and strict JSON boundary reached `100.00%`.
 - RL preserved the constrained tool surface and mildly improved margin, target logprob, and generation token-F1. Execution validity did not improve further because the remaining miss is semantic/argument selection, not JSON boundary contamination.
+- Semantic replay with the stricter scorer shows the remaining executable gap exactly: one `read_file(path=...)` prompt was answered as `repo_index(repo=...)`. The other tool calls preserve valid tool schema and executable intent, but use alternative argument values, so exact argument match remains intentionally low while execution validity stays high.
 - This changes the correct interpretation of prior tool-call benches: raw free-form generation was underestimating the production tool path. Future tool-call claims should use the constrained tool-call surface and report strict-boundary, JSON-valid, tool-schema, and execution-valid metrics together.
 
 ### 2026-07-22 - HF Qwen Hard-v6 Tool-Variant Balanced Execution-Reward RL 25-Update Bench

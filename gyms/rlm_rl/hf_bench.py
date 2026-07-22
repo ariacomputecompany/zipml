@@ -276,6 +276,7 @@ def main() -> int:
             {
                 "event": "update_begin",
                 "update_index": update_index,
+                **progress_update_fields(update_index, args.updates),
                 "elapsed_ms": elapsed_ms(started_at),
             },
         )
@@ -297,6 +298,7 @@ def main() -> int:
             "event": "update",
             "update_index": update_index,
             "optimizer_step": int(update["committed_step"]),
+            **progress_update_fields(update_index, args.updates, timings),
             "elapsed_ms": elapsed_ms(started_at),
             "run_update_ms": timings["run_updates_ms"][-1],
             "replay_metrics": summarize_replays(replays),
@@ -317,6 +319,7 @@ def main() -> int:
                     "event": "eval_begin",
                     "update_index": update_index,
                     "optimizer_step": int(update["committed_step"]),
+                    **progress_update_fields(update_index, args.updates, timings),
                     "elapsed_ms": elapsed_ms(started_at),
                 },
             )
@@ -325,6 +328,7 @@ def main() -> int:
                 "event": "eval",
                 "update_index": update_index,
                 "optimizer_step": int(update["committed_step"]),
+                **progress_update_fields(update_index, args.updates, timings),
                 "elapsed_ms": elapsed_ms(started_at),
                 "metrics": summarize_eval(evaluation),
             }
@@ -344,6 +348,7 @@ def main() -> int:
                     "event": "checkpoint",
                     "update_index": update_index,
                     "optimizer_step": int(update["committed_step"]),
+                    **progress_update_fields(update_index, args.updates, timings),
                     "elapsed_ms": elapsed_ms(started_at),
                     "checkpoint_path": last_checkpoint["checkpoint_path"],
                 },
@@ -1613,8 +1618,11 @@ def render_progress_event(row: dict[str, Any]) -> str:
         parts.append(f"elapsed={float(elapsed) / 1000.0:.1f}s")
     for key in (
         "update_index",
+        "updates_total",
+        "progress_pct",
         "optimizer_step",
         "run_update_ms",
+        "mean_run_update_ms",
         "train_tasks",
         "eval_tasks",
         "tasks_per_update",
@@ -1681,6 +1689,20 @@ def percent_increase(before: float, after: float) -> float:
 
 def elapsed_ms(started_at: float) -> float:
     return (time.perf_counter() - started_at) * 1000.0
+
+
+def progress_update_fields(
+    update_index: int,
+    updates_total: int,
+    timings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "updates_total": updates_total,
+        "progress_pct": (float(update_index) / max(float(updates_total), 1.0)) * 100.0,
+    }
+    if timings is not None and timings.get("run_updates_ms"):
+        fields["mean_run_update_ms"] = mean([float(value) for value in timings["run_updates_ms"]])
+    return fields
 
 
 def render_summary(result: dict[str, Any]) -> str:
