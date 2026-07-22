@@ -14,4 +14,4 @@ pytorch/torch/lib/aotriton.images/
 pytorch/torch/lib/libaotriton*.so
 
 # Generated benchmark outputs
-/gyms/rlm_sft/run/
+/gyms/rlm_sft/run*/
