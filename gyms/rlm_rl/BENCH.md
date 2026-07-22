@@ -16,6 +16,69 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v6 Constrained Policy-Rollout RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250/artifacts/checkpoints/hf-ckpt-step-015250/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v6-jsonprefix-policy-v13-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `81.25%` | `81.25%` | `0.00%` |
+| Mean reward margin | `44.1069` | `44.4164` | `+0.3095` / `+0.70%` |
+| Target logprob mean | `-31.9720` | `-31.5962` | `+0.3758` / `+1.18%` |
+| Generation token-F1 | `65.68%` | `66.03%` | `+0.35pp` / `+0.53%` |
+| Generation exact match | `37.50%` | `37.50%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool name match rate | `87.50%` | `87.50%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
+| Execution valid rate | `87.50%` | `87.50%` | `0.00%` |
+| Mean execution score | `90.00%` | `90.00%` | `0.00%` |
+| Mean update latency | `10030.93ms` | - | - |
+| P95 update latency | `12198.36ms` | - | - |
+| Wall clock | `478690.91ms` | - | - |
+
+Interpretation:
+
+- This run aligns RL policy rollouts with the same constrained tool-call generation contract used by evaluation. Tool-call replay candidates now use the production `{"` JSON prefix when the target is a tool call.
+- Runtime behavior is healthy: the policy-rollout fix did not regress update latency versus v12 (`10030.93ms` mean here vs `10028.91ms` in v12).
+- Held-out output quality is unchanged from v12. This is useful negative signal: merely aligning policy rollouts with the constrained surface fixes an architectural mismatch, but does not by itself solve the remaining semantic tool-choice miss.
+- Next training pressure should target tool intent discrimination and argument grounding directly, especially `read_file(path=...)` vs `repo_index(repo=...)`, rather than spending more scalar RL updates on the current objective.
+
 ### 2026-07-22 - HF Qwen Hard-v6 Constrained Tool JSON RL 25-Update Bench
 
 Command shape:
