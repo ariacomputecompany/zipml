@@ -556,7 +556,7 @@ class SftBackend:
             model_ref,
             local_files_only=local_files_only,
             trust_remote_code=trust_remote_code,
-            torch_dtype=dtype,
+            dtype=dtype,
         )
         model.to(device)
         model.train()

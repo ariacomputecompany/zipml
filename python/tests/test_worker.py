@@ -11,7 +11,10 @@ from unittest import mock
 
 from torch_worker.asset_contracts import normalize_preference_assets, normalize_sft_assets
 from torch_worker.rollout import RolloutBackend
-from torch_worker.vendored_pytorch import torch_is_available as vendored_torch_is_available
+from torch_worker.vendored_pytorch import (
+    require_torch,
+    torch_is_available as vendored_torch_is_available,
+)
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 from python.tests.rollout_assets import (
@@ -26,6 +29,18 @@ LIVE_ROLLOUT_DEPS = all(
     importlib.util.find_spec(module_name) is not None
     for module_name in ("safetensors", "tokenizers")
 ) and vendored_torch_is_available()
+
+
+def vendored_hf_sft_is_available() -> bool:
+    if not vendored_torch_is_available():
+        return False
+    try:
+        require_torch()
+        import tokenizers  # type: ignore  # noqa: F401, PLC0415
+        import transformers  # type: ignore  # noqa: F401, PLC0415
+    except Exception:
+        return False
+    return True
 
 
 def make_paths(root: Path) -> WorkerPaths:
@@ -52,6 +67,57 @@ def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerW
         worker_version="0.1.0",
         paths=make_paths(root),
     )
+
+
+def write_tiny_hf_causal_lm(root: Path) -> tuple[Path, int]:
+    torch = require_torch()
+    torch.manual_seed(7)
+    from tokenizers import Tokenizer, models, pre_tokenizers  # type: ignore  # noqa: PLC0415
+    import transformers  # type: ignore  # noqa: PLC0415
+
+    model_dir = root / "tiny-qwen2"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    vocab = {
+        "<pad>": 0,
+        "<bos>": 1,
+        "<eos>": 2,
+        "<unk>": 3,
+        "hello": 4,
+        "world": 5,
+        "safe": 6,
+        "policy": 7,
+        "response": 8,
+        "verified": 9,
+        "approved": 10,
+    }
+    tokenizer_model = models.WordLevel(vocab=vocab, unk_token="<unk>")
+    tokenizer = Tokenizer(tokenizer_model)
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    fast_tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer,
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+    )
+    config = transformers.Qwen2Config(
+        vocab_size=len(vocab),
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+        tie_word_embeddings=False,
+    )
+    model = transformers.AutoModelForCausalLM.from_config(config)
+    parameter_count = int(sum(parameter.numel() for parameter in model.parameters()))
+    model.save_pretrained(model_dir)
+    fast_tokenizer.save_pretrained(model_dir)
+    return model_dir, parameter_count
 
 
 def write_rollout_asset(path: Path, revision_identity: str, *, policy_variant: str = "base") -> str:
@@ -2065,6 +2131,212 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "model_config.json").exists())
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
+
+    @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
+    def test_hf_causal_lm_adapter_sft_runs_local_qwen2_shape_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = make_runtime(root, worker_id="worker-hf-sft", runtime_family="sft")
+            runtime.paths.ensure()
+            model_dir, parameter_count = write_tiny_hf_causal_lm(root / "source-assets")
+            dataset_path = root / "samples.jsonl"
+            dataset_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"prompt": "hello world", "response": "response verified"}),
+                        json.dumps({"prompt": "safe policy", "response": "approved"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            assets = {
+                "hf_model": {
+                    "model_family": "hf_causal_lm",
+                    "model_version_id": "model-v1",
+                    "pretrained_model_name_or_path": str(model_dir),
+                    "revision": "local-qwen2-test",
+                    "tokenizer_revision": "local-tokenizer-test",
+                    "parameter_count": parameter_count,
+                    "max_sequence_length": 32,
+                    "local_files_only": True,
+                },
+                "adapter": {
+                    "adapter_version_id": "adapter-v1",
+                    "adapter_kind": "lora",
+                    "rank": 2,
+                    "alpha": 4.0,
+                    "target_modules": ["q_proj", "v_proj", "o_proj"],
+                },
+            }
+
+            start_response = runtime.handle_request(
+                {
+                    "request_id": "req-start-hf-sft",
+                    "method": "start_session",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "request": {
+                            "identity": {
+                                "job": {
+                                    "job_id": "job-1",
+                                    "model_version_id": "model-v1",
+                                    "adapter_version_id": "adapter-v1",
+                                },
+                                "update_mode": "adapter",
+                            }
+                        },
+                        "assets": assets,
+                        "config": {
+                            "learning_rate": 0.05,
+                            "weight_decay": 0.0,
+                            "max_grad_norm": 1.0,
+                            "warmup_steps": 1,
+                            "precision": "float32",
+                            "artifact_root": str(root / "artifacts"),
+                        },
+                    },
+                }
+            )
+            self.assertTrue(start_response["success"], start_response)
+            session_id = str(start_response["payload"]["session_id"])
+            session = runtime.sessions[session_id]
+            self.assertEqual(session.metadata["execution_mode"], "hf_causal_lm_adapter")
+            self.assertEqual(session.metadata["adapter_kind"], "lora")
+            loaded = runtime.sft.loaded_hf_sessions[session_id]
+            torch = require_torch()
+            adapter_before = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in loaded.model.state_dict().items()
+                if "lora_b" in name
+            }
+            self.assertGreater(len(adapter_before), 0)
+
+            micro_batch = runtime.handle_request(
+                {
+                    "request_id": "req-batch-hf-sft",
+                    "session_id": session_id,
+                    "method": "run_micro_batch",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "slice": {
+                            "window_id": "window-1",
+                            "dataset_shard_id": "dataset-a",
+                            "storage_uri": str(dataset_path),
+                            "start_sample": 0,
+                            "sample_count": 2,
+                            "micro_batch_index": 0,
+                            "gradient_accumulation_step": 1,
+                            "optimizer_step": 1,
+                        },
+                    },
+                }
+            )
+            self.assertTrue(micro_batch["success"], micro_batch)
+            finish = runtime.handle_request(
+                {
+                    "request_id": "req-finish-hf-sft",
+                    "session_id": session_id,
+                    "method": "finish_optimizer_step",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "window_id": "window-1",
+                        "optimizer_step": 1,
+                    },
+                }
+            )
+            self.assertTrue(finish["success"], finish)
+            self.assertGreater(finish["payload"]["durable_state_size_bytes"], 0)
+            self.assertTrue(
+                any(
+                    not torch.equal(before, loaded.model.state_dict()[name].detach().cpu())
+                    for name, before in adapter_before.items()
+                ),
+                "at least one HF LoRA B tensor should change after optimizer step",
+            )
+
+            checkpoint = runtime.handle_request(
+                {
+                    "request_id": "req-checkpoint-hf-sft",
+                    "session_id": session_id,
+                    "method": "write_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-hf-1"},
+                            "publication": {"publication_id": "pub-1"},
+                            "artifact_manifest": {"manifest_id": "manifest-1"},
+                            "tier_locations": [],
+                            "transfer_session": {"transfer_session_id": "xfer-1"},
+                            "retention_policy": {"policy_id": "policy-1"},
+                            "artifact_lineage": {"lineage_id": "lineage-1"},
+                            "optimizer_state_shards": [],
+                            "resume_cursor": {"positions": []},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(checkpoint["success"], checkpoint)
+            checkpoint_dir = root / "artifacts" / "checkpoints" / "ckpt-hf-1"
+            checkpoint_payload = torch.load(
+                checkpoint_dir / "training_state.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(checkpoint_payload["update_mode"], "adapter")
+            self.assertIn("adapter_state", checkpoint_payload)
+            self.assertTrue((checkpoint_dir / "asset_manifest.json").exists())
+            self.assertTrue((checkpoint_dir / "tokenizer" / "tokenizer.json").exists())
+
+            restore = runtime.handle_request(
+                {
+                    "request_id": "req-restore-hf-sft",
+                    "session_id": session_id,
+                    "method": "restore_checkpoint",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "checkpoint": {
+                            "record": {"checkpoint_id": "ckpt-hf-1"},
+                        },
+                    },
+                }
+            )
+            self.assertTrue(restore["success"], restore)
+
+            export = runtime.handle_request(
+                {
+                    "request_id": "req-export-hf-sft",
+                    "session_id": session_id,
+                    "method": "publish_export",
+                    "payload": {
+                        "trainer_kind": "sft",
+                        "export": {
+                            "publication_id": "pub-1",
+                            "artifact_id": "export-hf-1",
+                            "artifact_kind": "adapter_checkpoint",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                            "checkpoint_id": "ckpt-hf-1",
+                            "publication_assets": [],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(export["success"], export)
+            export_dir = root / "artifacts" / "exports" / "export-hf-1"
+            export_payload = torch.load(
+                export_dir / "model.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(export_payload["update_mode"], "adapter")
+            self.assertEqual(export_payload["adapter_config"]["adapter_version_id"], "adapter-v1")
+            self.assertEqual(
+                json.loads((export_dir / "export.json").read_text(encoding="utf-8"))[
+                    "model_format"
+                ],
+                "hf_lora_adapter_state_dict",
+            )
 
     @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_decoder_only_adapter_sft_trains_lora_without_mutating_base_weights(self) -> None:
