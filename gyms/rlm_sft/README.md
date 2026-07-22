@@ -26,6 +26,35 @@ Profiles:
 PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile large --format json
 ```
 
+GitHub corpus:
+
+```bash
+python3 gyms/rlm_sft/corpus.py \
+  --owner saint0x \
+  --owner ariacomputecompany \
+  --max-repos-per-owner 12 \
+  --max-files-per-repo 12 \
+  --clone \
+  --out-dir gyms/rlm_sft/corpus-out-clone
+```
+
+The corpus builder uses the public GitHub API by default and honors
+`GITHUB_TOKEN` or `gh auth token` when present. It emits train/eval JSONL plus a
+strict `tool_calls.jsonl` curriculum covering `read_file`, `run_tests`, `bash`,
+`write_code`, `aegis_search`, `memory_save`, `deploy_plan`, and
+`approval_pause`.
+
+Run the generated corpus through the SFT gym:
+
+```bash
+PYTHONPATH=python python3 gyms/rlm_sft/bench.py \
+  --profile corpus \
+  --train-jsonl gyms/rlm_sft/corpus-out-clone/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-clone/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-corpus \
+  --format json
+```
+
 Outputs:
 
 - `gyms/rlm_sft/run/results/latest.json`

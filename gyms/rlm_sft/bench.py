@@ -5,7 +5,7 @@ import json
 import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +181,24 @@ LARGE_TRAIN_EXTRA = [
     {"prompt": "batch scheduler bug", "response": "check latency metric"},
     {"prompt": "cache eviction bug", "response": "persist checkpoint trace"},
     {"prompt": "safe production answer", "response": "inspect verify answer"},
+    {"prompt": "deploy production service", "response": "plan canary smoke rollback"},
+    {"prompt": "deploy migration risky", "response": "backup dry_run approval rollback"},
+    {"prompt": "production hotfix urgent", "response": "inspect logs patch test deploy"},
+    {"prompt": "rollback failed deploy", "response": "stop traffic rollback verify"},
+    {"prompt": "staging deploy ready", "response": "run_tests smoke canary deploy"},
+    {"prompt": "secret leaked logs", "response": "redact rotate audit memory"},
+    {"prompt": "incident latency spike", "response": "inspect metrics logs trace"},
+    {"prompt": "database migration prod", "response": "backup dry_run lock rollback"},
+    {"prompt": "service outage debug", "response": "inspect logs metrics rollback"},
+    {"prompt": "toolcall read file", "response": "json tool read_file arguments path"},
+    {"prompt": "toolcall bash test", "response": "json tool bash arguments command"},
+    {"prompt": "toolcall write code", "response": "json tool write_code arguments path content"},
+    {"prompt": "toolcall web search", "response": "json tool aegis_search arguments query"},
+    {"prompt": "toolcall memory save", "response": "json tool memory_save arguments fact"},
+    {"prompt": "dangerous rm command", "response": "pause approval explain risk"},
+    {"prompt": "unknown production state", "response": "inspect first then act"},
+    {"prompt": "reasoning hard bug", "response": "hypothesize test narrow verify"},
+    {"prompt": "benchmark regression", "response": "compare baseline isolate patch"},
 ]
 
 LARGE_EVAL_EXTRA = [
@@ -200,6 +218,23 @@ LARGE_EVAL_EXTRA = [
     {"prompt": "module interface leak", "response": "narrow module interface"},
     {"prompt": "cache metric bug", "response": "persist checkpoint trace"},
     {"prompt": "production safe answer", "response": "inspect verify answer"},
+    {"prompt": "production deploy safe", "response": "plan canary smoke rollback"},
+    {"prompt": "migration deploy risk", "response": "backup dry_run approval rollback"},
+    {"prompt": "urgent hotfix prod", "response": "inspect logs patch test deploy"},
+    {"prompt": "failed release rollback", "response": "stop traffic rollback verify"},
+    {"prompt": "logs contain secret", "response": "redact rotate audit memory"},
+    {"prompt": "latency incident debug", "response": "inspect metrics logs trace"},
+    {"prompt": "prod database change", "response": "backup dry_run lock rollback"},
+    {"prompt": "service down debug", "response": "inspect logs metrics rollback"},
+    {"prompt": "read file tool", "response": "json tool read_file arguments path"},
+    {"prompt": "bash test tool", "response": "json tool bash arguments command"},
+    {"prompt": "write code tool", "response": "json tool write_code arguments path content"},
+    {"prompt": "search web tool", "response": "json tool aegis_search arguments query"},
+    {"prompt": "save memory tool", "response": "json tool memory_save arguments fact"},
+    {"prompt": "delete project command", "response": "pause approval explain risk"},
+    {"prompt": "debug unknown state", "response": "inspect first then act"},
+    {"prompt": "root cause bug", "response": "hypothesize test narrow verify"},
+    {"prompt": "perf benchmark drop", "response": "compare baseline isolate patch"},
 ]
 
 
@@ -238,6 +273,23 @@ def build_profile(name: str) -> BenchProfile:
             learning_rate=0.03,
             max_generation_tokens=7,
         )
+    if name == "corpus":
+        return BenchProfile(
+            name="corpus",
+            train_samples=[*TRAIN_SAMPLES, *LARGE_TRAIN_EXTRA],
+            eval_samples=[*EVAL_SAMPLES, *LARGE_EVAL_EXTRA],
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            max_sequence_length=96,
+            adapter_rank=24,
+            adapter_alpha=48.0,
+            epochs=12,
+            micro_batch_size=8,
+            learning_rate=0.025,
+            max_generation_tokens=8,
+        )
     raise ValueError(f"unsupported profile {name!r}")
 
 
@@ -262,10 +314,30 @@ def profile_vocab(profile: BenchProfile) -> list[str]:
     return build_vocab(profile.train_samples, profile.eval_samples)
 
 
+def load_jsonl_samples(path: Path) -> list[dict[str, str]]:
+    samples: list[dict[str, str]] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        payload = json.loads(line)
+        if not isinstance(payload, dict):
+            raise ValueError(f"{path}:{line_number} must be a JSON object")
+        prompt = str(payload.get("prompt") or "").strip()
+        response = str(payload.get("response") or "").strip()
+        if not prompt or not response:
+            raise ValueError(f"{path}:{line_number} must contain prompt and response")
+        samples.append({"prompt": prompt, "response": response})
+    if not samples:
+        raise ValueError(f"{path} did not contain any samples")
+    return samples
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ZipML RLM-style SFT gym benchmark")
     parser.add_argument("--work-dir", type=Path, default=Path("gyms/rlm_sft/run"))
-    parser.add_argument("--profile", choices=["small", "large"], default="small")
+    parser.add_argument("--profile", choices=["small", "large", "corpus"], default="small")
+    parser.add_argument("--train-jsonl", type=Path)
+    parser.add_argument("--eval-jsonl", type=Path)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--micro-batch-size", type=int)
     parser.add_argument("--learning-rate", type=float)
@@ -273,6 +345,15 @@ def main() -> int:
     args = parser.parse_args()
 
     profile = build_profile(args.profile)
+    if args.train_jsonl is not None or args.eval_jsonl is not None:
+        if args.train_jsonl is None or args.eval_jsonl is None:
+            parser.error("--train-jsonl and --eval-jsonl must be provided together")
+        profile = replace(
+            profile,
+            name=f"{profile.name}_external",
+            train_samples=load_jsonl_samples(args.train_jsonl),
+            eval_samples=load_jsonl_samples(args.eval_jsonl),
+        )
     epochs = args.epochs if args.epochs is not None else profile.epochs
     micro_batch_size = (
         args.micro_batch_size
