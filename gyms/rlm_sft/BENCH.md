@@ -188,6 +188,81 @@ Hard-v2 qualitative readout:
   training pass needs more strict JSON/tool-call curriculum weight and likely a
   dedicated held-out tool execution score.
 
+Hard-v3 5k calibration command:
+
+```bash
+python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-hard-v3 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-hard-v3/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v3/eval.jsonl --work-dir gyms/rlm_sft/run-hf-hard-v3-5k --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 509 --max-eval-samples 32 --max-optimizer-steps 5000 --eval-every-steps 500 --progress-every-steps 100 --checkpoint-every-steps 500 --export-every-steps 1000 --micro-batch-size 1 --max-sequence-length 384 --max-generation-tokens 96 --generation-prompt-tokens 384 --learning-rate 2e-4 --format json
+```
+
+Hard-v3 curriculum additions:
+
+| Area | Count |
+| --- | ---: |
+| Strict tool train samples | 10 |
+| Strict tool train repeats | 8 |
+| Hard train samples | 10 |
+| Hard eval samples | 10 |
+| Production train samples | 8 |
+| Production eval samples | 5 |
+| Total train samples | 509 |
+| Total eval samples | 152 |
+| Strict tool validation errors | 0 |
+
+Hard-v3 5k calibration results:
+
+| Metric | Baseline | Step 5000 | Delta |
+| --- | ---: | ---: | ---: |
+| Held-out mean loss | 6.3556 | 4.1489 | decreased by 34.72% |
+| Held-out perplexity | 575.71 | 63.37 | decreased by 88.99% |
+| Held-out target-token accuracy | 22.68% | 64.40% | increased by 41.72 percentage points |
+| Held-out exact generated response match | 0.00% | 53.13% | increased by 53.13 percentage points |
+| Held-out generated token F1 | 0.32% | 56.95% | increased by 56.63 percentage points |
+| JSON tool-call validity | 0.00% | 0.00% | unchanged |
+| Tool-schema validity | 0.00% | 0.00% | unchanged |
+| Prompt-echo overlap | 23.14% | 7.19% | decreased by 68.94% |
+| Total wall-clock | n/a | 2919139.41 ms | measured |
+| Mean micro-batch | n/a | 54.74 ms | measured |
+| Mean optimizer step | n/a | 425.40 ms | measured |
+
+Hard-v3 5k evaluation curve:
+
+| Step | Mean Loss | Exact Match | Token F1 | JSON Valid | Tool Valid | Prompt Echo | Token Accuracy |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 6.3556 | 0.00% | 0.32% | 0.00% | 0.00% | 23.14% | 22.68% |
+| 500 | 4.9471 | 43.75% | 52.40% | 0.00% | 0.00% | 7.40% | 56.95% |
+| 1000 | 3.7005 | 53.13% | 55.22% | 0.00% | 0.00% | 10.19% | 62.42% |
+| 1500 | 3.1240 | 53.13% | 55.89% | 0.00% | 0.00% | 8.97% | 65.56% |
+| 2000 | 2.9831 | 28.13% | 45.81% | 0.00% | 0.00% | 8.75% | 63.25% |
+| 2500 | 3.6307 | 53.13% | 54.60% | 0.00% | 0.00% | 14.43% | 61.59% |
+| 3000 | 3.1294 | 53.13% | 53.46% | 0.00% | 0.00% | 7.62% | 63.25% |
+| 3500 | 3.3491 | 53.13% | 55.64% | 0.00% | 0.00% | 8.13% | 64.40% |
+| 4000 | 3.8709 | 53.13% | 53.28% | 0.00% | 0.00% | 6.47% | 64.40% |
+| 4500 | 3.4212 | 53.13% | 55.60% | 0.00% | 0.00% | 6.15% | 65.07% |
+| 5000 | 4.1489 | 53.13% | 56.95% | 0.00% | 0.00% | 7.19% | 64.40% |
+
+Hard-v3 frozen artifacts:
+
+| Step | Artifact |
+| ---: | --- |
+| 1000 | `gyms/rlm_sft/run-hf-hard-v3-5k/artifacts/exports/hf-adapter-export-step-001000` |
+| 2000 | `gyms/rlm_sft/run-hf-hard-v3-5k/artifacts/exports/hf-adapter-export-step-002000` |
+| 3000 | `gyms/rlm_sft/run-hf-hard-v3-5k/artifacts/exports/hf-adapter-export-step-003000` |
+| 4000 | `gyms/rlm_sft/run-hf-hard-v3-5k/artifacts/exports/hf-adapter-export-step-004000` |
+| 5000 | `gyms/rlm_sft/run-hf-hard-v3-5k/artifacts/exports/hf-adapter-export-step-005000` |
+
+Hard-v3 5k qualitative readout:
+
+- The 5k run proves the hard curriculum works for compact RLM action-chain
+  behavior: exact generated response match reached 53.13% by step 1000 and
+  remained near that plateau through final export.
+- Lower teacher-forced loss did not monotonically improve free generation. Step
+  2000 had lower loss than step 1000 but worse exact match and token F1, so
+  adapter selection must use generation metrics, not loss alone.
+- Strict JSON tool calls remained unsolved through 5000 steps despite front
+  weighting. The next 20k+ run should use a corrected hard-v4 curriculum with
+  heavier strict JSON weighting and explicit output-boundary instructions.
+
 GitHub corpus coverage:
 
 | Area | Count |
