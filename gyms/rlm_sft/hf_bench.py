@@ -506,6 +506,8 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
             "mean_token_f1": float(metrics.get("mean_token_f1", 0.0)),
             "json_valid_rate": float(metrics.get("json_valid_rate", 0.0)),
             "tool_schema_valid_rate": float(metrics.get("tool_schema_valid_rate", 0.0)),
+            "tool_name_match_rate": float(metrics.get("tool_name_match_rate", 0.0)),
+            "argument_match_rate": float(metrics.get("argument_match_rate", 0.0)),
             "mean_prompt_echo_overlap": float(metrics.get("mean_prompt_echo_overlap", 0.0)),
         }
 
@@ -526,6 +528,8 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
                 scored,
                 key=lambda item: (
                     metric(item, "tool_schema_valid_rate"),
+                    metric(item, "tool_name_match_rate"),
+                    metric(item, "argument_match_rate"),
                     metric(item, "json_valid_rate"),
                     metric(item, "mean_token_f1"),
                     metric(item, "exact_match_rate"),

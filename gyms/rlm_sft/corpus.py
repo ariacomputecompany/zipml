@@ -603,7 +603,12 @@ def main() -> int:
     )
     strict_tool_train = [
         {"prompt": sample["prompt"], "response": sample["response"]}
-        for sample in [*strict_tools, *intent_contrast_tools, *file_repo_boundary_tools]
+        for sample in [
+            *strict_tools,
+            *intent_contrast_tools,
+            *file_repo_boundary_tools,
+            *canonical_confusion_tools,
+        ]
     ]
     if args.focus == "file_repo_boundary":
         train_samples = [
