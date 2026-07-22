@@ -136,6 +136,58 @@ Results:
 | 15000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-015000` |
 | 20000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-020000` |
 
+Hard-v2 production/long-context smoke command:
+
+```bash
+python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-hard-v2 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-hard-v2/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v2/eval.jsonl --work-dir gyms/rlm_sft/run-hf-hard-v2-smoke --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 96 --max-eval-samples 32 --max-optimizer-steps 200 --eval-every-steps 100 --progress-every-steps 50 --checkpoint-every-steps 100 --export-every-steps 100 --micro-batch-size 1 --max-sequence-length 384 --max-generation-tokens 96 --generation-prompt-tokens 384 --learning-rate 2e-4 --format json
+```
+
+Hard-v2 curriculum additions:
+
+| Area | Count |
+| --- | ---: |
+| Hard train samples | 10 |
+| Hard eval samples | 10 |
+| Production train samples | 8 |
+| Production eval samples | 5 |
+| Total train samples | 429 |
+| Total eval samples | 152 |
+| Strict tool validation errors | 0 |
+
+Hard-v2 smoke results:
+
+| Metric | Baseline | Step 200 | Delta |
+| --- | ---: | ---: | ---: |
+| Held-out mean loss | 6.3556 | 2.9671 | decreased by 53.32% |
+| Held-out perplexity | 575.71 | 19.44 | decreased by 96.62% |
+| Held-out target-token accuracy | 22.68% | 57.45% | increased by 34.77 percentage points |
+| Held-out exact generated response match | 0.00% | 9.38% | increased by 9.38 percentage points |
+| Held-out generated token F1 | 0.32% | 28.38% | increased by 28.06 percentage points |
+| JSON tool-call validity | 0.00% | 0.00% | unchanged |
+| Tool-schema validity | 0.00% | 0.00% | unchanged |
+| Prompt-echo overlap | 23.14% | 5.09% | decreased by 78.00% |
+| Total wall-clock | n/a | 299809.65 ms | measured |
+| Mean micro-batch | n/a | 53.99 ms | measured |
+| Mean optimizer step | n/a | 411.02 ms | measured |
+
+Hard-v2 qualitative readout:
+
+- The harder evaluator is now doing its job: baseline free generation was mostly
+  markdown/source echo, repeated prose, and irrelevant fragments, while the
+  trained model moved toward compact RLM action chains after only 200 steps.
+- The strongest early gain is prompt-echo reduction. Echo drift dropped from
+  23.14% to 5.09%, which directly targets the failure observed in the saturated
+  20k run.
+- Long-horizon production tasks improved structurally but not fully. The model
+  often selected reasonable verbs like `inspect`, `trace`, `verify`,
+  `benchmark`, `rollback`, and `memory_save`, but it did not yet match the exact
+  production sequences for outage, migration, deploy safety, or repair tasks.
+- Strict JSON tool calls remain unsolved at 200 steps. The model generated
+  action-chain text for both JSON prompts instead of valid JSON, so the next
+  training pass needs more strict JSON/tool-call curriculum weight and likely a
+  dedicated held-out tool execution score.
+
 GitHub corpus coverage:
 
 | Area | Count |

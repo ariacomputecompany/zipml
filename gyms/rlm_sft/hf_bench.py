@@ -48,6 +48,8 @@ def main() -> int:
     parser.add_argument("--micro-batch-size", type=int, default=1)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--max-sequence-length", type=int, default=384)
+    parser.add_argument("--max-generation-tokens", type=int, default=96)
+    parser.add_argument("--generation-prompt-tokens", type=int, default=384)
     parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
     parser.add_argument("--adapter-rank", type=int, default=8)
     parser.add_argument("--adapter-alpha", type=float, default=16.0)
@@ -101,7 +103,13 @@ def main() -> int:
     eval_samples = dataset_report["eval_samples"]
     write_jsonl(work_dir / "train.jsonl", train_samples)
     write_jsonl(work_dir / "eval.jsonl", eval_samples)
-    baseline = evaluate(loaded, eval_samples, args.max_sequence_length)
+    baseline = evaluate(
+        loaded,
+        eval_samples,
+        args.max_sequence_length,
+        max_generation_tokens=args.max_generation_tokens,
+        generation_prompt_tokens=args.generation_prompt_tokens,
+    )
     progress_path = work_dir / "results" / "progress.jsonl"
     append_progress(
         progress_path,
@@ -176,7 +184,13 @@ def main() -> int:
                     },
                 )
             if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
-                snapshot = evaluate(loaded, eval_samples, args.max_sequence_length)
+                snapshot = evaluate(
+                    loaded,
+                    eval_samples,
+                    args.max_sequence_length,
+                    max_generation_tokens=args.max_generation_tokens,
+                    generation_prompt_tokens=args.generation_prompt_tokens,
+                )
                 snapshot_record = {
                     "event": "eval",
                     "optimizer_step": optimizer_step,
@@ -219,7 +233,13 @@ def main() -> int:
                     },
                 )
 
-    trained = evaluate(loaded, eval_samples, args.max_sequence_length)
+    trained = evaluate(
+        loaded,
+        eval_samples,
+        args.max_sequence_length,
+        max_generation_tokens=args.max_generation_tokens,
+        generation_prompt_tokens=args.generation_prompt_tokens,
+    )
     checkpoint = write_checkpoint(
         runtime,
         session_id,
@@ -260,6 +280,8 @@ def main() -> int:
         "checkpoint_every_steps": args.checkpoint_every_steps,
         "export_every_steps": args.export_every_steps,
         "micro_batch_size": args.micro_batch_size,
+        "max_generation_tokens": args.max_generation_tokens,
+        "generation_prompt_tokens": args.generation_prompt_tokens,
         "optimizer_steps": optimizer_step,
         "learning_rate": args.learning_rate,
         "precision": args.precision,
@@ -277,6 +299,26 @@ def main() -> int:
             ),
             "token_accuracy_increase_pct": percent_increase(
                 baseline["token_accuracy"], trained["token_accuracy"]
+            ),
+            "exact_generation_match_increase_pct": percent_increase(
+                baseline["generation_metrics"]["exact_match_rate"],
+                trained["generation_metrics"]["exact_match_rate"],
+            ),
+            "mean_generation_token_f1_increase_pct": percent_increase(
+                baseline["generation_metrics"]["mean_token_f1"],
+                trained["generation_metrics"]["mean_token_f1"],
+            ),
+            "json_validity_increase_pct": percent_increase(
+                baseline["generation_metrics"]["json_valid_rate"],
+                trained["generation_metrics"]["json_valid_rate"],
+            ),
+            "tool_schema_validity_increase_pct": percent_increase(
+                baseline["generation_metrics"]["tool_schema_valid_rate"],
+                trained["generation_metrics"]["tool_schema_valid_rate"],
+            ),
+            "prompt_echo_drift_decrease_pct": percent_decrease(
+                baseline["generation_metrics"]["mean_prompt_echo_overlap"],
+                trained["generation_metrics"]["mean_prompt_echo_overlap"],
             ),
         },
         "timings_ms": {
@@ -339,11 +381,22 @@ def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bo
 
 
 def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
-    return {
+    metrics = {
         "mean_loss": float(evaluation["mean_loss"]),
         "perplexity": float(evaluation["perplexity"]),
         "token_accuracy": float(evaluation["token_accuracy"]),
     }
+    generation_metrics = evaluation.get("generation_metrics")
+    if isinstance(generation_metrics, dict):
+        for key in (
+            "exact_match_rate",
+            "mean_token_f1",
+            "json_valid_rate",
+            "tool_schema_valid_rate",
+            "mean_prompt_echo_overlap",
+        ):
+            metrics[key] = float(generation_metrics.get(key, 0.0))
+    return metrics
 
 
 def append_progress(path: Path, payload: dict[str, Any]) -> None:
@@ -469,7 +522,14 @@ def start_session(
     return str(response["session_id"])
 
 
-def evaluate(loaded: Any, samples: list[dict[str, str]], max_sequence_length: int) -> dict[str, Any]:
+def evaluate(
+    loaded: Any,
+    samples: list[dict[str, str]],
+    max_sequence_length: int,
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> dict[str, Any]:
     import torch
 
     loaded.model.eval()
@@ -507,12 +567,19 @@ def evaluate(loaded: Any, samples: list[dict[str, str]], max_sequence_length: in
             correct_tokens += int(
                 predictions.eq(shifted_labels).logical_and(shifted_mask).sum().detach().cpu().item()
             )
-            generated = generate_response(loaded, sample["prompt"])
+            generated = generate_response(
+                loaded,
+                sample["prompt"],
+                max_generation_tokens=max_generation_tokens,
+                generation_prompt_tokens=generation_prompt_tokens,
+            )
+            generation_score = score_generation(sample["prompt"], sample["response"], generated)
             generations.append(
                 {
                     "prompt": sample["prompt"],
                     "expected": sample["response"],
                     "generated": generated,
+                    "score": generation_score,
                 }
             )
     loaded.model.train()
@@ -521,6 +588,7 @@ def evaluate(loaded: Any, samples: list[dict[str, str]], max_sequence_length: in
         "mean_loss": mean_loss,
         "perplexity": math.exp(min(mean_loss, 20.0)),
         "token_accuracy": correct_tokens / max(total_tokens, 1),
+        "generation_metrics": summarize_generation_scores(generations),
         "generations": generations,
     }
 
@@ -591,19 +659,145 @@ def prepare_hf_sample(loaded: Any, sample: dict[str, str], max_sequence_length: 
     return {"input_ids": input_ids, "labels": labels}
 
 
-def generate_response(loaded: Any, prompt: str) -> str:
+def score_generation(prompt: str, expected: str, generated: str) -> dict[str, Any]:
+    expected_norm = normalize_text(expected)
+    generated_norm = normalize_text(generated)
+    json_expected = parse_json_object(expected)
+    json_generated = parse_json_object(generated)
+    tool_schema_expected = expected_tool_schema(json_expected)
+    tool_schema_generated = generated_tool_schema(json_generated)
+    return {
+        "exact_match": generated_norm == expected_norm,
+        "token_f1": token_f1(expected_norm, generated_norm),
+        "json_expected": json_expected is not None,
+        "json_valid": (json_generated is not None) if json_expected is not None else True,
+        "tool_schema_expected": tool_schema_expected,
+        "tool_schema_valid": (
+            tool_schema_generated if tool_schema_expected else True
+        ),
+        "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
+    }
+
+
+def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, float]:
+    if not generations:
+        return {
+            "exact_match_rate": 0.0,
+            "mean_token_f1": 0.0,
+            "json_expected_count": 0.0,
+            "json_valid_rate": 0.0,
+            "tool_schema_expected_count": 0.0,
+            "tool_schema_valid_rate": 0.0,
+            "mean_prompt_echo_overlap": 0.0,
+        }
+    scores = [dict(generation.get("score") or {}) for generation in generations]
+    json_scores = [score for score in scores if score.get("json_expected")]
+    tool_scores = [score for score in scores if score.get("tool_schema_expected")]
+    return {
+        "exact_match_rate": mean_bool(scores, "exact_match"),
+        "mean_token_f1": mean_float(scores, "token_f1"),
+        "json_expected_count": float(len(json_scores)),
+        "json_valid_rate": mean_bool(json_scores, "json_valid"),
+        "tool_schema_expected_count": float(len(tool_scores)),
+        "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
+        "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
+    }
+
+
+def normalize_text(value: str) -> str:
+    return " ".join(str(value).strip().split())
+
+
+def parse_json_object(value: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def expected_tool_schema(payload: dict[str, Any] | None) -> bool:
+    return isinstance(payload, dict) and isinstance(payload.get("tool"), str)
+
+
+def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
+    if payload is None:
+        return False
+    if not isinstance(payload.get("tool"), str):
+        return False
+    arguments = payload.get("arguments")
+    return isinstance(arguments, dict)
+
+
+def token_f1(expected: str, generated: str) -> float:
+    expected_tokens = expected.split()
+    generated_tokens = generated.split()
+    if not expected_tokens and not generated_tokens:
+        return 1.0
+    if not expected_tokens or not generated_tokens:
+        return 0.0
+    expected_counts = token_counts(expected_tokens)
+    generated_counts = token_counts(generated_tokens)
+    overlap = sum(
+        min(expected_counts[token], generated_counts.get(token, 0))
+        for token in expected_counts
+    )
+    if overlap == 0:
+        return 0.0
+    precision = overlap / len(generated_tokens)
+    recall = overlap / len(expected_tokens)
+    return (2.0 * precision * recall) / (precision + recall)
+
+
+def token_counts(tokens: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for token in tokens:
+        counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def prompt_echo_overlap(prompt: str, generated: str) -> float:
+    generated_tokens = generated.split()
+    if not generated_tokens:
+        return 0.0
+    prompt_tokens = set(prompt.split())
+    if not prompt_tokens:
+        return 0.0
+    echoed = sum(1 for token in generated_tokens if token in prompt_tokens)
+    return echoed / len(generated_tokens)
+
+
+def mean_bool(scores: list[dict[str, Any]], key: str) -> float:
+    if not scores:
+        return 0.0
+    return sum(1.0 for score in scores if bool(score.get(key))) / len(scores)
+
+
+def mean_float(scores: list[dict[str, Any]], key: str) -> float:
+    if not scores:
+        return 0.0
+    return sum(float(score.get(key) or 0.0) for score in scores) / len(scores)
+
+
+def generate_response(
+    loaded: Any,
+    prompt: str,
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> str:
     import torch
 
     encoded = loaded.tokenizer(
         prompt,
         return_tensors="pt",
         truncation=True,
-        max_length=128,
+        max_length=generation_prompt_tokens,
     ).to(loaded.device)
     with torch.no_grad():
         output = loaded.model.generate(
             **encoded,
-            max_new_tokens=32,
+            max_new_tokens=max_generation_tokens,
             do_sample=False,
             pad_token_id=loaded.tokenizer.pad_token_id,
             eos_token_id=loaded.tokenizer.eos_token_id,
@@ -755,6 +949,8 @@ def elapsed_ms(started_at: float) -> float:
 
 
 def render_summary(result: dict[str, Any]) -> str:
+    baseline_generation = result["baseline"]["generation_metrics"]
+    trained_generation = result["trained"]["generation_metrics"]
     return "\n".join(
         [
             "ZipML RLM HF SFT gym",
@@ -764,6 +960,10 @@ def render_summary(result: dict[str, Any]) -> str:
             f"  eval_loss: {result['baseline']['mean_loss']:.4f} -> {result['trained']['mean_loss']:.4f}",
             f"  eval_loss_decrease_pct: {result['delta']['eval_loss_decrease_pct']:.2f}",
             f"  token_accuracy: {result['baseline']['token_accuracy']:.3f} -> {result['trained']['token_accuracy']:.3f}",
+            f"  exact_generation_match: {baseline_generation['exact_match_rate']:.3f} -> {trained_generation['exact_match_rate']:.3f}",
+            f"  generation_token_f1: {baseline_generation['mean_token_f1']:.3f} -> {trained_generation['mean_token_f1']:.3f}",
+            f"  json_validity: {baseline_generation['json_valid_rate']:.3f} -> {trained_generation['json_valid_rate']:.3f}",
+            f"  prompt_echo_overlap: {baseline_generation['mean_prompt_echo_overlap']:.3f} -> {trained_generation['mean_prompt_echo_overlap']:.3f}",
             f"  total_ms: {result['timings_ms']['total']:.2f}",
             f"  mean_micro_batch_ms: {result['timings_ms']['mean_micro_batch']:.2f}",
             f"  final_checkpoint_ms: {result['timings_ms']['final_checkpoint']:.2f}",

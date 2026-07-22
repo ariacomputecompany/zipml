@@ -44,7 +44,10 @@ source-aware RLM prompts with compact excerpts, concern labels, and deterministi
 repo/file identifiers. It emits train/eval JSONL plus a strict
 `tool_calls.jsonl` curriculum covering `repo_index`, `read_file`,
 `scratchpad`, `run_tests`, `bash`, `write_code`, `aegis_search`, `memory_save`,
-`deploy_plan`, and `approval_pause`.
+`deploy_plan`, and `approval_pause`. The generated curriculum also includes hard
+held-out systems tasks, long-context source-conflict tasks, production outage
+triage, safe data migrations, deploy/rollback planning, corrupt checkpoint
+recovery, secret remediation, and REPL-style failure recovery.
 
 Run the generated corpus through the SFT gym:
 
@@ -90,9 +93,19 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_b
   --export-every-steps 5000 \
   --micro-batch-size 1 \
   --max-sequence-length 384 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
   --learning-rate 2e-4 \
   --format json
 ```
+
+Generation scoring:
+
+- exact generated response match rate
+- mean generated token F1 against the held-out response
+- JSON validity for JSON-shaped tool-call prompts
+- tool-schema validity for strict tool-call prompts
+- prompt-echo overlap to catch long-context source-fragment drift
 
 Outputs:
 
