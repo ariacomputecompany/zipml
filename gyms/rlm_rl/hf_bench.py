@@ -5,6 +5,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -43,12 +44,18 @@ def main() -> int:
     parser.add_argument("--max-train-samples", type=int, default=8)
     parser.add_argument("--max-eval-samples", type=int, default=12)
     parser.add_argument("--updates", type=int, default=4)
+    parser.add_argument("--tasks-per-update", type=int)
     parser.add_argument("--choices-per-prompt", type=int, default=3)
     parser.add_argument("--checkpoint-every-steps", type=int, default=1)
+    parser.add_argument("--eval-every-steps", type=int)
+    parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--kl-coef", type=float, default=0.01)
     parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--max-sequence-length", type=int, default=384)
+    parser.add_argument("--max-generation-tokens", type=int, default=96)
+    parser.add_argument("--generation-prompt-tokens", type=int, default=384)
+    parser.add_argument("--max-generation-eval-samples", type=int, default=12)
     parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
     parser.add_argument("--device-kind", choices=["auto", "cpu", "gpu", "cuda", "rocm"], default="auto")
     parser.add_argument("--adapter-rank", type=int, default=8)
@@ -125,6 +132,12 @@ def main() -> int:
     )
     train_tasks = build_tasks(train_samples, args.choices_per_prompt)
     eval_tasks = build_tasks(eval_samples, args.choices_per_prompt)
+    scheduled_train_tasks = schedule_tasks(
+        train_tasks,
+        tasks_per_update=args.tasks_per_update or len(train_tasks),
+        updates=args.updates,
+        seed=args.seed,
+    )
     write_jsonl(work_dir / "train_tasks.jsonl", train_tasks)
     write_jsonl(work_dir / "eval_tasks.jsonl", eval_tasks)
     append_progress(
@@ -133,23 +146,42 @@ def main() -> int:
             "event": "tasks_built",
             "elapsed_ms": elapsed_ms(started_at),
             "train_tasks": len(train_tasks),
+            "tasks_per_update": len(scheduled_train_tasks[0]) if scheduled_train_tasks else 0,
             "eval_tasks": len(eval_tasks),
         },
     )
     baseline = evaluate(runtime, session_id, eval_tasks)
+    generation_eval_samples = eval_samples[: max(args.max_generation_eval_samples, 0)]
+    generation_baseline = evaluate_generation(
+        runtime,
+        session_id,
+        generation_eval_samples,
+        max_generation_tokens=args.max_generation_tokens,
+        generation_prompt_tokens=args.generation_prompt_tokens,
+    )
     progress: list[dict[str, Any]] = [
         {
             "event": "baseline",
             "optimizer_step": 0,
             "elapsed_ms": elapsed_ms(started_at),
             "metrics": summarize_eval(baseline),
+            "generation_metrics": generation_baseline["generation_metrics"],
         }
     ]
     last_checkpoint: dict[str, Any] | None = None
     for update_index in range(1, args.updates + 1):
-        replays = build_replays(runtime, session_id, train_tasks, update_index)
+        replays = build_replays(
+            runtime,
+            session_id,
+            scheduled_train_tasks[update_index - 1],
+            update_index,
+        )
         update = run_update(runtime, session_id, update_index, replays, timings)
-        if update_index % max(args.checkpoint_every_steps, 1) == 0:
+        should_eval = args.eval_every_steps is not None and (
+            update_index % max(args.eval_every_steps, 1) == 0
+            or update_index == args.updates
+        )
+        if should_eval:
             evaluation = evaluate(runtime, session_id, eval_tasks)
             progress.append(
                 {
@@ -159,6 +191,7 @@ def main() -> int:
                     "metrics": summarize_eval(evaluation),
                 }
             )
+        if update_index % max(args.checkpoint_every_steps, 1) == 0 or update_index == args.updates:
             last_checkpoint = write_checkpoint(
                 runtime,
                 session_id,
@@ -167,6 +200,13 @@ def main() -> int:
                 timings=timings,
             )
     trained = evaluate(runtime, session_id, eval_tasks)
+    generation_trained = evaluate_generation(
+        runtime,
+        session_id,
+        generation_eval_samples,
+        max_generation_tokens=args.max_generation_tokens,
+        generation_prompt_tokens=args.generation_prompt_tokens,
+    )
     publication = publish_policy(runtime, session_id, args.updates, timings)
     result = {
         "schema": "zipml.rlm_hf_rl_bench.v1",
@@ -175,8 +215,10 @@ def main() -> int:
         "revision": args.revision,
         "updates": args.updates,
         "train_tasks": len(train_tasks),
+        "tasks_per_update": len(scheduled_train_tasks[0]) if scheduled_train_tasks else 0,
         "eval_tasks": len(eval_tasks),
         "choices_per_prompt": args.choices_per_prompt,
+        "seed": args.seed,
         "learning_rate": args.learning_rate,
         "kl_coef": args.kl_coef,
         "precision": args.precision,
@@ -186,6 +228,8 @@ def main() -> int:
         "download_ms": download_ms,
         "baseline": baseline,
         "trained": trained,
+        "generation_baseline": generation_baseline,
+        "generation_trained": generation_trained,
         "delta": {
             "preference_accuracy_increase_pct": percent_increase(
                 baseline["preference_accuracy"], trained["preference_accuracy"]
@@ -193,6 +237,22 @@ def main() -> int:
             "mean_margin_increase": trained["mean_margin"] - baseline["mean_margin"],
             "target_logprob_increase": (
                 trained["target_logprob_mean"] - baseline["target_logprob_mean"]
+            ),
+            "generation_exact_match_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["exact_match_rate"],
+                generation_trained["generation_metrics"]["exact_match_rate"],
+            ),
+            "generation_token_f1_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["mean_token_f1"],
+                generation_trained["generation_metrics"]["mean_token_f1"],
+            ),
+            "generation_json_valid_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["json_valid_rate"],
+                generation_trained["generation_metrics"]["json_valid_rate"],
+            ),
+            "generation_tool_schema_valid_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["tool_schema_valid_rate"],
+                generation_trained["generation_metrics"]["tool_schema_valid_rate"],
             ),
         },
         "progress": progress,
@@ -419,6 +479,37 @@ def build_tasks(
     return tasks
 
 
+def schedule_tasks(
+    tasks: list[dict[str, Any]],
+    *,
+    tasks_per_update: int,
+    updates: int,
+    seed: int,
+) -> list[list[dict[str, Any]]]:
+    if tasks_per_update <= 0:
+        raise ValueError("--tasks-per-update must be positive")
+    if updates <= 0:
+        raise ValueError("--updates must be positive")
+    rng = random.Random(seed)
+    order = list(range(len(tasks)))
+    rng.shuffle(order)
+    schedule: list[list[dict[str, Any]]] = []
+    cursor = 0
+    for update_index in range(updates):
+        if cursor + tasks_per_update > len(order):
+            rng.shuffle(order)
+            cursor = 0
+        selected = order[cursor : cursor + tasks_per_update]
+        cursor += tasks_per_update
+        if len(selected) < tasks_per_update:
+            selected = [
+                order[(update_index + offset) % len(order)]
+                for offset in range(tasks_per_update)
+            ]
+        schedule.append([tasks[index] for index in selected])
+    return schedule
+
+
 def deterministic_distractor(target: str, index: int) -> str:
     tokens = target.split()
     if len(tokens) > 1:
@@ -604,6 +695,191 @@ def evaluate(
     }
 
 
+def evaluate_generation(
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
+    samples: list[dict[str, str]],
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> dict[str, Any]:
+    loaded = runtime.rl.loaded_hf_sessions[session_id]
+    loaded.policy_model.eval()
+    generations: list[dict[str, Any]] = []
+    try:
+        for sample in samples:
+            generated = generate_response(
+                loaded,
+                sample["prompt"],
+                max_generation_tokens=max_generation_tokens,
+                generation_prompt_tokens=generation_prompt_tokens,
+            )
+            generation_score = score_generation(
+                sample["prompt"],
+                sample["response"],
+                generated,
+            )
+            generations.append(
+                {
+                    "prompt": sample["prompt"],
+                    "expected": sample["response"],
+                    "generated": generated,
+                    "score": generation_score,
+                }
+            )
+    finally:
+        loaded.policy_model.train()
+    return {
+        "generation_metrics": summarize_generation_scores(generations),
+        "generations": generations,
+    }
+
+
+def generate_response(
+    loaded: Any,
+    prompt: str,
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> str:
+    encoded = loaded.tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=generation_prompt_tokens,
+    ).to(loaded.device)
+    with require_torch().no_grad():
+        output = loaded.policy_model.generate(
+            **encoded,
+            max_new_tokens=max_generation_tokens,
+            do_sample=False,
+            pad_token_id=loaded.tokenizer.pad_token_id,
+            eos_token_id=loaded.tokenizer.eos_token_id,
+        )
+    generated = output[0][encoded["input_ids"].shape[1] :]
+    return str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
+
+
+def score_generation(prompt: str, expected: str, generated: str) -> dict[str, Any]:
+    expected_norm = normalize_text(expected)
+    generated_norm = normalize_text(generated)
+    json_expected = parse_json_object(expected)
+    json_generated = parse_json_object(generated)
+    tool_schema_expected = expected_tool_schema(json_expected)
+    tool_schema_generated = generated_tool_schema(json_generated)
+    return {
+        "exact_match": generated_norm == expected_norm,
+        "token_f1": token_f1(expected_norm, generated_norm),
+        "json_expected": json_expected is not None,
+        "json_valid": (json_generated is not None) if json_expected is not None else True,
+        "tool_schema_expected": tool_schema_expected,
+        "tool_schema_valid": (
+            tool_schema_generated if tool_schema_expected else True
+        ),
+        "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
+    }
+
+
+def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, float]:
+    if not generations:
+        return {
+            "exact_match_rate": 0.0,
+            "mean_token_f1": 0.0,
+            "json_expected_count": 0.0,
+            "json_valid_rate": 0.0,
+            "tool_schema_expected_count": 0.0,
+            "tool_schema_valid_rate": 0.0,
+            "mean_prompt_echo_overlap": 0.0,
+        }
+    scores = [dict(generation.get("score") or {}) for generation in generations]
+    json_scores = [score for score in scores if score.get("json_expected")]
+    tool_scores = [score for score in scores if score.get("tool_schema_expected")]
+    return {
+        "exact_match_rate": mean_bool(scores, "exact_match"),
+        "mean_token_f1": mean_float(scores, "token_f1"),
+        "json_expected_count": float(len(json_scores)),
+        "json_valid_rate": mean_bool(json_scores, "json_valid"),
+        "tool_schema_expected_count": float(len(tool_scores)),
+        "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
+        "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
+    }
+
+
+def normalize_text(value: str) -> str:
+    return " ".join(str(value).strip().split())
+
+
+def parse_json_object(value: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def expected_tool_schema(payload: dict[str, Any] | None) -> bool:
+    return isinstance(payload, dict) and isinstance(payload.get("tool"), str)
+
+
+def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
+    if payload is None:
+        return False
+    if not isinstance(payload.get("tool"), str):
+        return False
+    arguments = payload.get("arguments")
+    return isinstance(arguments, dict)
+
+
+def token_f1(expected: str, generated: str) -> float:
+    expected_tokens = expected.split()
+    generated_tokens = generated.split()
+    if not expected_tokens and not generated_tokens:
+        return 1.0
+    if not expected_tokens or not generated_tokens:
+        return 0.0
+    expected_counts = token_counts(expected_tokens)
+    generated_counts = token_counts(generated_tokens)
+    overlap = sum(
+        min(expected_counts[token], generated_counts.get(token, 0))
+        for token in expected_counts
+    )
+    if overlap == 0:
+        return 0.0
+    precision = overlap / len(generated_tokens)
+    recall = overlap / len(expected_tokens)
+    return (2.0 * precision * recall) / (precision + recall)
+
+
+def token_counts(tokens: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for token in tokens:
+        counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def prompt_echo_overlap(prompt: str, generated: str) -> float:
+    generated_tokens = generated.split()
+    if not generated_tokens:
+        return 0.0
+    prompt_tokens = set(prompt.split())
+    if not prompt_tokens:
+        return 0.0
+    echoed = sum(1 for token in generated_tokens if token in prompt_tokens)
+    return echoed / len(generated_tokens)
+
+
+def mean_bool(scores: list[dict[str, Any]], key: str) -> float:
+    if not scores:
+        return 0.0
+    return sum(1.0 for score in scores if bool(score.get(key))) / len(scores)
+
+
+def mean_float(scores: list[dict[str, Any]], key: str) -> float:
+    if not scores:
+        return 0.0
+    return sum(float(score.get(key) or 0.0) for score in scores) / len(scores)
+
+
 def response_logprob(
     runtime: TrainerWorkerRuntime,
     loaded: Any,
@@ -700,16 +976,23 @@ def elapsed_ms(started_at: float) -> float:
 def render_summary(result: dict[str, Any]) -> str:
     delta = result["delta"]
     timings = result["timings_ms"]
+    generation_baseline = result["generation_baseline"]["generation_metrics"]
+    generation_trained = result["generation_trained"]["generation_metrics"]
     return "\n".join(
         [
             "ZipML HF RLM RL benchmark",
             f"model: {result['model_id']}",
             f"updates: {result['updates']}",
-            f"tasks train/eval: {result['train_tasks']} / {result['eval_tasks']}",
+            f"tasks train/eval/update: {result['train_tasks']} / {result['eval_tasks']} / {result['tasks_per_update']}",
             f"preference accuracy: {result['baseline']['preference_accuracy']:.2%} -> {result['trained']['preference_accuracy']:.2%}",
             f"mean margin: {result['baseline']['mean_margin']:.4f} -> {result['trained']['mean_margin']:.4f}",
             f"mean margin increased by: {delta['mean_margin_increase']:.4f}",
             f"target logprob increased by: {delta['target_logprob_increase']:.4f}",
+            f"generation exact match: {generation_baseline['exact_match_rate']:.2%} -> {generation_trained['exact_match_rate']:.2%}",
+            f"generation token F1: {generation_baseline['mean_token_f1']:.2%} -> {generation_trained['mean_token_f1']:.2%}",
+            f"generation JSON valid: {generation_baseline['json_valid_rate']:.2%} -> {generation_trained['json_valid_rate']:.2%}",
+            f"generation tool schema valid: {generation_baseline['tool_schema_valid_rate']:.2%} -> {generation_trained['tool_schema_valid_rate']:.2%}",
+            f"generation token F1 increased by: {delta['generation_token_f1_increase_pct']:.2f}%",
             f"wall clock: {timings['total']:.2f} ms",
             f"run_update mean/p95: {timings['mean_run_update']:.2f} / {timings['p95_run_update']:.2f} ms",
         ]

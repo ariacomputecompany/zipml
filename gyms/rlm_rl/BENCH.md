@@ -10,8 +10,49 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 - `mean_margin`: mean target logprob minus best distractor logprob.
 - `target_logprob_mean`: mean logprob of verifier-approved completions.
 - `run_update_ms`: learner update latency through the production request path.
+- `generation_*`: direct greedy-generation metrics on held-out prompts, used to verify that preference optimization produces tangible output movement.
 
 ## Runs
+
+### 2026-07-22 - HF Qwen Full-Campaign Harness Smoke
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-full-campaign-smoke \
+  --max-train-samples 4 \
+  --max-eval-samples 4 \
+  --updates 2 \
+  --tasks-per-update 2 \
+  --choices-per-prompt 2 \
+  --checkpoint-every-steps 1 \
+  --eval-every-steps 1 \
+  --max-generation-eval-samples 2 \
+  --max-generation-tokens 32 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+- Warm-started from hard-v4 SFT step `15000` and completed scheduled RL updates, periodic evals, checkpointing, policy publication, and greedy-generation scoring.
+- Preference accuracy stayed `50.00%`.
+- Mean reward margin increased from `64.1991` to `64.6858`, a `+0.4867` absolute gain.
+- Target completion logprob increased by `+0.1919`.
+- Wall clock was `20.17s`.
+- Mean `run_rl_update` latency was `845.08ms`; p95 was `957.26ms`.
+
+Interpretation: the full-campaign runner is now ready for long RL continuation runs. It validates tangible generation scoring in the same path as verifier-preference training instead of relying only on tiny smoke metrics.
 
 ### 2026-07-22 - Small Smoke
 
