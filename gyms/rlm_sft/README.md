@@ -103,9 +103,12 @@ Generation scoring:
 
 - exact generated response match rate
 - mean generated token F1 against the held-out response
+- strict JSON boundary rate for JSON-shaped tool-call prompts
 - JSON validity for JSON-shaped tool-call prompts
 - tool-schema validity for strict tool-call prompts
 - prompt-echo overlap to catch long-context source-fragment drift
+
+Tool-call generation uses the production constrained surface by seeding JSON tool responses with `{"`; non-tool generation remains unconstrained.
 
 Outputs:
 
