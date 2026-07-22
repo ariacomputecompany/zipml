@@ -121,7 +121,7 @@ impl TrainerWorkerControlPlane {
 
 #[derive(Debug, Clone)]
 pub struct PytorchSftTrainerBackend {
-    assets: NativeTrainerAssets,
+    assets: PytorchTrainerAssets,
     config: NativeTrainerConfig,
     control_plane: TrainerWorkerControlPlane,
 }
@@ -189,6 +189,60 @@ pub struct NativeTrainerAssets {
     pub adapter: Option<NativeAdapterAsset>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum PytorchTrainerAssets {
+    Native(NativeTrainerAssets),
+    HfCausalLm(HfCausalLmTrainerAssets),
+}
+
+impl From<NativeTrainerAssets> for PytorchTrainerAssets {
+    fn from(value: NativeTrainerAssets) -> Self {
+        Self::Native(value)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HfCausalLmTrainerAssets {
+    pub hf_model: HfCausalLmModelAsset,
+    pub adapter: HfLoraAdapterAsset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HfCausalLmModelAsset {
+    pub model_family: HfCausalLmModelFamily,
+    pub model_version_id: String,
+    pub pretrained_model_name_or_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokenizer_revision: Option<String>,
+    pub parameter_count: u64,
+    pub max_sequence_length: u32,
+    pub local_files_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HfCausalLmModelFamily {
+    HfCausalLm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HfLoraAdapterAsset {
+    pub adapter_version_id: String,
+    pub adapter_kind: HfAdapterKind,
+    pub rank: u32,
+    pub alpha: f32,
+    pub target_modules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HfAdapterKind {
+    Lora,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NativePrecisionRecipe {
@@ -203,6 +257,118 @@ pub struct NativeTrainerConfig {
     pub warmup_steps: u32,
     pub precision: NativePrecisionRecipe,
     pub artifact_root: PathBuf,
+}
+
+impl PytorchTrainerAssets {
+    fn validate_for_config(&self, config: &NativeTrainerConfig) -> Result<(), SftRuntimeError> {
+        validate_trainer_config(config)?;
+        match self {
+            Self::Native(assets) => {
+                NativeSftTrainerBackend::new(assets.clone(), config.clone())?;
+            }
+            Self::HfCausalLm(assets) => {
+                assets.validate()?;
+                fs::create_dir_all(&config.artifact_root).map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_start_request(&self, request: &BackendStartRequest) -> Result<(), SftRuntimeError> {
+        match self {
+            Self::Native(assets) => validate_native_start_assets(assets, request),
+            Self::HfCausalLm(assets) => assets.validate_start_request(request),
+        }
+    }
+}
+
+impl HfCausalLmTrainerAssets {
+    fn validate(&self) -> Result<(), SftRuntimeError> {
+        self.hf_model.validate()?;
+        self.adapter.validate()?;
+        Ok(())
+    }
+
+    fn validate_start_request(&self, request: &BackendStartRequest) -> Result<(), SftRuntimeError> {
+        if request.identity.update_mode != LearnerUpdateMode::Adapter {
+            return Err(SftRuntimeError::Backend(
+                "HF causal-LM PyTorch SFT requires adapter update mode".to_string(),
+            ));
+        }
+        if request.identity.job.model_version_id != self.hf_model.model_version_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "HF model asset {} does not match job model {}",
+                self.hf_model.model_version_id, request.identity.job.model_version_id
+            )));
+        }
+        let adapter_id = request
+            .identity
+            .job
+            .adapter_version_id
+            .as_ref()
+            .ok_or_else(|| {
+                SftRuntimeError::Backend("adapter job missing adapter id".to_string())
+            })?;
+        if adapter_id != &self.adapter.adapter_version_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "HF adapter asset {} does not match job adapter {}",
+                self.adapter.adapter_version_id, adapter_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl HfCausalLmModelAsset {
+    fn validate(&self) -> Result<(), SftRuntimeError> {
+        require_non_empty(
+            "pretrained_model_name_or_path",
+            &self.pretrained_model_name_or_path,
+        )?;
+        require_non_empty("model_version_id", &self.model_version_id)?;
+        if let Some(revision) = &self.revision {
+            require_non_empty("revision", revision)?;
+        }
+        if let Some(tokenizer_revision) = &self.tokenizer_revision {
+            require_non_empty("tokenizer_revision", tokenizer_revision)?;
+        }
+        if self.parameter_count == 0 {
+            return Err(SftRuntimeError::Backend(
+                "HF model parameter_count must be positive".to_string(),
+            ));
+        }
+        if self.max_sequence_length < 2 {
+            return Err(SftRuntimeError::Backend(
+                "HF model max_sequence_length must be at least two tokens".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HfLoraAdapterAsset {
+    fn validate(&self) -> Result<(), SftRuntimeError> {
+        require_non_empty("adapter_version_id", &self.adapter_version_id)?;
+        if self.rank == 0 {
+            return Err(SftRuntimeError::Backend(
+                "LoRA adapter rank must be positive".to_string(),
+            ));
+        }
+        if self.alpha <= 0.0 {
+            return Err(SftRuntimeError::Backend(
+                "LoRA adapter alpha must be positive".to_string(),
+            ));
+        }
+        if self.target_modules.is_empty() {
+            return Err(SftRuntimeError::Backend(
+                "LoRA adapter target_modules cannot be empty".to_string(),
+            ));
+        }
+        for target in &self.target_modules {
+            require_non_empty("LoRA adapter target module", target)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -754,7 +920,15 @@ impl PytorchSftTrainerBackend {
         config: NativeTrainerConfig,
         control_plane: TrainerWorkerControlPlane,
     ) -> Result<Self, SftRuntimeError> {
-        NativeSftTrainerBackend::new(assets.clone(), config.clone())?;
+        Self::new_with_assets(assets.into(), config, control_plane)
+    }
+
+    pub fn new_with_assets(
+        assets: PytorchTrainerAssets,
+        config: NativeTrainerConfig,
+        control_plane: TrainerWorkerControlPlane,
+    ) -> Result<Self, SftRuntimeError> {
+        assets.validate_for_config(&config)?;
         fs::create_dir_all(&control_plane.requests_dir).map_err(io_error)?;
         fs::create_dir_all(&control_plane.responses_dir).map_err(io_error)?;
         Ok(Self {
@@ -769,6 +943,13 @@ impl PytorchSftTrainerBackend {
         config: NativeTrainerConfig,
     ) -> Result<Self, SftRuntimeError> {
         Self::new(assets, config, TrainerWorkerControlPlane::from_env()?)
+    }
+
+    pub fn from_env_with_assets(
+        assets: PytorchTrainerAssets,
+        config: NativeTrainerConfig,
+    ) -> Result<Self, SftRuntimeError> {
+        Self::new_with_assets(assets, config, TrainerWorkerControlPlane::from_env()?)
     }
 
     fn rpc<T: Serialize, R: for<'de> Deserialize<'de>>(
@@ -869,6 +1050,26 @@ pub fn select_trainer_backend(
     }
 }
 
+pub fn select_pytorch_trainer_backend(
+    job: &TrainingJob,
+    assets: PytorchTrainerAssets,
+    config: NativeTrainerConfig,
+    control_plane: Option<TrainerWorkerControlPlane>,
+) -> Result<PytorchSftTrainerBackend, SftRuntimeError> {
+    if job.trainer_backend != ExternalTrainerBackend::PytorchWorker {
+        return Err(SftRuntimeError::Backend(format!(
+            "pytorch trainer selection requires PytorchWorker backend, got {:?}",
+            job.trainer_backend
+        )));
+    }
+    match control_plane {
+        Some(control_plane) => {
+            PytorchSftTrainerBackend::new_with_assets(assets, config, control_plane)
+        }
+        None => PytorchSftTrainerBackend::from_env_with_assets(assets, config),
+    }
+}
+
 impl LocalTrainerBackend for SelectedSftTrainerBackend {
     fn backend_name(&self) -> &'static str {
         match self {
@@ -957,6 +1158,7 @@ impl LocalTrainerBackend for PytorchSftTrainerBackend {
         &mut self,
         request: &BackendStartRequest,
     ) -> Result<BackendSession, SftRuntimeError> {
+        self.assets.validate_start_request(request)?;
         self.rpc(
             TrainerWorkerRpcMethod::StartSession,
             None,
@@ -1094,6 +1296,60 @@ fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn validate_trainer_config(config: &NativeTrainerConfig) -> Result<(), SftRuntimeError> {
+    if config.learning_rate <= 0.0 {
+        return Err(SftRuntimeError::Backend(
+            "learning rate must be positive".to_string(),
+        ));
+    }
+    if config.max_grad_norm <= 0.0 {
+        return Err(SftRuntimeError::Backend(
+            "max_grad_norm must be positive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_native_start_assets(
+    assets: &NativeTrainerAssets,
+    request: &BackendStartRequest,
+) -> Result<(), SftRuntimeError> {
+    if request.identity.job.model_version_id != assets.model.model_version_id {
+        return Err(SftRuntimeError::Backend(format!(
+            "model asset {} does not match job model {}",
+            assets.model.model_version_id, request.identity.job.model_version_id
+        )));
+    }
+    if request.identity.update_mode == LearnerUpdateMode::Adapter {
+        let adapter_id = request
+            .identity
+            .job
+            .adapter_version_id
+            .as_ref()
+            .ok_or_else(|| {
+                SftRuntimeError::Backend("adapter job missing adapter id".to_string())
+            })?;
+        let configured = assets
+            .adapter
+            .as_ref()
+            .ok_or_else(|| SftRuntimeError::Backend("adapter asset not configured".to_string()))?;
+        if &configured.adapter_version_id != adapter_id {
+            return Err(SftRuntimeError::Backend(format!(
+                "adapter asset {} does not match job adapter {}",
+                configured.adapter_version_id, adapter_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_non_empty(field: &str, value: &str) -> Result<(), SftRuntimeError> {
+    if value.trim().is_empty() {
+        return Err(SftRuntimeError::Backend(format!("{field} cannot be empty")));
+    }
+    Ok(())
+}
+
 impl LocalTrainerBackend for NativeSftTrainerBackend {
     fn backend_name(&self) -> &'static str {
         "native_sft"
@@ -1103,31 +1359,7 @@ impl LocalTrainerBackend for NativeSftTrainerBackend {
         &mut self,
         request: &BackendStartRequest,
     ) -> Result<BackendSession, SftRuntimeError> {
-        if request.identity.job.model_version_id != self.assets.model.model_version_id {
-            return Err(SftRuntimeError::Backend(format!(
-                "model asset {} does not match job model {}",
-                self.assets.model.model_version_id, request.identity.job.model_version_id
-            )));
-        }
-        if request.identity.update_mode == LearnerUpdateMode::Adapter {
-            let adapter_id = request
-                .identity
-                .job
-                .adapter_version_id
-                .as_ref()
-                .ok_or_else(|| {
-                    SftRuntimeError::Backend("adapter job missing adapter id".to_string())
-                })?;
-            let configured = self.assets.adapter.as_ref().ok_or_else(|| {
-                SftRuntimeError::Backend("adapter asset not configured".to_string())
-            })?;
-            if &configured.adapter_version_id != adapter_id {
-                return Err(SftRuntimeError::Backend(format!(
-                    "adapter asset {} does not match job adapter {}",
-                    configured.adapter_version_id, adapter_id
-                )));
-            }
-        }
+        validate_native_start_assets(&self.assets, request)?;
 
         let session = BackendSession {
             session_id: format!("{}:{}", request.identity.job.job_id, self.backend_name()),

@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use sft::{
     select_trainer_backend, BackendSession, BackendStartRequest, CheckpointCadence,
-    DatasetShardAssignment, ExportPolicy, LocalTrainerBackend, NativeAdapterAsset,
-    NativeModelAsset, NativePrecisionRecipe, NativeSftTrainerBackend, NativeTrainerAssets,
-    NativeTrainerConfig, NativeTrainingSample, PytorchSftTrainerBackend, SftLearnerRuntime,
-    SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer, TrainerWorkerControlPlane,
+    DatasetShardAssignment, ExportPolicy, HfAdapterKind, HfCausalLmModelAsset,
+    HfCausalLmModelFamily, HfCausalLmTrainerAssets, HfLoraAdapterAsset, LocalTrainerBackend,
+    NativeAdapterAsset, NativeModelAsset, NativePrecisionRecipe, NativeSftTrainerBackend,
+    NativeTrainerAssets, NativeTrainerConfig, NativeTrainingSample, PytorchSftTrainerBackend,
+    PytorchTrainerAssets, SftLearnerRuntime, SftRuntimeConfig, SftRuntimeSecurity, SimpleTokenizer,
+    TrainerWorkerControlPlane,
 };
 use shared::{
     AdapterVersion, ArtifactAccessPolicyRecord, ArtifactShard, BackendContractDescriptor,
@@ -390,6 +392,149 @@ fn pytorch_backend_client_emits_sft_worker_contract() {
 }
 
 #[test]
+fn pytorch_backend_client_emits_hf_causal_lm_worker_contract() {
+    let workspace = tempdir().expect("tempdir");
+    let requests_dir = workspace.path().join("hf-requests");
+    let responses_dir = workspace.path().join("hf-responses");
+    fs::create_dir_all(&requests_dir).expect("requests dir");
+    fs::create_dir_all(&responses_dir).expect("responses dir");
+
+    let backend = PytorchSftTrainerBackend::new_with_assets(
+        hf_causal_lm_assets(),
+        trainer_config(workspace.path()),
+        TrainerWorkerControlPlane::new(
+            requests_dir.clone(),
+            responses_dir.clone(),
+            Duration::from_secs(2),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            "runtime-gen-hf-test",
+        ),
+    )
+    .expect("pytorch hf backend");
+    let (job, assignment, _) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
+    let request = BackendStartRequest {
+        identity: sft::RuntimeIdentity {
+            job,
+            assignment: assignment.clone(),
+            update_mode: sft::LearnerUpdateMode::Adapter,
+        },
+        assignment,
+        samples_per_window: 2,
+    };
+
+    let responder_requests_dir = requests_dir.clone();
+    let responder_responses_dir = responses_dir.clone();
+    let responder = thread::spawn(move || {
+        let request_path = loop {
+            let mut entries = fs::read_dir(&responder_requests_dir)
+                .expect("read request dir")
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            if let Some(entry) = entries.into_iter().next() {
+                break entry.path();
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let request: TrainerWorkerRpcRequest =
+            serde_json::from_str(&fs::read_to_string(&request_path).expect("request body"))
+                .expect("request json");
+        assert_eq!(request.method, shared::TrainerWorkerRpcMethod::StartSession);
+        assert_eq!(request.runtime_generation, "runtime-gen-hf-test");
+        assert_eq!(request.payload["trainer_kind"], "sft");
+        assert_eq!(
+            request.payload["assets"]["hf_model"]["model_family"],
+            "hf_causal_lm"
+        );
+        assert_eq!(
+            request.payload["assets"]["hf_model"]["pretrained_model_name_or_path"],
+            "/models/qwen"
+        );
+        assert_eq!(
+            request.payload["assets"]["hf_model"]["local_files_only"],
+            true
+        );
+        assert_eq!(request.payload["assets"]["adapter"]["adapter_kind"], "lora");
+        assert_eq!(
+            request.payload["assets"]["adapter"]["target_modules"][0],
+            "q_proj"
+        );
+        assert_eq!(
+            request.payload["assets"]["adapter"]["target_modules"][2],
+            "o_proj"
+        );
+
+        let response = TrainerWorkerRpcResponse {
+            request_id: request.request_id.clone(),
+            protocol: request.protocol,
+            runtime_generation: request.runtime_generation.clone(),
+            worker_version: "0.1.0".to_string(),
+            success: true,
+            payload: Some(
+                serde_json::to_value(BackendSession {
+                    session_id: "job-1:pytorch_sft".to_string(),
+                    backend_name: "pytorch_sft".to_string(),
+                    update_mode: sft::LearnerUpdateMode::Adapter,
+                })
+                .expect("session payload"),
+            ),
+            error: None,
+        };
+        fs::write(
+            responder_responses_dir.join(format!("{}.json", request.request_id)),
+            serde_json::to_vec_pretty(&response).expect("response bytes"),
+        )
+        .expect("write response");
+    });
+
+    let mut backend = backend;
+    let session = backend.start_session(&request).expect("start session");
+    assert_eq!(session.backend_name, "pytorch_sft");
+    responder.join().expect("responder");
+}
+
+#[test]
+fn pytorch_backend_rejects_hf_causal_lm_full_weight_mode_before_rpc() {
+    let workspace = tempdir().expect("tempdir");
+    let requests_dir = workspace.path().join("hf-invalid-requests");
+    let responses_dir = workspace.path().join("hf-invalid-responses");
+    let mut backend = PytorchSftTrainerBackend::new_with_assets(
+        hf_causal_lm_assets(),
+        trainer_config(workspace.path()),
+        TrainerWorkerControlPlane::new(
+            requests_dir.clone(),
+            responses_dir,
+            Duration::from_millis(100),
+            TrainerWorkerProtocol::ZipmlTrainerWorkerV1,
+            "runtime-gen-hf-invalid-test",
+        ),
+    )
+    .expect("pytorch hf backend");
+    let (mut job, assignment, _) = runtime_identity(WorkloadKind::Sft, Some(1), Some(2));
+    job.adapter_version_id = None;
+    let request = BackendStartRequest {
+        identity: sft::RuntimeIdentity {
+            job,
+            assignment: assignment.clone(),
+            update_mode: sft::LearnerUpdateMode::FullWeight,
+        },
+        assignment,
+        samples_per_window: 2,
+    };
+
+    let error = backend
+        .start_session(&request)
+        .expect_err("HF causal LM must reject full-weight SFT");
+    assert!(error
+        .to_string()
+        .contains("HF causal-LM PyTorch SFT requires adapter update mode"));
+    assert!(fs::read_dir(&requests_dir)
+        .expect("requests dir after failed start")
+        .next()
+        .is_none());
+}
+
+#[test]
 fn select_trainer_backend_uses_job_backend_kind() {
     let workspace = tempdir().expect("tempdir");
     let (native_job, _, _) = runtime_identity(WorkloadKind::AdapterSft, Some(1), Some(2));
@@ -582,6 +727,32 @@ fn trainer_assets() -> NativeTrainerAssets {
             alpha: 8.0,
         }),
     }
+}
+
+fn hf_causal_lm_assets() -> PytorchTrainerAssets {
+    PytorchTrainerAssets::HfCausalLm(HfCausalLmTrainerAssets {
+        hf_model: HfCausalLmModelAsset {
+            model_family: HfCausalLmModelFamily::HfCausalLm,
+            model_version_id: "model-v1".to_string(),
+            pretrained_model_name_or_path: "/models/qwen".to_string(),
+            revision: Some("model-rev-1".to_string()),
+            tokenizer_revision: Some("tok-r1".to_string()),
+            parameter_count: 1_000_000_000,
+            max_sequence_length: 2048,
+            local_files_only: true,
+        },
+        adapter: HfLoraAdapterAsset {
+            adapter_version_id: "adapter-v1".to_string(),
+            adapter_kind: HfAdapterKind::Lora,
+            rank: 16,
+            alpha: 32.0,
+            target_modules: vec![
+                "q_proj".to_string(),
+                "v_proj".to_string(),
+                "o_proj".to_string(),
+            ],
+        },
+    })
 }
 
 fn trainer_config(root: &Path) -> NativeTrainerConfig {
