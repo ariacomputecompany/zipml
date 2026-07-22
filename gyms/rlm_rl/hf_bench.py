@@ -737,6 +737,11 @@ def build_tasks(
     responses = [sample["response"] for sample in samples]
     for index, sample in enumerate(samples):
         choices = [sample["response"]]
+        for contrast in tool_contrast_distractors(sample["response"]):
+            if len(choices) >= choices_per_prompt:
+                break
+            if contrast not in choices:
+                choices.append(contrast)
         for offset in range(1, len(responses) + 1):
             if len(choices) >= choices_per_prompt:
                 break
@@ -760,6 +765,104 @@ def build_tasks(
     if not tasks:
         raise ValueError("no HF RL tasks fit max_sequence_length")
     return tasks
+
+
+def tool_contrast_distractors(response: str) -> list[str]:
+    payload = parse_json_object(response)
+    if not expected_tool_schema(payload):
+        return []
+    assert payload is not None
+    tool = str(payload["tool"])
+    arguments = payload.get("arguments")
+    if not isinstance(arguments, dict):
+        return []
+
+    match tool:
+        case "read_file":
+            path = str(arguments.get("path") or "/rlm/repos/project/src/main.rs")
+            repo = repo_name_from_rlm_path(path)
+            return [
+                tool_response("repo_index", {"repo": repo}),
+                tool_response("bash", {"command": f"ls /rlm/repos/{repo}"}),
+            ]
+        case "repo_index":
+            repo = str(arguments.get("repo") or "project")
+            return [
+                tool_response("read_file", {"path": f"/rlm/repos/{repo}/src/main.rs"}),
+                tool_response("bash", {"command": f"find /rlm/repos/{repo} -maxdepth 2 -type f"}),
+            ]
+        case "bash":
+            command = str(arguments.get("command") or "true")
+            return [
+                tool_response("run_tests", {"command": command}),
+                tool_response("scratchpad", {"note": f"inspect command before running: {command}"}),
+            ]
+        case "run_tests":
+            command = str(arguments.get("command") or "cargo test")
+            return [
+                tool_response("bash", {"command": command}),
+                tool_response("scratchpad", {"note": f"test command considered: {command}"}),
+            ]
+        case "write_code":
+            path = str(arguments.get("path") or "/rlm/workspace/src/lib.rs")
+            content = str(arguments.get("content") or "pub fn verified() -> bool { true }")
+            return [
+                tool_response("scratchpad", {"note": content}),
+                tool_response("read_file", {"path": path}),
+            ]
+        case "scratchpad":
+            note = str(arguments.get("note") or "verify before patching")
+            return [
+                tool_response(
+                    "write_code",
+                    {"path": "/rlm/workspace/src/notes.rs", "content": note},
+                ),
+                tool_response("memory_save", {"fact": note}),
+            ]
+        case "aegis_search":
+            query = str(arguments.get("query") or "production debugging")
+            return [
+                tool_response("memory_save", {"fact": query}),
+                tool_response("scratchpad", {"note": query}),
+            ]
+        case "memory_save":
+            fact = str(arguments.get("fact") or "verify before rollout")
+            return [
+                tool_response("aegis_search", {"query": fact}),
+                tool_response("scratchpad", {"note": fact}),
+            ]
+        case "deploy_plan":
+            service = str(arguments.get("service") or "service")
+            return [
+                tool_response("bash", {"command": f"systemctl status {service}"}),
+                tool_response("approval_pause", {"risk": "deployment risk", "reason": service}),
+            ]
+        case "approval_pause":
+            reason = str(arguments.get("reason") or "requires approval")
+            return [
+                tool_response("scratchpad", {"note": reason}),
+                tool_response(
+                    "deploy_plan",
+                    {
+                        "service": "unsafe-service",
+                        "steps": ["apply"],
+                        "rollback": ["restore_previous"],
+                    },
+                ),
+            ]
+        case _:
+            return []
+
+
+def tool_response(tool: str, arguments: dict[str, Any]) -> str:
+    return json.dumps({"arguments": arguments, "tool": tool}, sort_keys=True)
+
+
+def repo_name_from_rlm_path(path: str) -> str:
+    parts = [part for part in path.split("/") if part]
+    if len(parts) >= 3 and parts[0] == "rlm" and parts[1] == "repos":
+        return parts[2]
+    return "project"
 
 
 def schedule_tasks(
