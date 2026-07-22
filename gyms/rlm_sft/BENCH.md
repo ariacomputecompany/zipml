@@ -263,6 +263,120 @@ Hard-v3 5k qualitative readout:
   weighting. The next 20k+ run should use a corrected hard-v4 curriculum with
   heavier strict JSON weighting and explicit output-boundary instructions.
 
+Hard-v4 20k production/long-context command:
+
+```bash
+python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-hard-v4 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-hard-v4/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v4/eval.jsonl --work-dir gyms/rlm_sft/run-hf-hard-v4-20k --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 749 --max-eval-samples 32 --max-optimizer-steps 20000 --eval-every-steps 1000 --progress-every-steps 250 --checkpoint-every-steps 1000 --export-every-steps 1000 --micro-batch-size 1 --max-sequence-length 384 --max-generation-tokens 96 --generation-prompt-tokens 384 --learning-rate 2e-4 --format json
+```
+
+Hard-v4 curriculum additions:
+
+| Area | Count |
+| --- | ---: |
+| Strict tool train samples | 10 |
+| Strict tool train repeats | 32 |
+| Hard train samples | 10 |
+| Hard eval samples | 10 |
+| Production train samples | 8 |
+| Production eval samples | 5 |
+| Total train samples | 749 |
+| Total eval samples | 152 |
+| Tool-call samples | 1484 |
+| Strict tool validation errors | 0 |
+
+Hard-v4 20k final-step results:
+
+| Metric | Baseline | Step 20000 | Delta |
+| --- | ---: | ---: | ---: |
+| Held-out mean loss | 6.3764 | 3.9834 | decreased by 37.53% |
+| Held-out perplexity | 587.78 | 53.70 | decreased by 90.86% |
+| Held-out target-token accuracy | 21.85% | 64.07% | increased by 42.22 percentage points |
+| Held-out exact generated response match | 0.00% | 53.13% | increased by 53.13 percentage points |
+| Held-out generated token F1 | 0.36% | 57.70% | increased by 57.34 percentage points |
+| JSON tool-call validity | 0.00% | 0.00% | unchanged |
+| Tool-schema validity | 0.00% | 0.00% | unchanged |
+| Prompt-echo overlap | 25.48% | 7.43% | decreased by 70.84% |
+| Total wall-clock | n/a | 9991985.75 ms | measured |
+| Mean micro-batch | n/a | 53.83 ms | measured |
+| Mean optimizer step | n/a | 406.83 ms | measured |
+
+Hard-v4 20k evaluation curve:
+
+| Step | Mean Loss | Perplexity | Target-Token Accuracy | Exact Match | Token F1 | JSON Valid | Tool Valid | Prompt Echo |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 6.3764 | 587.78 | 21.85% | 0.00% | 0.36% | 0.00% | 0.00% | 25.48% |
+| 1000 | 4.3343 | 76.27 | 57.62% | 25.00% | 35.67% | 50.00% | 50.00% | 9.50% |
+| 2000 | 3.2780 | 26.52 | 60.76% | 46.88% | 54.65% | 0.00% | 0.00% | 7.10% |
+| 3000 | 3.4654 | 31.99 | 63.41% | 53.13% | 58.37% | 50.00% | 0.00% | 7.89% |
+| 4000 | 3.3383 | 28.17 | 61.26% | 28.13% | 49.07% | 0.00% | 0.00% | 7.10% |
+| 5000 | 3.5379 | 34.40 | 63.25% | 53.13% | 54.34% | 0.00% | 0.00% | 8.75% |
+| 6000 | 3.5047 | 33.27 | 60.60% | 53.13% | 55.12% | 0.00% | 0.00% | 6.15% |
+| 7000 | 3.7261 | 41.52 | 62.75% | 40.63% | 55.34% | 0.00% | 0.00% | 8.61% |
+| 8000 | 4.1361 | 62.56 | 64.57% | 53.13% | 55.41% | 0.00% | 0.00% | 10.05% |
+| 9000 | 3.4751 | 32.30 | 65.40% | 53.13% | 56.53% | 0.00% | 0.00% | 7.40% |
+| 10000 | 3.5424 | 34.55 | 63.74% | 53.13% | 58.78% | 0.00% | 0.00% | 6.46% |
+| 11000 | 3.9578 | 52.34 | 63.08% | 53.13% | 54.07% | 0.00% | 0.00% | 6.77% |
+| 12000 | 3.5997 | 36.59 | 64.57% | 53.13% | 55.03% | 0.00% | 0.00% | 7.62% |
+| 13000 | 4.2626 | 70.99 | 63.41% | 53.13% | 54.56% | 0.00% | 0.00% | 6.41% |
+| 14000 | 4.3233 | 75.44 | 63.25% | 50.00% | 57.06% | 0.00% | 0.00% | 8.53% |
+| 15000 | 4.2042 | 66.97 | 63.25% | 53.13% | 57.62% | 100.00% | 100.00% | 6.15% |
+| 16000 | 3.9377 | 51.30 | 62.09% | 28.13% | 54.73% | 50.00% | 50.00% | 7.28% |
+| 17000 | 3.8069 | 45.01 | 65.23% | 46.88% | 57.24% | 50.00% | 50.00% | 7.10% |
+| 18000 | 4.1144 | 61.21 | 64.40% | 53.13% | 57.23% | 0.00% | 0.00% | 8.85% |
+| 19000 | 4.0700 | 58.56 | 63.58% | 53.13% | 55.72% | 50.00% | 50.00% | 7.48% |
+| 20000 | 3.9834 | 53.70 | 64.07% | 53.13% | 57.70% | 0.00% | 0.00% | 7.43% |
+
+Hard-v4 20k frozen artifacts:
+
+| Step | Artifact |
+| ---: | --- |
+| 1000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-001000` |
+| 2000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-002000` |
+| 3000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-003000` |
+| 4000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-004000` |
+| 5000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-005000` |
+| 6000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-006000` |
+| 7000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-007000` |
+| 8000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-008000` |
+| 9000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-009000` |
+| 10000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-010000` |
+| 11000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-011000` |
+| 12000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-012000` |
+| 13000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-013000` |
+| 14000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-014000` |
+| 15000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-015000` |
+| 16000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-016000` |
+| 17000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-017000` |
+| 18000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-018000` |
+| 19000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-019000` |
+| 20000 | `gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/exports/hf-adapter-export-step-020000` |
+
+Hard-v4 20k checkpoint selection:
+
+| Selector | Step | Reason |
+| --- | ---: | --- |
+| Best broad behavior | 10000 | Highest generated token F1 at 58.78% with 53.13% exact match and low prompt echo. |
+| Best tool-safe production checkpoint | 15000 | Only checkpoint with 100.00% JSON validity and 100.00% tool-schema validity while preserving 53.13% exact match and 57.62% token F1. |
+| Best target-token accuracy | 9000 | Highest held-out target-token accuracy at 65.40%, but no strict JSON/tool validity. |
+| Final export | 20000 | Useful completed endpoint, but not the recommended freeze because strict JSON/tool validity regressed to 0.00%. |
+
+Hard-v4 20k qualitative readout:
+
+- The hard-v4 curriculum fixed the hard-v3 seam: strict JSON/tool syntax is now
+  reachable, with 50.00% tool-schema validity at step 1000 and 100.00% at step
+  15000.
+- The effect is non-monotonic. More optimizer steps do not simply improve every
+  generation metric, so production model selection must score exported
+  checkpoints across exact match, token F1, strict tool validity, echo drift,
+  and token accuracy.
+- Step 15000 is the recommended production freeze for an RLM agent that must
+  emit native tool calls. Step 10000 is the stronger research checkpoint for
+  broad action-chain imitation when tool syntax is externally constrained.
+- Final step 20000 still materially improves the baseline, but it is not the
+  strongest usable checkpoint. This validates the checkpoint/export cadence and
+  shows why final-step-only reporting is insufficient for agentic SFT.
+
 GitHub corpus coverage:
 
 | Area | Count |
