@@ -150,8 +150,16 @@ def main() -> int:
             "eval_tasks": len(eval_tasks),
         },
     )
-    baseline = evaluate(runtime, session_id, eval_tasks)
     generation_eval_samples = eval_samples[: max(args.max_generation_eval_samples, 0)]
+    append_progress(
+        progress_path,
+        {"event": "baseline_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
+    )
+    baseline = evaluate(runtime, session_id, eval_tasks)
+    append_progress(
+        progress_path,
+        {"event": "baseline_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
+    )
     generation_baseline = evaluate_generation(
         runtime,
         session_id,
@@ -159,17 +167,25 @@ def main() -> int:
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
     )
-    progress: list[dict[str, Any]] = [
-        {
-            "event": "baseline",
-            "optimizer_step": 0,
-            "elapsed_ms": elapsed_ms(started_at),
-            "metrics": summarize_eval(baseline),
-            "generation_metrics": generation_baseline["generation_metrics"],
-        }
-    ]
+    baseline_event = {
+        "event": "baseline",
+        "optimizer_step": 0,
+        "elapsed_ms": elapsed_ms(started_at),
+        "metrics": summarize_eval(baseline),
+        "generation_metrics": generation_baseline["generation_metrics"],
+    }
+    progress: list[dict[str, Any]] = [baseline_event]
+    append_progress(progress_path, baseline_event)
     last_checkpoint: dict[str, Any] | None = None
     for update_index in range(1, args.updates + 1):
+        append_progress(
+            progress_path,
+            {
+                "event": "update_begin",
+                "update_index": update_index,
+                "elapsed_ms": elapsed_ms(started_at),
+            },
+        )
         replays = build_replays(
             runtime,
             session_id,
@@ -177,20 +193,39 @@ def main() -> int:
             update_index,
         )
         update = run_update(runtime, session_id, update_index, replays, timings)
+        update_event = {
+            "event": "update",
+            "update_index": update_index,
+            "optimizer_step": int(update["committed_step"]),
+            "elapsed_ms": elapsed_ms(started_at),
+            "run_update_ms": timings["run_updates_ms"][-1],
+        }
+        progress.append(update_event)
+        append_progress(progress_path, update_event)
         should_eval = args.eval_every_steps is not None and (
             update_index % max(args.eval_every_steps, 1) == 0
             or update_index == args.updates
         )
         if should_eval:
-            evaluation = evaluate(runtime, session_id, eval_tasks)
-            progress.append(
+            append_progress(
+                progress_path,
                 {
-                    "event": "eval",
+                    "event": "eval_begin",
+                    "update_index": update_index,
                     "optimizer_step": int(update["committed_step"]),
                     "elapsed_ms": elapsed_ms(started_at),
-                    "metrics": summarize_eval(evaluation),
-                }
+                },
             )
+            evaluation = evaluate(runtime, session_id, eval_tasks)
+            eval_event = {
+                "event": "eval",
+                "update_index": update_index,
+                "optimizer_step": int(update["committed_step"]),
+                "elapsed_ms": elapsed_ms(started_at),
+                "metrics": summarize_eval(evaluation),
+            }
+            progress.append(eval_event)
+            append_progress(progress_path, eval_event)
         if update_index % max(args.checkpoint_every_steps, 1) == 0 or update_index == args.updates:
             last_checkpoint = write_checkpoint(
                 runtime,
@@ -199,7 +234,25 @@ def main() -> int:
                 backend_state_reference=str(update["backend_state_reference"]),
                 timings=timings,
             )
+            append_progress(
+                progress_path,
+                {
+                    "event": "checkpoint",
+                    "update_index": update_index,
+                    "optimizer_step": int(update["committed_step"]),
+                    "elapsed_ms": elapsed_ms(started_at),
+                    "checkpoint_path": last_checkpoint["checkpoint_path"],
+                },
+            )
+    append_progress(
+        progress_path,
+        {"event": "final_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
+    )
     trained = evaluate(runtime, session_id, eval_tasks)
+    append_progress(
+        progress_path,
+        {"event": "final_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
+    )
     generation_trained = evaluate_generation(
         runtime,
         session_id,
@@ -277,8 +330,14 @@ def main() -> int:
         json.dumps(result, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    for row in progress:
-        append_progress(progress_path, row)
+    append_progress(
+        progress_path,
+        {
+            "event": "complete",
+            "elapsed_ms": elapsed_ms(started_at),
+            "latest_path": str(results_dir / "latest.json"),
+        },
+    )
     if args.format == "json":
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
