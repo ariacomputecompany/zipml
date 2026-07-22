@@ -536,6 +536,12 @@ def main() -> int:
     parser.add_argument("--max-files-per-repo", type=int, default=16)
     parser.add_argument("--max-file-bytes", type=int, default=64_000)
     parser.add_argument("--clone", action="store_true")
+    parser.add_argument(
+        "--focus",
+        choices=["full", "file_repo_boundary"],
+        default="full",
+        help="emit either the full mixed corpus or a focused production tool-boundary stage",
+    )
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
 
@@ -594,12 +600,18 @@ def main() -> int:
         {"prompt": sample["prompt"], "response": sample["response"]}
         for sample in [*strict_tools, *intent_contrast_tools, *file_repo_boundary_tools]
     ]
-    train_samples = [
-        *strict_tool_train,
-        *HARD_TRAIN_SAMPLES,
-        *PRODUCTION_TRAIN_SAMPLES,
-        *train_samples,
-    ]
+    if args.focus == "file_repo_boundary":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in file_repo_boundary_tools
+        ]
+    else:
+        train_samples = [
+            *strict_tool_train,
+            *HARD_TRAIN_SAMPLES,
+            *PRODUCTION_TRAIN_SAMPLES,
+            *train_samples,
+        ]
     eval_samples = [
         *STRICT_TOOL_EVAL_SAMPLES,
         *HARD_EVAL_SAMPLES,
@@ -619,6 +631,7 @@ def main() -> int:
 
     report = {
         "schema": "zipml.rlm_corpus.v1",
+        "focus": args.focus,
         "owners": list(owners),
         "repos": len(repos),
         "source_records": len(source_records),
@@ -1317,7 +1330,9 @@ def strict_tool_intent_contrast_samples() -> list[dict[str, Any]]:
 
 def strict_file_repo_boundary_samples() -> list[dict[str, Any]]:
     cases = [
+        ("project", "/rlm/repos/project/src/main.rs", "main source file"),
         ("project", "/rlm/repos/project/src/lib.rs", "library entrypoint"),
+        ("project", "/rlm/repos/project/src/bin/main.rs", "binary entrypoint"),
         ("project", "/rlm/repos/project/crates/core/src/main.rs", "core binary entrypoint"),
         ("zipml", "/rlm/repos/zipml/python/torch_worker/rl.py", "RL worker"),
         ("zipml", "/rlm/repos/zipml/gyms/rlm_sft/hf_bench.py", "SFT bench"),
