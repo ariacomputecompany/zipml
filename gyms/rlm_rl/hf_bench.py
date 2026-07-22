@@ -109,7 +109,10 @@ def main() -> int:
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--format", choices=["text", "json"], default="text")
+    parser.add_argument("--quiet-progress", action="store_true")
     args = parser.parse_args()
+    if args.quiet_progress:
+        os.environ["ZIPML_RLM_RL_QUIET_PROGRESS"] = "1"
 
     started_at = time.perf_counter()
     work_dir = args.work_dir.resolve()
@@ -1472,6 +1475,52 @@ def append_progress(path: Path, row: dict[str, Any]) -> None:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
+    if os.environ.get("ZIPML_RLM_RL_QUIET_PROGRESS") != "1":
+        print(render_progress_event(row), file=sys.stderr, flush=True)
+
+
+def render_progress_event(row: dict[str, Any]) -> str:
+    parts = [f"[zipml:rlm_rl] {row.get('event', 'progress')}"]
+    elapsed = row.get("elapsed_ms")
+    if isinstance(elapsed, int | float):
+        parts.append(f"elapsed={float(elapsed) / 1000.0:.1f}s")
+    for key in (
+        "update_index",
+        "optimizer_step",
+        "run_update_ms",
+        "train_tasks",
+        "eval_tasks",
+        "tasks_per_update",
+    ):
+        value = row.get(key)
+        if value is not None:
+            if isinstance(value, float):
+                parts.append(f"{key}={value:.2f}")
+            else:
+                parts.append(f"{key}={value}")
+    metrics = row.get("metrics")
+    if isinstance(metrics, dict):
+        preference = metrics.get("preference_accuracy")
+        margin = metrics.get("mean_margin")
+        if isinstance(preference, int | float):
+            parts.append(f"pref={float(preference):.2%}")
+        if isinstance(margin, int | float):
+            parts.append(f"margin={float(margin):.4f}")
+    generation = row.get("generation_metrics")
+    if isinstance(generation, dict):
+        token_f1 = generation.get("mean_token_f1")
+        json_valid = generation.get("json_valid_rate")
+        execution_valid = generation.get("execution_valid_rate")
+        if isinstance(token_f1, int | float):
+            parts.append(f"gen_f1={float(token_f1):.2%}")
+        if isinstance(json_valid, int | float):
+            parts.append(f"json={float(json_valid):.2%}")
+        if isinstance(execution_valid, int | float):
+            parts.append(f"exec={float(execution_valid):.2%}")
+    checkpoint = row.get("checkpoint_path")
+    if isinstance(checkpoint, str):
+        parts.append(f"checkpoint={checkpoint}")
+    return " ".join(parts)
 
 
 def float_to_micros(value: float) -> int:

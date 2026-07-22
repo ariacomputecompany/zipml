@@ -69,7 +69,7 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_be
   --max-sequence-length 384
 ```
 
-The HF campaign runner writes `results/progress.jsonl` during the run and `results/latest.json` at completion. It reports both verifier-preference movement and direct greedy-generation metrics so RL changes can be judged against tangible model behavior, not only logprob shaping.
+The HF campaign runner writes `results/progress.jsonl` during the run and `results/latest.json` at completion. It also emits the same persisted progress events to stderr as a live heartbeat; use `--quiet-progress` when only final stdout output is desired. It reports both verifier-preference movement and direct greedy-generation metrics so RL changes can be judged against tangible model behavior, not only logprob shaping.
 
 Quality-shaped HF RL campaign:
 

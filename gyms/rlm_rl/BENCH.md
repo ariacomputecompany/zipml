@@ -14,6 +14,74 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Execution-Reward SFT-Reference RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-exec-sftref-v8-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `45.3316` | `46.7400` | `+1.4083` / `+3.11%` |
+| Target logprob mean | `-38.4266` | `-38.1017` | `+0.3249` / `+0.85%` |
+| Generation token-F1 | `77.54%` | `78.49%` | `+0.96pp` / `+1.23%` |
+| Generation exact match | `68.75%` | `68.75%` | `0.00%` |
+| JSON valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Tool schema valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Execution valid rate | `33.33%` | `33.33%` | `0.00%` |
+| Mean execution score | `33.33%` | `33.33%` | `0.00%` |
+| Mean update latency | `9731.67ms` | - | - |
+| P95 update latency | `11541.15ms` | - | - |
+| Wall clock | `457385.97ms` | - | - |
+
+Comparison to the preferred positive-forward run:
+
+| Strategy | Execution reward | Preference change | Margin change | Target logprob change | Generation token-F1 change | Execution-valid change | Mean update latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Positive-forward SFT reference | `0.00` | `0.00pp` | `+1.4083` | `+0.3249` | `+1.23%` | not measured | `9672.25ms` |
+| Execution-reward SFT reference | `0.20` | `0.00pp` | `+1.4083` | `+0.3249` | `+1.23%` | `0.00pp` | `9731.67ms` |
+
+Interpretation:
+
+- Execution-contract scoring is now wired into both reward and reporting without changing the safe positive-forward recipe's quality profile. It preserved preference accuracy, target logprob, generation token-F1, JSON validity, and tool-schema validity against the prior preferred run.
+- The deterministic execution scorer validates known tools, required arguments, `/rlm` path boundaries, writable workspace boundaries, non-destructive shell commands, deploy payloads, approval payloads, and forbidden placeholder/TODO content. Unsafe outputs are scored diagnostically but receive no positive execution reward.
+- The execution reward did not yet produce additional executable tool calls. This is an honest neutral result: the held-out generation sample had one valid tool-call task before training and one after training, so the execution reward has not expanded the model's free-generation tool-call surface.
+- Mean update latency increased from `9672.25ms` to `9731.67ms`, a `+0.61%` overhead. That is acceptable for instrumentation/reward validation, but the scorer should not be treated as a model-quality win until a larger generation sample shows execution-valid lift.
+- A 1-update smoke at `learning_rate=1e-5` was stable: preference accuracy held `62.50% -> 62.50%`, mean margin improved `22.3457 -> 22.5081`, generation token-F1 held `48.19% -> 48.19%`, and execution metrics stayed neutral.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Positive-Forward SFT-Reference KL 0.02 Bench
 
 Command shape:
