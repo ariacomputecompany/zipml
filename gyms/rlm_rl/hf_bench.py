@@ -59,6 +59,7 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--kl-coef", type=float, default=0.01)
+    parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
     parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--max-sequence-length", type=int, default=384)
     parser.add_argument("--max-generation-tokens", type=int, default=96)
@@ -99,8 +100,8 @@ def main() -> int:
             "model_path": str(model_path),
         },
     )
-    train_samples = load_samples(args.train_jsonl, args.max_train_samples)
-    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples)
+    train_samples = load_samples(args.train_jsonl, args.max_train_samples, seed=args.seed)
+    eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples, seed=args.seed + 1)
     runtime = make_runtime(work_dir)
     timings: dict[str, Any] = {
         "run_updates_ms": [],
@@ -122,6 +123,7 @@ def main() -> int:
         device_kind=None if args.device_kind == "auto" else args.device_kind,
         learning_rate=args.learning_rate,
         kl_coef=args.kl_coef,
+        sft_anchor_coef=args.sft_anchor_coef,
         logprob_batch_size=args.logprob_batch_size,
         adapter_rank=args.adapter_rank,
         adapter_alpha=args.adapter_alpha,
@@ -233,6 +235,8 @@ def main() -> int:
             "elapsed_ms": elapsed_ms(started_at),
             "run_update_ms": timings["run_updates_ms"][-1],
             "replay_metrics": summarize_replays(replays),
+            "sft_anchor_loss": float(update.get("sft_anchor_loss") or 0.0),
+            "sft_anchor_count": int(update.get("sft_anchor_count") or 0),
         }
         progress.append(update_event)
         append_progress(progress_path, update_event)
@@ -443,6 +447,7 @@ def start_session(
     device_kind: str | None,
     learning_rate: float,
     kl_coef: float,
+    sft_anchor_coef: float,
     logprob_batch_size: int | None,
     adapter_rank: int,
     adapter_alpha: float,
@@ -458,6 +463,7 @@ def start_session(
         "clip_range_micros": 200_000,
         "value_loss_coef_micros": 0,
         "kl_coef_micros": int(kl_coef * 1_000_000),
+        "sft_anchor_coef_micros": int(sft_anchor_coef * 1_000_000),
         "entropy_coef_micros": 0,
         "max_grad_norm_micros": 1_000_000,
         "minibatch_target_samples": 4,
@@ -526,8 +532,9 @@ def start_session(
     return str(response["session_id"])
 
 
-def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
+def load_samples(path: Path, limit: int, *, seed: int) -> list[dict[str, str]]:
     output: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
@@ -536,12 +543,16 @@ def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
         response = str(payload.get("response") or "").strip()
         if not prompt or not response:
             raise ValueError(f"{path}:{line_number} must contain prompt and response")
+        key = (prompt, response)
+        if key in seen:
+            continue
+        seen.add(key)
         output.append({"prompt": prompt, "response": response})
-        if len(output) >= limit:
-            break
     if not output:
         raise ValueError(f"{path} did not contain usable samples")
-    return output
+    rng = random.Random(seed)
+    rng.shuffle(output)
+    return output[:limit]
 
 
 def restore_checkpoint(
@@ -689,6 +700,7 @@ def build_replays(
                     "verifier_verdict": "pass" if reward > 0.0 else "reject",
                     "output_token_count": len(completion.split()),
                     "candidate_source": candidate["source"],
+                    "is_sft_anchor": candidate["source"] == "target",
                     "quality_score": candidate.get("quality_score"),
                 }
             )

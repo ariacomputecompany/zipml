@@ -549,10 +549,13 @@ class RlBackend:
         gradient_accumulation_steps = max(1, int(state.config["gradient_accumulation_steps"]))
         clip_range = self._micros_to_float(int(state.config["clip_range_micros"]))
         kl_coef = self._micros_to_float(int(state.config["kl_coef_micros"]))
+        sft_anchor_coef = self._micros_to_float(int(state.config.get("sft_anchor_coef_micros", 0)))
         max_grad_norm = self._micros_to_float(int(state.config["max_grad_norm_micros"]))
         epsilon = self._micros_to_float(int(state.config["reward_normalization_epsilon_micros"]))
         policy_loss_acc = 0.0
         kl_penalty_acc = 0.0
+        sft_anchor_loss_acc = 0.0
+        sft_anchor_count = 0
         normalized_advantage_acc = 0.0
         importance_weight_acc = 0.0
         off_policy_corrections = 0
@@ -563,6 +566,8 @@ class RlBackend:
             batch_loss: Any | None = None
             batch_policy_loss = 0.0
             batch_kl_penalty = 0.0
+            batch_sft_anchor_loss = 0.0
+            batch_sft_anchor_count = 0
             batch_advantage = 0.0
             batch_importance = 0.0
             batch_off_policy_corrections = 0
@@ -633,6 +638,11 @@ class RlBackend:
                 logprob_gap = reference_logprob - current_policy_logprob
                 kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
+                if sft_anchor_coef > 0.0 and bool(sample.get("is_sft_anchor")):
+                    sft_anchor_loss = -current_policy_logprob
+                    sample_loss = sample_loss + (sft_anchor_coef * sft_anchor_loss)
+                    batch_sft_anchor_loss += float(sft_anchor_loss.detach().item())
+                    batch_sft_anchor_count += 1
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_policy_loss += float((-surrogate).detach().item())
                 batch_kl_penalty += float((kl_coef * kl_estimate).detach().item())
@@ -646,6 +656,9 @@ class RlBackend:
             minibatch_counter += 1
             policy_loss_acc += batch_policy_loss / len(minibatch)
             kl_penalty_acc += batch_kl_penalty / len(minibatch)
+            if batch_sft_anchor_count:
+                sft_anchor_loss_acc += batch_sft_anchor_loss
+                sft_anchor_count += batch_sft_anchor_count
             normalized_advantage_acc += batch_advantage / len(minibatch)
             importance_weight_acc += batch_importance / len(minibatch)
             off_policy_corrections += batch_off_policy_corrections
@@ -679,6 +692,10 @@ class RlBackend:
             current_optimizer_step=loaded.optimizer_steps,
             policy_loss=policy_loss_acc / minibatch_counter,
             kl_penalty=kl_penalty_acc / minibatch_counter,
+            sft_anchor_loss=(
+                sft_anchor_loss_acc / sft_anchor_count if sft_anchor_count else 0.0
+            ),
+            sft_anchor_count=sft_anchor_count,
             normalized_advantage=normalized_advantage_acc / minibatch_counter,
             importance_weight=importance_weight_acc / minibatch_counter,
             max_grad_norm=max_grad_norm,
@@ -698,6 +715,8 @@ class RlBackend:
         current_optimizer_step: int,
         policy_loss: float,
         kl_penalty: float,
+        sft_anchor_loss: float,
+        sft_anchor_count: int,
         normalized_advantage: float,
         importance_weight: float,
         max_grad_norm: float,
@@ -755,6 +774,8 @@ class RlBackend:
         return {
             "committed_step": current_optimizer_step,
             "backend_state_reference": snapshot.last_backend_state_reference,
+            "sft_anchor_loss": sft_anchor_loss,
+            "sft_anchor_count": sft_anchor_count,
             "applied_replay_trace_ids": [
                 str(replay["replay_trace_id"]) for replay in admitted_replays
             ],
@@ -802,6 +823,7 @@ class RlBackend:
                         ),
                         "reward": self._effective_reward(sample),
                         "token_count": int(sample.get("output_token_count") or len(response_ids)),
+                        "is_sft_anchor": bool(sample.get("is_sft_anchor")),
                     }
                 )
         return samples
