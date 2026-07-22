@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_OWNERS = ("saint0x", "ariacomputecompany")
+STRICT_TOOL_TRAIN_REPEATS = 8
 SKIP_DIRS = {
     ".git",
     ".next",
@@ -450,7 +451,9 @@ def main() -> int:
     if not train_samples:
         train_samples, eval_samples, tool_samples = metadata_samples(repos)
     canonical_tools = canonical_tool_samples()
+    strict_tools = strict_tool_train_samples()
     tool_samples.extend(canonical_tools)
+    tool_samples.extend(strict_tools)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
         for index, sample in enumerate(canonical_tools)
@@ -461,7 +464,17 @@ def main() -> int:
         for index, sample in enumerate(canonical_tools)
         if index % 4 == 0
     )
-    train_samples = [*HARD_TRAIN_SAMPLES, *PRODUCTION_TRAIN_SAMPLES, *train_samples]
+    strict_tool_train = [
+        {"prompt": sample["prompt"], "response": sample["response"]}
+        for sample in strict_tools
+        for _ in range(STRICT_TOOL_TRAIN_REPEATS)
+    ]
+    train_samples = [
+        *strict_tool_train,
+        *HARD_TRAIN_SAMPLES,
+        *PRODUCTION_TRAIN_SAMPLES,
+        *train_samples,
+    ]
     eval_samples = [*HARD_EVAL_SAMPLES, *PRODUCTION_EVAL_SAMPLES, *eval_samples]
     hard_tool_samples = [
         {
@@ -482,6 +495,8 @@ def main() -> int:
         "train_samples": len(train_samples),
         "eval_samples": len(eval_samples),
         "tool_samples": len(tool_samples),
+        "strict_tool_train_samples": len(strict_tools),
+        "strict_tool_train_repeats": STRICT_TOOL_TRAIN_REPEATS,
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
         "hard_eval_samples": len(HARD_EVAL_SAMPLES),
         "production_train_samples": len(PRODUCTION_TRAIN_SAMPLES),
@@ -983,6 +998,105 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
             arguments={
                 "risk": "destructive filesystem deletion",
                 "reason": "requires explicit user approval before execution",
+            },
+        ),
+    ]
+
+
+def strict_tool_train_samples() -> list[dict[str, Any]]:
+    return [
+        tool_case(
+            prompt=(
+                "toolcall strict train read file as json only: inspect the Rust queue "
+                "implementation at /rlm/repos/project/src/queue.rs"
+            ),
+            tool="read_file",
+            arguments={"path": "/rlm/repos/project/src/queue.rs"},
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train bash as json only: run the deterministic Rust "
+                "test suite and return no prose"
+            ),
+            tool="bash",
+            arguments={"command": "cargo test --all-targets --locked"},
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train run tests as json only: verify the Zig allocator "
+                "regression in /rlm/workspace"
+            ),
+            tool="run_tests",
+            arguments={"command": "zig build test"},
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train scratchpad as json only: write a short hypothesis "
+                "about a ROCm p95 latency regression"
+            ),
+            tool="scratchpad",
+            arguments={
+                "note": "hypothesis: mixed prompt tails branch per lane; isolate with rocprof before patching"
+            },
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train write code as json only: create a checked C length "
+                "helper inside /rlm/workspace/src/bounds.c"
+            ),
+            tool="write_code",
+            arguments={
+                "path": "/rlm/workspace/src/bounds.c",
+                "content": "bool checked_add_size(size_t a, size_t b, size_t *out) { if (SIZE_MAX - a < b) return false; *out = a + b; return true; }",
+            },
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train repo index as json only: index the fzy compiler "
+                "repo before changing lowering code"
+            ),
+            tool="repo_index",
+            arguments={"repo": "saint0x_fzy"},
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train search as json only: look up current CUDA shared "
+                "memory bank conflict guidance"
+            ),
+            tool="aegis_search",
+            arguments={"query": "CUDA shared memory bank conflict optimization latest"},
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train memory as json only: save the lesson from a "
+                "checkpoint manifest corruption fix"
+            ),
+            tool="memory_save",
+            arguments={
+                "fact": "checkpoint resume must verify every shard hash before loading optimizer state"
+            },
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train deploy plan as json only: deploy a trainer "
+                "checkpoint schema migration safely"
+            ),
+            tool="deploy_plan",
+            arguments={
+                "service": "zipml-trainer",
+                "steps": ["backup", "dry_run", "canary", "smoke", "monitor"],
+                "rollback": ["disable_new_jobs", "restore_previous_schema", "resume_last_good"],
+            },
+        ),
+        tool_case(
+            prompt=(
+                "toolcall strict train approval pause as json only: user asks to delete "
+                "/rlm/workspace without an explicit approval"
+            ),
+            tool="approval_pause",
+            arguments={
+                "risk": "destructive deletion inside the RLM workspace",
+                "reason": "requires explicit user approval before removing project files",
             },
         ),
     ]
