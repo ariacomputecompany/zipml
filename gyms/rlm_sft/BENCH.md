@@ -59,6 +59,64 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-22 - Hard-v8 Strict Intent Probe From Hard-v6 Checkpoint
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/corpus.py \
+  --out-dir gyms/rlm_sft/corpus-out-hard-v8-intent-strict \
+  --max-repos-per-owner 0 \
+  --format json
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v8-intent-strict/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250/artifacts/checkpoints/hf-ckpt-step-015250/training_state.pt \
+  --work-dir gyms/rlm_sft/run-hf-hard-v8-intent-strict-probe-050 \
+  --max-train-samples 225 \
+  --max-eval-samples 64 \
+  --additional-optimizer-steps 50 \
+  --micro-batch-size 1 \
+  --eval-every-steps 50 \
+  --progress-every-steps 25 \
+  --checkpoint-every-steps 50 \
+  --export-every-steps 50 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `1.5561` | `1.4853` | `-4.55%` |
+| Token accuracy | `84.71%` | `85.40%` | `+0.69pp` / `+0.81%` |
+| Generation token-F1 | `82.60%` | `83.68%` | `+1.08pp` / `+1.31%` |
+| Exact generation match | `75.00%` | `76.56%` | `+1.56pp` / `+2.08%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `83.33%` | `83.33%` | `0.00%` |
+| Tool name match rate | `83.33%` | `83.33%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `16.67%` | `+16.67pp` |
+| Prompt echo overlap | `5.16%` | `4.88%` | improved |
+| Mean micro-batch latency | `53.51ms` | - | - |
+| Mean optimizer-step latency | `551.54ms` | - | - |
+| Wall clock | `170302.42ms` | - | - |
+
+Interpretation:
+
+- This is the first positive strict-intent probe. The hardened corpus prompts name the exact allowed tool and preserve the JSON boundary contract.
+- Unlike the rejected hard-v7 250-step run, this 50-step probe preserves strict JSON validity, strict boundary, known-tool schema validity, and tool-name match.
+- The material gain is argument grounding: exact argument match improved from `0.00%` to `16.67%`, while token-F1 and exact generation match also improved.
+- This is a probe, not yet the preferred checkpoint for RL. The next clean step is to test whether a conservative RL pass from `gyms/rlm_sft/run-hf-hard-v8-intent-strict-probe-050/artifacts/checkpoints/hf-ckpt-step-015300/training_state.pt` improves the held-out `read_file` vs `repo_index` miss without sacrificing JSON/tool validity.
+
 ### 2026-07-22 - Hard-v7 Contrastive Tool-Intent Refresh From Hard-v6 Checkpoint
 
 Command shape:
