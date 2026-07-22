@@ -101,4 +101,4 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_be
   --max-sequence-length 384
 ```
 
-The quality strategy adds online policy-generated completions to each replay group and rewards every candidate by direct output quality. The reward includes token overlap with the target answer, JSON validity, tool-call schema validity, exact-match credit, and a prompt-echo penalty. This is the preferred strategy after the first 200-update campaign showed reward-margin gains but worse direct generation quality.
+The quality strategy adds online policy-generated completions to each replay group and rewards every candidate by direct output quality. JSON/tool-call tasks are strict: invalid JSON is a hard negative, invalid tool schema is strongly negative, and correct tool names plus exact arguments receive the largest reward. Non-JSON tasks still use token-F1, exact-match credit, and a prompt-echo penalty. This is the preferred strategy after the first 200-update campaign showed reward-margin gains but worse direct generation quality.

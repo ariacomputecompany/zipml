@@ -772,13 +772,23 @@ def build_replay_candidates(
 
 
 def quality_reward(score: dict[str, Any]) -> float:
-    reward = -1.0 + (2.0 * float(score.get("token_f1") or 0.0))
+    if bool(score.get("json_expected")):
+        if not bool(score.get("json_valid")):
+            return -1.0
+        if bool(score.get("json_object_match")):
+            return 1.0
+        reward = -0.35 + (0.35 * float(score.get("token_f1") or 0.0))
+        if bool(score.get("tool_schema_expected")):
+            if not bool(score.get("tool_schema_valid")):
+                return -0.85
+            reward += 0.35 if bool(score.get("tool_name_match")) else -0.35
+            reward += 0.50 if bool(score.get("arguments_match")) else -0.30
+        reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
+        return max(-1.0, min(1.0, reward))
+
+    reward = -0.5 + (1.5 * float(score.get("token_f1") or 0.0))
     if bool(score.get("exact_match")):
         reward += 0.5
-    if bool(score.get("json_expected")):
-        reward += 0.35 if bool(score.get("json_valid")) else -0.35
-    if bool(score.get("tool_schema_expected")):
-        reward += 0.35 if bool(score.get("tool_schema_valid")) else -0.35
     reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
     return max(-1.0, min(1.0, reward))
 
@@ -1008,15 +1018,29 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
     json_generated = parse_json_object(generated)
     tool_schema_expected = expected_tool_schema(json_expected)
     tool_schema_generated = generated_tool_schema(json_generated)
+    json_object_match = json_expected == json_generated if json_expected is not None else False
+    tool_name_match = (
+        bool(tool_schema_expected)
+        and bool(tool_schema_generated)
+        and str(json_expected.get("tool")) == str(json_generated.get("tool"))
+    )
+    arguments_match = (
+        bool(tool_schema_expected)
+        and bool(tool_schema_generated)
+        and json_expected.get("arguments") == json_generated.get("arguments")
+    )
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
         "json_expected": json_expected is not None,
         "json_valid": (json_generated is not None) if json_expected is not None else True,
+        "json_object_match": json_object_match,
         "tool_schema_expected": tool_schema_expected,
         "tool_schema_valid": (
             tool_schema_generated if tool_schema_expected else True
         ),
+        "tool_name_match": tool_name_match,
+        "arguments_match": arguments_match,
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
 
