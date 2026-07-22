@@ -12,3 +12,6 @@ __pycache__/
 # PyTorch ROCm build-install payloads
 pytorch/torch/lib/aotriton.images/
 pytorch/torch/lib/libaotriton*.so
+
+# Generated benchmark outputs
+/gyms/rlm_sft/run/
