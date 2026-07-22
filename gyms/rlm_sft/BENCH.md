@@ -57,6 +57,60 @@ Environment:
   production deploy/debug tasks, GPU/compiler/distributed concerns, and strict
   JSON tool-call cases.
 
+## Recent HF Runs
+
+### 2026-07-22 - Hard-v5 Deduped Tool-Only Refresh From SFT 15k
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5-tools/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5-tools/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_sft/run-hf-hard-v5-tools-refresh-dedup-050 \
+  --max-train-samples 487 \
+  --max-eval-samples 15 \
+  --additional-optimizer-steps 50 \
+  --micro-batch-size 1 \
+  --progress-every-steps 10 \
+  --eval-every-steps 25 \
+  --checkpoint-every-steps 50 \
+  --export-every-steps 50 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 5e-5 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `3.6384` | `3.1391` | `-13.72%` |
+| Perplexity | `38.03` | `23.08` | `-39.30%` |
+| Token accuracy | `65.35%` | `69.84%` | `+4.49pp` / `+6.87%` |
+| Generation token-F1 | `23.54%` | `27.52%` | `+3.98pp` / `+16.92%` |
+| Exact generation match | `0.00%` | `0.00%` | `0.00%` |
+| JSON valid rate | `33.33%` | `40.00%` | `+6.67pp` / `+20.00%` |
+| Tool schema valid rate | `33.33%` | `40.00%` | `+6.67pp` / `+20.00%` |
+| Prompt echo overlap | `4.00%` | `11.02%` | worsened |
+| Mean micro-batch latency | `54.22ms` | - | - |
+| Mean optimizer-step latency | `502.80ms` | - | - |
+| Wall clock | `95753.33ms` | - | - |
+
+Interpretation:
+
+- This is the first useful strict-tool refresh. After fixing SFT sampling to dedupe and deterministically shuffle rows, the tool-only train set collapsed from `487` repeated rows to `17` unique rows, with `15` tool-only held-out eval rows.
+- The refresh improved the tool-call form signal: JSON validity and tool-schema validity both rose from `33.33%` to `40.00%`, and generation token-F1 improved `+16.92%`.
+- It is not yet a complete recipe. Prompt echo increased substantially, and exact JSON match stayed at `0.00%`. The model is learning more of the strict shape, but still contaminates or approximates tool calls.
+- A prior 250-step run before the sampler fix is rejected: it trained on duplicated prefix rows, improved teacher-forced loss, but degraded free generation and JSON validity. That result motivated the deterministic dedupe/shuffle fix in `gyms/rlm_sft/hf_bench.py`.
+- Next SFT strategy should be mixed, not tool-only: preserve broader RLM reasoning/code behavior while increasing strict tool-call density and explicitly penalizing prompt/action-chain echo.
+
 Results:
 
 | Profile | Metric | Baseline | Trained | Delta |

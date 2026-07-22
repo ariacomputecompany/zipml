@@ -14,6 +14,66 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 Tool-Refresh Balanced Execution-Reward RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v5-tools-refresh-dedup-050/artifacts/checkpoints/hf-ckpt-step-015050/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-toolrefresh-exec-balanced-v10-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `81.25%` | `81.25%` | `0.00%` |
+| Mean reward margin | `45.4913` | `44.5091` | `-0.9822` / `-2.16%` |
+| Target logprob mean | `-36.0013` | `-35.9022` | `+0.0991` / `+0.28%` |
+| Generation token-F1 | `54.39%` | `53.35%` | `-1.04pp` / `-1.92%` |
+| Generation exact match | `37.50%` | `37.50%` | `0.00%` |
+| JSON valid rate | `37.50%` | `37.50%` | `0.00%` |
+| Tool schema valid rate | `37.50%` | `37.50%` | `0.00%` |
+| Execution valid rate | `25.00%` | `25.00%` | `0.00%` |
+| Mean execution score | `27.50%` | `27.50%` | `0.00%` |
+| Mean update latency | `10005.14ms` | - | - |
+| P95 update latency | `12143.05ms` | - | - |
+| Wall clock | `479249.20ms` | - | - |
+
+Interpretation:
+
+- The deduped tool-refresh checkpoint materially improved the starting execution-valid rate versus the prior SFT-15k baseline: `12.50% -> 25.00%` on the same balanced generation evaluator.
+- RL did not compound that gain. Execution-valid rate and mean execution score were flat, generation token-F1 fell `-1.92%`, and preference margin fell `-0.9822`.
+- Target logprob improved slightly and prompt echo decreased during RL, so the learner was not unstable. The issue is objective alignment: this RL recipe preserves the refreshed tool surface but does not actively expand it.
+- This staged result is better than scalar execution reward alone for baseline tool execution, but not a preferred RL continuation. The next candidate should keep the deduped/mixed sampling fix and add explicit free-generation/tool-emission pressure before or during RL, rather than merely rewarding already-valid tool calls after they appear.
+
 ### 2026-07-22 - HF Qwen Hard-v5 Balanced Execution-Reward SFT-Reference RL 25-Update Bench
 
 Command shape:
