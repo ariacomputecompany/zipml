@@ -72,6 +72,27 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_b
   --format json
 ```
 
+Run the long source-aware Qwen 0.5B training pass:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --train-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-qwen05-20k \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --max-train-samples 411 \
+  --max-eval-samples 24 \
+  --max-optimizer-steps 20000 \
+  --eval-every-steps 1000 \
+  --checkpoint-every-steps 1000 \
+  --export-every-steps 5000 \
+  --micro-batch-size 1 \
+  --max-sequence-length 256 \
+  --learning-rate 2e-4 \
+  --format json
+```
+
 Outputs:
 
 - `gyms/rlm_sft/run/results/latest.json`

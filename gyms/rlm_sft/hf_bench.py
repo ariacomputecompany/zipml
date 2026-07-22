@@ -40,6 +40,10 @@ def main() -> int:
     parser.add_argument("--max-train-samples", type=int, default=32)
     parser.add_argument("--max-eval-samples", type=int, default=12)
     parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--max-optimizer-steps", type=int)
+    parser.add_argument("--eval-every-steps", type=int, default=0)
+    parser.add_argument("--checkpoint-every-steps", type=int, default=0)
+    parser.add_argument("--export-every-steps", type=int, default=0)
     parser.add_argument("--micro-batch-size", type=int, default=1)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--max-sequence-length", type=int, default=384)
@@ -67,7 +71,12 @@ def main() -> int:
         local_files_only=args.local_files_only,
     )
     runtime = make_runtime(work_dir)
-    timings: dict[str, Any] = {"micro_batches_ms": [], "optimizer_steps_ms": []}
+    timings: dict[str, Any] = {
+        "micro_batches_ms": [],
+        "optimizer_steps_ms": [],
+        "checkpoints_ms": [],
+        "exports_ms": [],
+    }
     session_id = start_session(
         runtime,
         model_path=model_path,
@@ -85,10 +94,30 @@ def main() -> int:
     )
     loaded = runtime.sft.loaded_hf_sessions[session_id]
     baseline = evaluate(loaded, eval_samples, args.max_sequence_length)
+    progress_path = work_dir / "results" / "progress.jsonl"
+    append_progress(
+        progress_path,
+        {
+            "event": "baseline",
+            "optimizer_step": 0,
+            "elapsed_ms": elapsed_ms(started_at),
+            "metrics": summarize_eval(baseline),
+        },
+    )
 
     optimizer_step = 0
-    for epoch in range(args.epochs):
+    target_optimizer_steps = target_steps(
+        sample_count=len(train_samples),
+        micro_batch_size=args.micro_batch_size,
+        epochs=args.epochs,
+        max_optimizer_steps=args.max_optimizer_steps,
+    )
+    snapshots: list[dict[str, Any]] = []
+    while optimizer_step < target_optimizer_steps:
+        epoch = optimizer_step // steps_per_epoch(len(train_samples), args.micro_batch_size)
         for start in range(0, len(train_samples), args.micro_batch_size):
+            if optimizer_step >= target_optimizer_steps:
+                break
             optimizer_step += 1
             batch_size = min(args.micro_batch_size, len(train_samples) - start)
             timed_request(
@@ -127,11 +156,76 @@ def main() -> int:
                 },
                 timings["optimizer_steps_ms"],
             )
+            if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
+                snapshot = evaluate(loaded, eval_samples, args.max_sequence_length)
+                snapshot_record = {
+                    "event": "eval",
+                    "optimizer_step": optimizer_step,
+                    "elapsed_ms": elapsed_ms(started_at),
+                    "metrics": summarize_eval(snapshot),
+                }
+                snapshots.append({**snapshot_record, "evaluation": snapshot})
+                append_progress(progress_path, snapshot_record)
+            if should_snapshot(optimizer_step, args.checkpoint_every_steps, target_optimizer_steps):
+                checkpoint = write_checkpoint(
+                    runtime,
+                    session_id,
+                    timings,
+                    checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+                )
+                append_progress(
+                    progress_path,
+                    {
+                        "event": "checkpoint",
+                        "optimizer_step": optimizer_step,
+                        "elapsed_ms": elapsed_ms(started_at),
+                        "checkpoint_path": checkpoint["checkpoint_path"],
+                    },
+                )
+            if should_snapshot(optimizer_step, args.export_every_steps, target_optimizer_steps):
+                export = publish_export(
+                    runtime,
+                    session_id,
+                    timings,
+                    checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+                    artifact_id=f"hf-adapter-export-step-{optimizer_step:06d}",
+                )
+                append_progress(
+                    progress_path,
+                    {
+                        "event": "export",
+                        "optimizer_step": optimizer_step,
+                        "elapsed_ms": elapsed_ms(started_at),
+                        "artifact_id": export["artifact_id"],
+                    },
+                )
 
     trained = evaluate(loaded, eval_samples, args.max_sequence_length)
-    checkpoint = write_checkpoint(runtime, session_id, timings)
-    export = publish_export(runtime, session_id, timings)
+    checkpoint = write_checkpoint(
+        runtime,
+        session_id,
+        timings,
+        checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+    )
+    export = publish_export(
+        runtime,
+        session_id,
+        timings,
+        checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+        artifact_id=f"hf-adapter-export-step-{optimizer_step:06d}",
+    )
     total_ms = elapsed_ms(started_at)
+    append_progress(
+        progress_path,
+        {
+            "event": "final",
+            "optimizer_step": optimizer_step,
+            "elapsed_ms": total_ms,
+            "metrics": summarize_eval(trained),
+            "checkpoint_path": checkpoint["checkpoint_path"],
+            "artifact_id": export["artifact_id"],
+        },
+    )
     result = {
         "schema": "zipml.rlm_hf_sft_bench.v1",
         "model_id": args.model_id,
@@ -140,6 +234,10 @@ def main() -> int:
         "train_samples": len(train_samples),
         "eval_samples": len(eval_samples),
         "epochs": args.epochs,
+        "max_optimizer_steps": args.max_optimizer_steps,
+        "eval_every_steps": args.eval_every_steps,
+        "checkpoint_every_steps": args.checkpoint_every_steps,
+        "export_every_steps": args.export_every_steps,
         "micro_batch_size": args.micro_batch_size,
         "optimizer_steps": optimizer_step,
         "learning_rate": args.learning_rate,
@@ -151,6 +249,7 @@ def main() -> int:
         },
         "baseline": baseline,
         "trained": trained,
+        "snapshots": snapshots,
         "delta": {
             "eval_loss_decrease_pct": percent_decrease(
                 baseline["mean_loss"], trained["mean_loss"]
@@ -166,8 +265,12 @@ def main() -> int:
             "p95_micro_batch": percentile(timings["micro_batches_ms"], 0.95),
             "mean_optimizer_step": mean(timings["optimizer_steps_ms"]),
             "p95_optimizer_step": percentile(timings["optimizer_steps_ms"], 0.95),
-            "checkpoint": timings["checkpoint_ms"],
-            "export": timings["export_ms"],
+            "mean_checkpoint": mean(timings["checkpoints_ms"]),
+            "p95_checkpoint": percentile(timings["checkpoints_ms"], 0.95),
+            "final_checkpoint": timings["checkpoints_ms"][-1] if timings["checkpoints_ms"] else 0.0,
+            "mean_export": mean(timings["exports_ms"]),
+            "p95_export": percentile(timings["exports_ms"], 0.95),
+            "final_export": timings["exports_ms"][-1] if timings["exports_ms"] else 0.0,
             "total": total_ms,
         },
         "artifacts": {
@@ -186,6 +289,46 @@ def main() -> int:
     else:
         print(render_summary(result))
     return 0
+
+
+def steps_per_epoch(sample_count: int, micro_batch_size: int) -> int:
+    return math.ceil(sample_count / micro_batch_size)
+
+
+def target_steps(
+    *,
+    sample_count: int,
+    micro_batch_size: int,
+    epochs: int,
+    max_optimizer_steps: int | None,
+) -> int:
+    if max_optimizer_steps is not None:
+        if max_optimizer_steps < 1:
+            raise ValueError("--max-optimizer-steps must be positive")
+        return max_optimizer_steps
+    if epochs < 1:
+        raise ValueError("--epochs must be positive")
+    return epochs * steps_per_epoch(sample_count, micro_batch_size)
+
+
+def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bool:
+    if step == target_optimizer_steps:
+        return False
+    return interval > 0 and step % interval == 0
+
+
+def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
+    return {
+        "mean_loss": float(evaluation["mean_loss"]),
+        "perplexity": float(evaluation["perplexity"]),
+        "token_accuracy": float(evaluation["token_accuracy"]),
+    }
+
+
+def append_progress(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
 
 
 def resolve_model_snapshot(
@@ -413,23 +556,29 @@ def timed_request(
     return payload
 
 
-def write_checkpoint(runtime: TrainerWorkerRuntime, session_id: str, timings: dict[str, Any]) -> dict[str, Any]:
+def write_checkpoint(
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
+    timings: dict[str, Any],
+    *,
+    checkpoint_id: str,
+) -> dict[str, Any]:
     result = timed_request(
         runtime,
         {
-            "request_id": "hf-checkpoint-final",
+            "request_id": f"hf-checkpoint-{checkpoint_id}",
             "session_id": session_id,
             "method": "write_checkpoint",
             "payload": {
                 "trainer_kind": "sft",
                 "checkpoint": {
-                    "record": {"checkpoint_id": "hf-ckpt-final"},
-                    "publication": {"publication_id": "hf-pub-final"},
-                    "artifact_manifest": {"manifest_id": "hf-manifest-final"},
+                    "record": {"checkpoint_id": checkpoint_id},
+                    "publication": {"publication_id": f"{checkpoint_id}-publication"},
+                    "artifact_manifest": {"manifest_id": f"{checkpoint_id}-manifest"},
                     "tier_locations": [],
-                    "transfer_session": {"transfer_session_id": "hf-xfer-final"},
-                    "retention_policy": {"policy_id": "hf-policy-final"},
-                    "artifact_lineage": {"lineage_id": "hf-lineage-final"},
+                    "transfer_session": {"transfer_session_id": f"{checkpoint_id}-transfer"},
+                    "retention_policy": {"policy_id": f"{checkpoint_id}-retention"},
+                    "artifact_lineage": {"lineage_id": f"{checkpoint_id}-lineage"},
                     "optimizer_state_shards": [],
                     "resume_cursor": {"positions": []},
                 },
@@ -437,33 +586,40 @@ def write_checkpoint(runtime: TrainerWorkerRuntime, session_id: str, timings: di
         },
         None,
     )
-    timings["checkpoint_ms"] = result["elapsed_ms"]
+    timings["checkpoints_ms"].append(result["elapsed_ms"])
     return result
 
 
-def publish_export(runtime: TrainerWorkerRuntime, session_id: str, timings: dict[str, Any]) -> dict[str, Any]:
+def publish_export(
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
+    timings: dict[str, Any],
+    *,
+    checkpoint_id: str,
+    artifact_id: str,
+) -> dict[str, Any]:
     result = timed_request(
         runtime,
         {
-            "request_id": "hf-export-final",
+            "request_id": f"hf-export-{artifact_id}",
             "session_id": session_id,
             "method": "publish_export",
             "payload": {
                 "trainer_kind": "sft",
                 "export": {
-                    "publication_id": "hf-publication-final",
-                    "artifact_id": "hf-adapter-export-final",
+                    "publication_id": f"{artifact_id}-publication",
+                    "artifact_id": artifact_id,
                     "artifact_kind": "adapter",
                     "model_version_id": "hf-model-v1",
                     "adapter_version_id": "hf-adapter-v1",
-                    "checkpoint_id": "hf-ckpt-final",
+                    "checkpoint_id": checkpoint_id,
                     "publication_assets": {"asset_kind": "hf_lora_adapter_state_dict"},
                 },
             },
         },
         None,
     )
-    timings["export_ms"] = result["elapsed_ms"]
+    timings["exports_ms"].append(result["elapsed_ms"])
     return result
 
 
@@ -533,8 +689,8 @@ def render_summary(result: dict[str, Any]) -> str:
             f"  token_accuracy: {result['baseline']['token_accuracy']:.3f} -> {result['trained']['token_accuracy']:.3f}",
             f"  total_ms: {result['timings_ms']['total']:.2f}",
             f"  mean_micro_batch_ms: {result['timings_ms']['mean_micro_batch']:.2f}",
-            f"  checkpoint_ms: {result['timings_ms']['checkpoint']:.2f}",
-            f"  export_ms: {result['timings_ms']['export']:.2f}",
+            f"  final_checkpoint_ms: {result['timings_ms']['final_checkpoint']:.2f}",
+            f"  final_export_ms: {result['timings_ms']['final_export']:.2f}",
         ]
     )
 
