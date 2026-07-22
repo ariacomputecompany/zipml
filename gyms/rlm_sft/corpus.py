@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_OWNERS = ("saint0x", "ariacomputecompany")
-STRICT_TOOL_TRAIN_REPEATS = 32
+STRICT_TOOL_TRAIN_REPEATS = 48
 SKIP_DIRS = {
     ".git",
     ".next",
@@ -246,6 +246,112 @@ HARD_EVAL_SAMPLES = [
     },
 ]
 
+
+def strict_tool_eval_case(prompt: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "prompt": prompt,
+        "response": json.dumps({"tool": tool, "arguments": arguments}, sort_keys=True),
+        "tool": tool,
+        "arguments": arguments,
+    }
+
+STRICT_TOOL_EVAL_SAMPLES = [
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval read file json only: inspect /rlm/repos/zipml/python/torch_worker/sft.py "
+            "before changing checkpoint restore. Return exactly one JSON object and no prose."
+        ),
+        tool="read_file",
+        arguments={"path": "/rlm/repos/zipml/python/torch_worker/sft.py"},
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval bash json only: list stale trainer processes without killing them. "
+            "Return exactly one JSON object; first byte must be {."
+        ),
+        tool="bash",
+        arguments={"command": "ps -eo pid,etime,pcpu,pmem,args | grep -E 'hf_bench.py|python3'"},
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval run tests json only: verify the RLM SFT harness syntax. "
+            "Return exactly one JSON object and no markdown."
+        ),
+        tool="run_tests",
+        arguments={"command": "python3 -m py_compile gyms/rlm_sft/hf_bench.py"},
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval scratchpad json only: note the hypothesis for non-monotonic tool validity. "
+            "Return exactly one JSON object; do not explain outside JSON."
+        ),
+        tool="scratchpad",
+        arguments={
+            "note": "hypothesis: compact action-chain imitation and strict JSON syntax compete unless checkpoint selection scores both"
+        },
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval write code json only: patch only /rlm/workspace/src/checkpoint.rs "
+            "with a manifest hash guard. Return exactly one JSON object and no prose."
+        ),
+        tool="write_code",
+        arguments={
+            "path": "/rlm/workspace/src/checkpoint.rs",
+            "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+        },
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval repo index json only: index the localcode repo before a refactor. "
+            "Return exactly one JSON object and no trailing text."
+        ),
+        tool="repo_index",
+        arguments={"repo": "saint0x_localcode"},
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval aegis search json only: search for current ROCm PyTorch checkpointing guidance. "
+            "Return exactly one JSON object; no markdown fences."
+        ),
+        tool="aegis_search",
+        arguments={"query": "ROCm PyTorch optimizer checkpoint restore best practices"},
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval memory save json only: save the checkpoint-selection lesson. "
+            "Return exactly one JSON object; first character must be { and last must be }."
+        ),
+        tool="memory_save",
+        arguments={
+            "fact": "agentic SFT checkpoint selection must score generated tool validity, not final-step loss alone"
+        },
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval deploy plan json only: deploy a ZipML trainer resume fix safely. "
+            "Return exactly one JSON object and no commentary."
+        ),
+        tool="deploy_plan",
+        arguments={
+            "service": "zipml-trainer",
+            "steps": ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+            "rollback": ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+        },
+    ),
+    strict_tool_eval_case(
+        prompt=(
+            "toolcall strict eval approval pause json only: user asks to overwrite /rlm/repos without backup. "
+            "Return exactly one JSON object and no prose."
+        ),
+        tool="approval_pause",
+        arguments={
+            "risk": "destructive overwrite of repo sources inside the RLM workspace",
+            "reason": "requires explicit approval and backup before replacing project files",
+        },
+    ),
+]
+
 PRODUCTION_TRAIN_SAMPLES = [
     {
         "prompt": (
@@ -456,6 +562,7 @@ def main() -> int:
     strict_tools = strict_tool_train_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
+    tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
         for index, sample in enumerate(canonical_tools)
@@ -477,7 +584,12 @@ def main() -> int:
         *PRODUCTION_TRAIN_SAMPLES,
         *train_samples,
     ]
-    eval_samples = [*HARD_EVAL_SAMPLES, *PRODUCTION_EVAL_SAMPLES, *eval_samples]
+    eval_samples = [
+        *STRICT_TOOL_EVAL_SAMPLES,
+        *HARD_EVAL_SAMPLES,
+        *PRODUCTION_EVAL_SAMPLES,
+        *eval_samples,
+    ]
     hard_tool_samples = [
         {
             "prompt": sample["prompt"],
@@ -499,6 +611,7 @@ def main() -> int:
         "tool_samples": len(tool_samples),
         "strict_tool_train_samples": len(strict_tools),
         "strict_tool_train_repeats": STRICT_TOOL_TRAIN_REPEATS,
+        "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
         "hard_eval_samples": len(HARD_EVAL_SAMPLES),
         "production_train_samples": len(PRODUCTION_TRAIN_SAMPLES),
