@@ -59,6 +59,63 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-22 - Hard-v7 Contrastive Tool-Intent Refresh From Hard-v6 Checkpoint
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/corpus.py \
+  --out-dir gyms/rlm_sft/corpus-out-hard-v7-intent \
+  --max-repos-per-owner 0 \
+  --format json
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v7-intent/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250/artifacts/checkpoints/hf-ckpt-step-015250/training_state.pt \
+  --work-dir gyms/rlm_sft/run-hf-hard-v7-intent-refresh-250 \
+  --max-train-samples 225 \
+  --max-eval-samples 64 \
+  --additional-optimizer-steps 250 \
+  --micro-batch-size 1 \
+  --eval-every-steps 250 \
+  --progress-every-steps 50 \
+  --checkpoint-every-steps 250 \
+  --export-every-steps 250 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `1.5561` | `1.4033` | `-9.82%` |
+| Token accuracy | `84.71%` | `85.80%` | `+1.09pp` / `+1.29%` |
+| Generation token-F1 | `82.60%` | `82.33%` | `-0.27pp` / `-0.33%` |
+| Exact generation match | `75.00%` | `75.00%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `83.33%` | `-16.67pp` / `-16.67%` |
+| JSON valid rate | `100.00%` | `83.33%` | `-16.67pp` / `-16.67%` |
+| Tool schema valid rate | `83.33%` | `50.00%` | `-33.33pp` / `-40.00%` |
+| Tool name match rate | `83.33%` | `50.00%` | `-33.33pp` / `-40.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
+| Prompt echo overlap | `5.16%` | `4.79%` | improved |
+| Mean micro-batch latency | `52.80ms` | - | - |
+| Wall clock | `286815.79ms` | - | - |
+
+Interpretation:
+
+- This checkpoint is not promoted. It improved held-out loss and token accuracy, but regressed the production tool-call surface.
+- The stricter scorer now requires generated tool names to exist in the tool registry and include required argument keys. Under that production contract, the refresh worsened tool-schema validity from `83.33%` to `50.00%`.
+- Failure inspection showed the model inventing `write_minize` instead of `write_code`, and truncating a `deploy_plan` JSON object. The lesson is that contrastive examples alone are not sufficient; tool-name vocabulary and JSON closure need first-class training pressure if we continue this path.
+- Keep using `gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250/artifacts/checkpoints/hf-ckpt-step-015250/training_state.pt` as the current preferred SFT checkpoint.
+
 ### 2026-07-22 - Hard-v6 Unique Tool-Variant Mixed Refresh From SFT 15k
 
 Command shape:
