@@ -377,6 +377,91 @@ Hard-v4 20k qualitative readout:
   strongest usable checkpoint. This validates the checkpoint/export cadence and
   shows why final-step-only reporting is insufficient for agentic SFT.
 
+Hard-v5 resumed 10k command:
+
+```bash
+python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-hard-v5 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl --work-dir gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k --model-cache-dir gyms/rlm_sft/hf-cache --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt --max-train-samples 909 --max-eval-samples 32 --additional-optimizer-steps 10000 --eval-every-steps 1000 --progress-every-steps 250 --checkpoint-every-steps 1000 --export-every-steps 1000 --micro-batch-size 1 --max-sequence-length 384 --max-generation-tokens 96 --generation-prompt-tokens 384 --learning-rate 1e-4 --format text
+```
+
+Hard-v5 curriculum additions:
+
+| Area | Count |
+| --- | ---: |
+| Strict tool train samples | 10 |
+| Strict tool train repeats | 48 |
+| Strict tool eval samples | 10 |
+| Hard train samples | 10 |
+| Hard eval samples | 10 |
+| Production train samples | 8 |
+| Production eval samples | 5 |
+| Total train samples | 909 |
+| Total eval samples | 162 |
+| Tool-call samples | 1494 |
+| Strict tool validation errors | 0 |
+
+Hard-v5 resumed 10k final-step results:
+
+| Metric | Restored Step 15000 | Step 25000 | Delta |
+| --- | ---: | ---: | ---: |
+| Held-out mean loss | 4.9422 | 5.2346 | increased by 5.92% |
+| Held-out perplexity | 140.08 | 187.66 | increased by 33.96% |
+| Held-out target-token accuracy | 55.76% | 58.58% | increased by 2.82 percentage points |
+| Held-out exact generated response match | 21.88% | 21.88% | unchanged |
+| Held-out generated token F1 | 32.99% | 33.12% | increased by 0.13 percentage points |
+| JSON tool-call validity | 25.00% | 8.33% | decreased by 66.67% |
+| Tool-schema validity | 25.00% | 8.33% | decreased by 66.67% |
+| Prompt-echo overlap | 3.02% | 5.15% | increased by 70.53% |
+| Total wall-clock | n/a | 6544642.89 ms | measured |
+| Mean micro-batch | n/a | 54.49 ms | measured |
+| Mean optimizer step | n/a | 565.96 ms | measured |
+
+Hard-v5 resumed 10k evaluation curve:
+
+| Step | Mean Loss | Target-Token Accuracy | Exact Match | Token F1 | JSON Valid | Tool Valid | Prompt Echo |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15000 | 4.9422 | 55.76% | 21.88% | 32.99% | 25.00% | 25.00% | 3.02% |
+| 16000 | 4.8964 | 57.48% | 21.88% | 29.37% | 8.33% | 8.33% | 3.07% |
+| 17000 | 4.8016 | 57.97% | 21.88% | 31.15% | 25.00% | 25.00% | 5.65% |
+| 18000 | 4.8323 | 57.84% | 21.88% | 32.85% | 25.00% | 25.00% | 7.26% |
+| 19000 | 4.8251 | 57.84% | 21.88% | 30.86% | 25.00% | 25.00% | 6.81% |
+| 20000 | 4.6784 | 59.56% | 21.88% | 30.32% | 16.67% | 16.67% | 3.82% |
+| 21000 | 5.3048 | 57.60% | 21.88% | 28.05% | 0.00% | 0.00% | 3.77% |
+| 22000 | 5.0214 | 59.07% | 21.88% | 34.40% | 8.33% | 8.33% | 6.31% |
+| 23000 | 5.2061 | 58.58% | 21.88% | 29.00% | 8.33% | 8.33% | 5.36% |
+| 24000 | 5.0553 | 58.58% | 21.88% | 27.84% | 0.00% | 0.00% | 2.24% |
+| 25000 | 5.2346 | 58.58% | 21.88% | 33.12% | 8.33% | 8.33% | 5.15% |
+
+Hard-v5 resumed checkpoint selection:
+
+| Selector | Step | Reason |
+| --- | ---: | --- |
+| Best tool-safe checkpoint | 15000 | Restored starting checkpoint remains best for strict JSON/tool validity at 25.00% with the lowest usable echo among tool-valid candidates. |
+| Best continuation broad behavior | 22000 | Highest continuation token F1 at 34.40%, but strict JSON/tool validity is only 8.33%. |
+| Best target-token accuracy | 20000 | Highest token accuracy at 59.56%, but lower generated token F1 and weaker tool validity than the restored start. |
+| Final export | 25000 | Slightly improves token F1 over restored baseline, but regresses JSON/tool validity and is not recommended for tool-safe use. |
+
+Hard-v5 resumed qualitative readout:
+
+- The resume path is now production-real: the run restores the hard-v4 step
+  15000 `training_state.pt`, preserves the global optimizer step, continues
+  from 15000 to 25000, and exports every 1000 global steps.
+- Hard-v5 is a materially stricter evaluator. It places 10 held-out strict
+  tool-call prompts at the front of eval and scores 12 JSON/tool examples in
+  the 32-sample slice, versus only 2 JSON/tool examples in the old hard-v4
+  slice.
+- The restored 15000 checkpoint does not reproduce the old 100.00% tool result
+  under hard-v5. It scores 25.00% JSON/tool validity, which is a more realistic
+  estimate of current strict tool-call reliability.
+- Continuing raw SFT for another 10k steps from the good checkpoint does not
+  solve tool reliability. It improves target-token accuracy and finds one better
+  broad-F1 continuation point at step 22000, but it worsens strict JSON/tool
+  validity.
+- The next production step should not be "more of the same SFT." The clean
+  direction is a tool-validity-aware objective: constrained decoding for tool
+  turns, a verifier/reward loop, or a split adapter/checkpoint policy where
+  broad engineering imitation and tool-call syntax are selected separately.
+
 GitHub corpus coverage:
 
 | Area | Count |

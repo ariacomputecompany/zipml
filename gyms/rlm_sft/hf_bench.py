@@ -309,6 +309,15 @@ def main() -> int:
         "snapshots": snapshots,
         "checkpoint_selection": select_checkpoints(
             [
+                {
+                    "event": "baseline",
+                    "optimizer_step": (
+                        int(resume["optimizer_step"]) if resume is not None else 0
+                    ),
+                    "elapsed_ms": 0.0,
+                    "metrics": summarize_eval(baseline),
+                    "evaluation": baseline,
+                },
                 *snapshots,
                 {
                     "event": "final",
