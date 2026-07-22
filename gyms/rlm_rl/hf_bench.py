@@ -47,6 +47,13 @@ def main() -> int:
     parser.add_argument("--updates", type=int, default=4)
     parser.add_argument("--tasks-per-update", type=int)
     parser.add_argument("--choices-per-prompt", type=int, default=3)
+    parser.add_argument(
+        "--replay-strategy",
+        choices=["preference", "quality"],
+        default="quality",
+    )
+    parser.add_argument("--policy-rollout-samples-per-update", type=int, default=2)
+    parser.add_argument("--rollout-generation-tokens", type=int, default=64)
     parser.add_argument("--checkpoint-every-steps", type=int, default=1)
     parser.add_argument("--eval-every-steps", type=int)
     parser.add_argument("--seed", type=int, default=1337)
@@ -213,6 +220,10 @@ def main() -> int:
             session_id,
             scheduled_train_tasks[update_index - 1],
             update_index,
+            replay_strategy=args.replay_strategy,
+            policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
+            rollout_generation_tokens=args.rollout_generation_tokens,
+            generation_prompt_tokens=args.generation_prompt_tokens,
         )
         update = run_update(runtime, session_id, update_index, replays, timings)
         update_event = {
@@ -221,6 +232,7 @@ def main() -> int:
             "optimizer_step": int(update["committed_step"]),
             "elapsed_ms": elapsed_ms(started_at),
             "run_update_ms": timings["run_updates_ms"][-1],
+            "replay_metrics": summarize_replays(replays),
         }
         progress.append(update_event)
         append_progress(progress_path, update_event)
@@ -293,6 +305,9 @@ def main() -> int:
         "tasks_per_update": len(scheduled_train_tasks[0]) if scheduled_train_tasks else 0,
         "eval_tasks": len(eval_tasks),
         "choices_per_prompt": args.choices_per_prompt,
+        "replay_strategy": args.replay_strategy,
+        "policy_rollout_samples_per_update": args.policy_rollout_samples_per_update,
+        "rollout_generation_tokens": args.rollout_generation_tokens,
         "seed": args.seed,
         "learning_rate": args.learning_rate,
         "kl_coef": args.kl_coef,
@@ -630,29 +645,51 @@ def build_replays(
     session_id: str,
     tasks: list[dict[str, Any]],
     update_index: int,
+    *,
+    replay_strategy: str,
+    policy_rollout_samples_per_update: int,
+    rollout_generation_tokens: int,
+    generation_prompt_tokens: int,
 ) -> list[dict[str, Any]]:
     loaded = runtime.rl.loaded_hf_sessions[session_id]
     replays: list[dict[str, Any]] = []
-    for task in tasks:
+    policy_generations = build_policy_generations(
+        loaded,
+        tasks,
+        max_policy_generations=(
+            policy_rollout_samples_per_update if replay_strategy == "quality" else 0
+        ),
+        max_generation_tokens=rollout_generation_tokens,
+        generation_prompt_tokens=generation_prompt_tokens,
+    )
+    for task_index, task in enumerate(tasks):
         samples: list[dict[str, Any]] = []
+        candidates = build_replay_candidates(
+            task,
+            policy_generated=policy_generations.get(task_index),
+            replay_strategy=replay_strategy,
+        )
         old_policy_logprobs = response_logprobs(
             runtime,
             loaded,
-            [(task["prompt"], completion) for completion in task["choices"]],
+            [(task["prompt"], candidate["completion"]) for candidate in candidates],
         )
-        for choice_index, completion in enumerate(task["choices"]):
-            reward = 1.0 if completion == task["target"] else -1.0
-            old_policy_logprob = old_policy_logprobs[choice_index]
+        for candidate_index, candidate in enumerate(candidates):
+            completion = str(candidate["completion"])
+            reward = float(candidate["reward"])
+            old_policy_logprob = old_policy_logprobs[candidate_index]
             samples.append(
                 {
-                    "prompt_id": f"{task['prompt_id']}:{choice_index}",
+                    "prompt_id": f"{task['prompt_id']}:{candidate_index}",
                     "prompt_text": task["prompt"],
                     "completion_text": completion,
                     "policy_logprob_micros": float_to_micros(old_policy_logprob),
                     "reference_logprob_micros": float_to_micros(old_policy_logprob),
                     "final_reward_micros": float_to_micros(reward),
-                    "verifier_verdict": "pass" if reward > 0 else "reject",
+                    "verifier_verdict": "pass" if reward > 0.0 else "reject",
                     "output_token_count": len(completion.split()),
+                    "candidate_source": candidate["source"],
+                    "quality_score": candidate.get("quality_score"),
                 }
             )
         replays.append(
@@ -662,6 +699,104 @@ def build_replays(
             }
         )
     return replays
+
+
+def build_policy_generations(
+    loaded: Any,
+    tasks: list[dict[str, Any]],
+    *,
+    max_policy_generations: int,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> dict[int, str]:
+    if max_policy_generations <= 0:
+        return {}
+    output: dict[int, str] = {}
+    loaded.policy_model.eval()
+    try:
+        for task_index, task in enumerate(tasks[:max_policy_generations]):
+            generated = generate_response(
+                loaded,
+                str(task["prompt"]),
+                max_generation_tokens=max_generation_tokens,
+                generation_prompt_tokens=generation_prompt_tokens,
+            )
+            if generated:
+                output[task_index] = generated
+    finally:
+        loaded.policy_model.train()
+    return output
+
+
+def build_replay_candidates(
+    task: dict[str, Any],
+    *,
+    policy_generated: str | None,
+    replay_strategy: str,
+) -> list[dict[str, Any]]:
+    prompt = str(task["prompt"])
+    target = str(task["target"])
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(completion: str, source: str, *, allow_duplicate: bool = False) -> None:
+        normalized = normalize_text(completion)
+        if not normalized and not allow_duplicate:
+            return
+        if normalized in seen and not allow_duplicate:
+            return
+        if normalized:
+            seen.add(normalized)
+        if replay_strategy == "preference":
+            reward = 1.0 if normalized == normalize_text(target) else -1.0
+            quality = None
+        else:
+            quality_payload = score_generation(prompt, target, completion)
+            reward = quality_reward(quality_payload)
+            quality = quality_payload
+        candidates.append(
+            {
+                "completion": completion,
+                "source": source,
+                "reward": reward,
+                "quality_score": quality,
+            }
+        )
+
+    add(target, "target")
+    for completion in task["choices"][1:]:
+        add(str(completion), "distractor")
+    if policy_generated is not None:
+        add(policy_generated, "policy_generation", allow_duplicate=True)
+    return candidates
+
+
+def quality_reward(score: dict[str, Any]) -> float:
+    reward = -1.0 + (2.0 * float(score.get("token_f1") or 0.0))
+    if bool(score.get("exact_match")):
+        reward += 0.5
+    if bool(score.get("json_expected")):
+        reward += 0.35 if bool(score.get("json_valid")) else -0.35
+    if bool(score.get("tool_schema_expected")):
+        reward += 0.35 if bool(score.get("tool_schema_valid")) else -0.35
+    reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
+    return max(-1.0, min(1.0, reward))
+
+
+def summarize_replays(replays: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    rewards: list[float] = []
+    for replay in replays:
+        for sample in replay["rollout_samples"]:
+            source = str(sample.get("candidate_source") or "unknown")
+            counts[source] = counts.get(source, 0) + 1
+            rewards.append(micros_to_float(int(sample["final_reward_micros"])))
+    return {
+        "candidate_counts": counts,
+        "mean_reward": mean(rewards),
+        "min_reward": min(rewards) if rewards else 0.0,
+        "max_reward": max(rewards) if rewards else 0.0,
+    }
 
 
 def run_update(
@@ -1055,6 +1190,10 @@ def append_progress(path: Path, row: dict[str, Any]) -> None:
 
 def float_to_micros(value: float) -> int:
     return int(round(value * 1_000_000.0))
+
+
+def micros_to_float(value: int) -> float:
+    return float(value) / 1_000_000.0
 
 
 def mean(values: list[float]) -> float:

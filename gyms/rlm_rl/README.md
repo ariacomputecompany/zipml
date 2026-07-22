@@ -70,3 +70,35 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_be
 ```
 
 The HF campaign runner writes `results/progress.jsonl` during the run and `results/latest.json` at completion. It reports both verifier-preference movement and direct greedy-generation metrics so RL changes can be judged against tangible model behavior, not only logprob shaping.
+
+Quality-shaped HF RL campaign:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-quality-rl \
+  --replay-strategy quality \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 64 \
+  --max-eval-samples 32 \
+  --updates 50 \
+  --tasks-per-update 6 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 12 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 1e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+The quality strategy adds online policy-generated completions to each replay group and rewards every candidate by direct output quality. The reward includes token overlap with the target answer, JSON validity, tool-call schema validity, exact-match credit, and a prompt-echo penalty. This is the preferred strategy after the first 200-update campaign showed reward-margin gains but worse direct generation quality.
