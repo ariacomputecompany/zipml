@@ -896,11 +896,13 @@ def build_policy_generations(
     loaded.policy_model.eval()
     try:
         for task_index, task in enumerate(tasks[:max_policy_generations]):
+            forced_prefix = tool_json_generation_prefix(str(task["target"]))
             generated = generate_response(
                 loaded,
                 str(task["prompt"]),
                 max_generation_tokens=max_generation_tokens,
                 generation_prompt_tokens=generation_prompt_tokens,
+                forced_prefix=forced_prefix,
             )
             if generated:
                 output[task_index] = generated
