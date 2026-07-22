@@ -88,7 +88,7 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_b
   --checkpoint-every-steps 1000 \
   --export-every-steps 5000 \
   --micro-batch-size 1 \
-  --max-sequence-length 256 \
+  --max-sequence-length 384 \
   --learning-rate 2e-4 \
   --format json
 ```

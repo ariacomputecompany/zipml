@@ -60,9 +60,6 @@ def main() -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
     train_samples = load_samples(args.train_jsonl, args.max_train_samples)
     eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples)
-    write_jsonl(work_dir / "train.jsonl", train_samples)
-    write_jsonl(work_dir / "eval.jsonl", eval_samples)
-
     started_at = time.perf_counter()
     model_path, download_ms = resolve_model_snapshot(
         args.model_id,
@@ -93,6 +90,16 @@ def main() -> int:
         work_dir=work_dir,
     )
     loaded = runtime.sft.loaded_hf_sessions[session_id]
+    dataset_report = filter_to_sequence_budget(
+        loaded,
+        train_samples=train_samples,
+        eval_samples=eval_samples,
+        max_sequence_length=args.max_sequence_length,
+    )
+    train_samples = dataset_report["train_samples"]
+    eval_samples = dataset_report["eval_samples"]
+    write_jsonl(work_dir / "train.jsonl", train_samples)
+    write_jsonl(work_dir / "eval.jsonl", eval_samples)
     baseline = evaluate(loaded, eval_samples, args.max_sequence_length)
     progress_path = work_dir / "results" / "progress.jsonl"
     append_progress(
@@ -233,6 +240,7 @@ def main() -> int:
         "revision": args.revision,
         "train_samples": len(train_samples),
         "eval_samples": len(eval_samples),
+        "dataset_filter": dataset_report["report"],
         "epochs": args.epochs,
         "max_optimizer_steps": args.max_optimizer_steps,
         "eval_every_steps": args.eval_every_steps,
@@ -502,6 +510,58 @@ def evaluate(loaded: Any, samples: list[dict[str, str]], max_sequence_length: in
         "token_accuracy": correct_tokens / max(total_tokens, 1),
         "generations": generations,
     }
+
+
+def filter_to_sequence_budget(
+    loaded: Any,
+    *,
+    train_samples: list[dict[str, str]],
+    eval_samples: list[dict[str, str]],
+    max_sequence_length: int,
+) -> dict[str, Any]:
+    filtered_train, dropped_train = filter_samples(loaded, train_samples, max_sequence_length)
+    filtered_eval, dropped_eval = filter_samples(loaded, eval_samples, max_sequence_length)
+    if not filtered_train:
+        raise ValueError("all train samples exceed max_sequence_length")
+    if not filtered_eval:
+        raise ValueError("all eval samples exceed max_sequence_length")
+    return {
+        "train_samples": filtered_train,
+        "eval_samples": filtered_eval,
+        "report": {
+            "max_sequence_length": max_sequence_length,
+            "input_train_samples": len(train_samples),
+            "kept_train_samples": len(filtered_train),
+            "dropped_train_samples": dropped_train,
+            "input_eval_samples": len(eval_samples),
+            "kept_eval_samples": len(filtered_eval),
+            "dropped_eval_samples": dropped_eval,
+        },
+    }
+
+
+def filter_samples(
+    loaded: Any,
+    samples: list[dict[str, str]],
+    max_sequence_length: int,
+) -> tuple[list[dict[str, str]], int]:
+    kept: list[dict[str, str]] = []
+    dropped = 0
+    for sample in samples:
+        if sample_token_length(loaded, sample) <= max_sequence_length:
+            kept.append(sample)
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+def sample_token_length(loaded: Any, sample: dict[str, str]) -> int:
+    prompt_ids = loaded.tokenizer.encode(str(sample["prompt"]), add_special_tokens=True)
+    response_ids = loaded.tokenizer.encode(str(sample["response"]), add_special_tokens=False)
+    eos_token_id = loaded.tokenizer.eos_token_id
+    if eos_token_id is not None:
+        response_ids = [*response_ids, int(eos_token_id)]
+    return len(prompt_ids) + len(response_ids)
 
 
 def prepare_hf_sample(loaded: Any, sample: dict[str, str], max_sequence_length: int) -> dict[str, Any]:
