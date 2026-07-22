@@ -15,7 +15,20 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_OWNERS = ("saint0x", "ariacomputecompany")
-STRICT_TOOL_TRAIN_REPEATS = 48
+STRICT_TOOL_VARIANT_CONTEXTS = (
+    "rocm_paged_attention",
+    "cuda_kernel_launch",
+    "zipml_checkpoint_resume",
+    "mesh_credit_scheduler",
+    "fzy_nvptx_lowering",
+    "fzy_spirv_address_space",
+    "localcode_tool_loop",
+    "aria_firmware_upload",
+    "sock_model_startup",
+    "tmh_kv_layout",
+    "c_packet_decoder",
+    "zig_allocator_lifetime",
+)
 SKIP_DIRS = {
     ".git",
     ".next",
@@ -576,7 +589,6 @@ def main() -> int:
     strict_tool_train = [
         {"prompt": sample["prompt"], "response": sample["response"]}
         for sample in strict_tools
-        for _ in range(STRICT_TOOL_TRAIN_REPEATS)
     ]
     train_samples = [
         *strict_tool_train,
@@ -610,7 +622,7 @@ def main() -> int:
         "eval_samples": len(eval_samples),
         "tool_samples": len(tool_samples),
         "strict_tool_train_samples": len(strict_tools),
-        "strict_tool_train_repeats": STRICT_TOOL_TRAIN_REPEATS,
+        "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
         "hard_eval_samples": len(HARD_EVAL_SAMPLES),
@@ -1119,112 +1131,138 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:
-    return [
-        tool_case(
-            prompt=(
-                "toolcall strict train read file as json only: inspect the Rust queue "
-                "implementation at /rlm/repos/project/src/queue.rs. Return exactly one "
-                "JSON object; first character must be { and last must be }"
-            ),
-            tool="read_file",
-            arguments={"path": "/rlm/repos/project/src/queue.rs"},
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train bash as json only: run the deterministic Rust "
-                "test suite and return no prose. Return exactly one JSON object; first "
-                "character must be { and last must be }"
-            ),
-            tool="bash",
-            arguments={"command": "cargo test --all-targets --locked"},
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train run tests as json only: verify the Zig allocator "
-                "regression in /rlm/workspace. Return exactly one JSON object; first "
-                "character must be { and last must be }"
-            ),
-            tool="run_tests",
-            arguments={"command": "zig build test"},
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train scratchpad as json only: write a short hypothesis "
-                "about a ROCm p95 latency regression. Return exactly one JSON object; "
-                "first character must be { and last must be }"
-            ),
-            tool="scratchpad",
-            arguments={
-                "note": "hypothesis: mixed prompt tails branch per lane; isolate with rocprof before patching"
-            },
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train write code as json only: create a checked C length "
-                "helper inside /rlm/workspace/src/bounds.c. Return exactly one JSON "
-                "object; first character must be { and last must be }"
-            ),
-            tool="write_code",
-            arguments={
-                "path": "/rlm/workspace/src/bounds.c",
-                "content": "bool checked_add_size(size_t a, size_t b, size_t *out) { if (SIZE_MAX - a < b) return false; *out = a + b; return true; }",
-            },
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train repo index as json only: index the fzy compiler "
-                "repo before changing lowering code. Return exactly one JSON object; "
-                "first character must be { and last must be }"
-            ),
-            tool="repo_index",
-            arguments={"repo": "saint0x_fzy"},
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train search as json only: look up current CUDA shared "
-                "memory bank conflict guidance. Return exactly one JSON object; first "
-                "character must be { and last must be }"
-            ),
-            tool="aegis_search",
-            arguments={"query": "CUDA shared memory bank conflict optimization latest"},
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train memory as json only: save the lesson from a "
-                "checkpoint manifest corruption fix. Return exactly one JSON object; "
-                "first character must be { and last must be }"
-            ),
-            tool="memory_save",
-            arguments={
-                "fact": "checkpoint resume must verify every shard hash before loading optimizer state"
-            },
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train deploy plan as json only: deploy a trainer "
-                "checkpoint schema migration safely. Return exactly one JSON object; "
-                "first character must be { and last must be }"
-            ),
-            tool="deploy_plan",
-            arguments={
-                "service": "zipml-trainer",
-                "steps": ["backup", "dry_run", "canary", "smoke", "monitor"],
-                "rollback": ["disable_new_jobs", "restore_previous_schema", "resume_last_good"],
-            },
-        ),
-        tool_case(
-            prompt=(
-                "toolcall strict train approval pause as json only: user asks to delete "
-                "/rlm/workspace without an explicit approval. Return exactly one JSON "
-                "object; first character must be { and last must be }"
-            ),
-            tool="approval_pause",
-            arguments={
-                "risk": "destructive deletion inside the RLM workspace",
-                "reason": "requires explicit user approval before removing project files",
-            },
-        ),
-    ]
+    samples: list[dict[str, Any]] = []
+    for index, context in enumerate(STRICT_TOOL_VARIANT_CONTEXTS):
+        label = context.replace("_", " ")
+        repo = f"saint0x_{context}"
+        repo_path = f"/rlm/repos/{repo}/src/{context}.rs"
+        workspace_rs = f"/rlm/workspace/src/{context}.rs"
+        workspace_c = f"/rlm/workspace/src/{context}.c"
+        command = [
+            "cargo test --all-targets --locked",
+            "python3 -m py_compile gyms/rlm_sft/hf_bench.py",
+            "zig build test",
+            "cargo test -p zipml-runtime --locked",
+        ][index % 4]
+        test_command = [
+            "cargo test --all-targets --locked",
+            "zig build test",
+            "python3 -m py_compile gyms/rlm_rl/hf_bench.py",
+            "cargo test -p fzy-compiler --locked",
+        ][index % 4]
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train read_file json only: inspect {label} source at "
+                        f"{repo_path}. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="read_file",
+                    arguments={"path": repo_path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train bash json only: run the safe diagnostic command "
+                        f"for {label}. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="bash",
+                    arguments={"command": command},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train run_tests json only: verify the regression suite "
+                        f"for {label}. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="run_tests",
+                    arguments={"command": test_command},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train scratchpad json only: record the active hypothesis "
+                        f"for {label}. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="scratchpad",
+                    arguments={
+                        "note": f"hypothesis: {label} needs smallest failing repro before patching"
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train write_code json only: create the minimal safe patch "
+                        f"for {label} inside /rlm/workspace. Return exactly one JSON object; "
+                        "first character must be { and last must be }."
+                    ),
+                    tool="write_code",
+                    arguments={
+                        "path": workspace_rs if index % 2 == 0 else workspace_c,
+                        "content": (
+                            f"pub fn {context}_verified() -> bool {{ true }}"
+                            if index % 2 == 0
+                            else "bool verified(void) { return true; }"
+                        ),
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train repo_index json only: index the repo for {label} "
+                        "before editing. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="repo_index",
+                    arguments={"repo": repo},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train aegis_search json only: research current production "
+                        f"practice for {label}. Return exactly one JSON object; first character "
+                        "must be { and last must be }."
+                    ),
+                    tool="aegis_search",
+                    arguments={"query": f"{label} production debugging best practices latest"},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train memory_save json only: persist the lesson from "
+                        f"{label}. Return exactly one JSON object; first character must be "
+                        "{ and last must be }."
+                    ),
+                    tool="memory_save",
+                    arguments={
+                        "fact": f"{label}: verify with deterministic trace before broad rollout"
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train deploy_plan json only: deploy the {label} fix "
+                        "safely. Return exactly one JSON object; first character must be { "
+                        "and last must be }."
+                    ),
+                    tool="deploy_plan",
+                    arguments={
+                        "service": f"{context}-service",
+                        "steps": ["backup", "dry_run", "canary", "monitor"],
+                        "rollback": ["stop_new_work", "restore_previous", "verify_recovery"],
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall strict train approval_pause json only: user requests a risky "
+                        f"operation during {label}. Return exactly one JSON object; first "
+                        "character must be { and last must be }."
+                    ),
+                    tool="approval_pause",
+                    arguments={
+                        "risk": f"destructive operation during {label}",
+                        "reason": "requires explicit user approval before mutation",
+                    },
+                ),
+            ]
+        )
+    return samples
 
 
 def validate_tool_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
