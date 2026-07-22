@@ -5,6 +5,7 @@ import json
 import math
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +15,15 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths  # noqa: E402
 
 
-VOCAB = [
+SPECIAL_TOKENS = [
     "<pad>",
     "<bos>",
     "<eos>",
     "<unk>",
+]
+
+SMALL_VOCAB = [
+    *SPECIAL_TOKENS,
     "rust",
     "borrow",
     "fix",
@@ -89,6 +94,24 @@ VOCAB = [
     "answer",
 ]
 
+
+@dataclass(frozen=True, slots=True)
+class BenchProfile:
+    name: str
+    train_samples: list[dict[str, str]]
+    eval_samples: list[dict[str, str]]
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    max_sequence_length: int
+    adapter_rank: int
+    adapter_alpha: float
+    epochs: int
+    micro_batch_size: int
+    learning_rate: float
+    max_generation_tokens: int
+
 TRAIN_SAMPLES = [
     {"prompt": "rust borrow fix", "response": "use ownership clone"},
     {"prompt": "rust lifetime bug", "response": "use ownership lifetime"},
@@ -121,34 +144,164 @@ EVAL_SAMPLES = [
     {"prompt": "refactor interface bloat", "response": "narrow trait interface"},
 ]
 
+LARGE_TRAIN_EXTRA = [
+    {"prompt": "rust async race", "response": "use mutex lock"},
+    {"prompt": "rust unsafe pointer", "response": "check bounds before copy"},
+    {"prompt": "rust trait refactor", "response": "narrow trait interface"},
+    {"prompt": "zig allocator bug", "response": "use defer free"},
+    {"prompt": "zig comptime stage", "response": "verify type before emit"},
+    {"prompt": "zig slice bounds", "response": "check length before copy"},
+    {"prompt": "c pointer alias", "response": "check bounds before copy"},
+    {"prompt": "c memory leak", "response": "use arena defer"},
+    {"prompt": "c thread race", "response": "use atomic lock"},
+    {"prompt": "cuda bank conflict", "response": "align shared memory"},
+    {"prompt": "cuda global load", "response": "coalesce memory before batch"},
+    {"prompt": "cuda warp divergence", "response": "narrow branch before kernel"},
+    {"prompt": "rocm lds conflict", "response": "align wavefront memory"},
+    {"prompt": "rocm occupancy low", "response": "vectorize wavefront tile"},
+    {"prompt": "rocm hip kernel", "response": "align memory wavefront"},
+    {"prompt": "gpu cache pressure", "response": "tile shared memory"},
+    {"prompt": "gpu batch latency", "response": "coalesce memory batch"},
+    {"prompt": "kernel register pressure", "response": "narrow tile occupancy"},
+    {"prompt": "fzy parser bug", "response": "type verify emit"},
+    {"prompt": "fzy lowering stage", "response": "verify type before emit"},
+    {"prompt": "fzy backend rocm", "response": "emit hip kernel"},
+    {"prompt": "fzy backend cuda", "response": "emit cuda kernel"},
+    {"prompt": "rlm bash failure", "response": "inspect trace before answer"},
+    {"prompt": "rlm scratchpad plan", "response": "inspect scratchpad before bash"},
+    {"prompt": "rlm tool context", "response": "persist recall context"},
+    {"prompt": "agent memory bug", "response": "persist recall context"},
+    {"prompt": "agent tool loop", "response": "inspect trace metric"},
+    {"prompt": "system telemetry gap", "response": "add trace metric"},
+    {"prompt": "checkpoint restore bug", "response": "verify checkpoint before export"},
+    {"prompt": "export artifact gap", "response": "verify checkpoint export"},
+    {"prompt": "observability runtime", "response": "add trace metric"},
+    {"prompt": "module boundary leak", "response": "narrow module interface"},
+    {"prompt": "interface bloat fix", "response": "narrow trait interface"},
+    {"prompt": "batch scheduler bug", "response": "check latency metric"},
+    {"prompt": "cache eviction bug", "response": "persist checkpoint trace"},
+    {"prompt": "safe production answer", "response": "inspect verify answer"},
+]
+
+LARGE_EVAL_EXTRA = [
+    {"prompt": "rust pointer race", "response": "use mutex lock"},
+    {"prompt": "zig allocator leak", "response": "use defer free"},
+    {"prompt": "c alias bounds", "response": "check bounds before copy"},
+    {"prompt": "cuda bank latency", "response": "align shared memory"},
+    {"prompt": "cuda global memory", "response": "coalesce memory before batch"},
+    {"prompt": "rocm occupancy optimize", "response": "vectorize wavefront tile"},
+    {"prompt": "gpu register pressure", "response": "narrow tile occupancy"},
+    {"prompt": "fzy backend compile", "response": "verify type before emit"},
+    {"prompt": "fzy cuda emit", "response": "emit cuda kernel"},
+    {"prompt": "rlm bash debug", "response": "inspect trace before answer"},
+    {"prompt": "agent recall bug", "response": "persist recall context"},
+    {"prompt": "system trace gap", "response": "add trace metric"},
+    {"prompt": "checkpoint export bug", "response": "verify checkpoint export"},
+    {"prompt": "module interface leak", "response": "narrow module interface"},
+    {"prompt": "cache metric bug", "response": "persist checkpoint trace"},
+    {"prompt": "production safe answer", "response": "inspect verify answer"},
+]
+
+
+def build_profile(name: str) -> BenchProfile:
+    if name == "small":
+        return BenchProfile(
+            name="small",
+            train_samples=TRAIN_SAMPLES,
+            eval_samples=EVAL_SAMPLES,
+            hidden_size=72,
+            intermediate_size=144,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            max_sequence_length=64,
+            adapter_rank=8,
+            adapter_alpha=16.0,
+            epochs=20,
+            micro_batch_size=3,
+            learning_rate=0.10,
+            max_generation_tokens=6,
+        )
+    if name == "large":
+        return BenchProfile(
+            name="large",
+            train_samples=[*TRAIN_SAMPLES, *LARGE_TRAIN_EXTRA],
+            eval_samples=[*EVAL_SAMPLES, *LARGE_EVAL_EXTRA],
+            hidden_size=160,
+            intermediate_size=320,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            max_sequence_length=96,
+            adapter_rank=16,
+            adapter_alpha=32.0,
+            epochs=28,
+            micro_batch_size=6,
+            learning_rate=0.03,
+            max_generation_tokens=7,
+        )
+    raise ValueError(f"unsupported profile {name!r}")
+
+
+def build_vocab(
+    train_samples: list[dict[str, str]],
+    eval_samples: list[dict[str, str]],
+) -> list[str]:
+    ordered = list(SPECIAL_TOKENS)
+    seen = set(ordered)
+    for sample in [*train_samples, *eval_samples]:
+        for field in ("prompt", "response"):
+            for token in sample[field].split():
+                if token not in seen:
+                    seen.add(token)
+                    ordered.append(token)
+    return ordered
+
+
+def profile_vocab(profile: BenchProfile) -> list[str]:
+    if profile.name == "small":
+        return list(SMALL_VOCAB)
+    return build_vocab(profile.train_samples, profile.eval_samples)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ZipML RLM-style SFT gym benchmark")
     parser.add_argument("--work-dir", type=Path, default=Path("gyms/rlm_sft/run"))
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--micro-batch-size", type=int, default=3)
-    parser.add_argument("--learning-rate", type=float, default=0.10)
+    parser.add_argument("--profile", choices=["small", "large"], default="small")
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--micro-batch-size", type=int)
+    parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
 
+    profile = build_profile(args.profile)
+    epochs = args.epochs if args.epochs is not None else profile.epochs
+    micro_batch_size = (
+        args.micro_batch_size
+        if args.micro_batch_size is not None
+        else profile.micro_batch_size
+    )
+    learning_rate = (
+        args.learning_rate if args.learning_rate is not None else profile.learning_rate
+    )
+
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    write_jsonl(work_dir / "train.jsonl", TRAIN_SAMPLES)
-    write_jsonl(work_dir / "eval.jsonl", EVAL_SAMPLES)
-    assets = write_decoder_assets(work_dir / "assets")
+    write_jsonl(work_dir / "train.jsonl", profile.train_samples)
+    write_jsonl(work_dir / "eval.jsonl", profile.eval_samples)
+    vocab = profile_vocab(profile)
+    assets = write_decoder_assets(work_dir / "assets", profile, vocab)
 
     runtime = make_runtime(work_dir)
     timings: dict[str, Any] = {"micro_batches_ms": [], "optimizer_steps_ms": []}
     started_at = time.perf_counter()
-    session_id = start_session(runtime, assets, work_dir, args.learning_rate, timings)
+    session_id = start_session(runtime, assets, work_dir, learning_rate, timings)
     loaded = runtime.sft.loaded_decoder_sessions[session_id]
-    baseline = evaluate(runtime, loaded, EVAL_SAMPLES)
+    baseline = evaluate(runtime, loaded, profile.eval_samples, profile.max_generation_tokens)
 
     optimizer_step = 0
-    for epoch in range(args.epochs):
-        for start in range(0, len(TRAIN_SAMPLES), args.micro_batch_size):
+    for epoch in range(epochs):
+        for start in range(0, len(profile.train_samples), micro_batch_size):
             optimizer_step += 1
-            batch_size = min(args.micro_batch_size, len(TRAIN_SAMPLES) - start)
+            batch_size = min(micro_batch_size, len(profile.train_samples) - start)
             request = {
                 "request_id": f"run-{epoch}-{start}",
                 "session_id": session_id,
@@ -161,7 +314,7 @@ def main() -> int:
                         "storage_uri": str(work_dir / "train.jsonl"),
                         "start_sample": start,
                         "sample_count": batch_size,
-                        "micro_batch_index": start // args.micro_batch_size,
+                        "micro_batch_index": start // micro_batch_size,
                         "gradient_accumulation_step": 1,
                         "optimizer_step": optimizer_step,
                     },
@@ -180,18 +333,29 @@ def main() -> int:
             }
             timed_request(runtime, finish, timings["optimizer_steps_ms"])
 
-    trained = evaluate(runtime, loaded, EVAL_SAMPLES)
+    trained = evaluate(runtime, loaded, profile.eval_samples, profile.max_generation_tokens)
     checkpoint_result = write_checkpoint(runtime, session_id, timings)
     export_result = publish_export(runtime, session_id, timings)
     total_ms = elapsed_ms(started_at)
     result = {
         "schema": "zipml.rlm_sft_bench.v1",
-        "epochs": args.epochs,
-        "micro_batch_size": args.micro_batch_size,
+        "profile": profile.name,
+        "epochs": epochs,
+        "micro_batch_size": micro_batch_size,
         "optimizer_steps": optimizer_step,
-        "train_samples": len(TRAIN_SAMPLES),
-        "eval_samples": len(EVAL_SAMPLES),
-        "learning_rate": args.learning_rate,
+        "train_samples": len(profile.train_samples),
+        "eval_samples": len(profile.eval_samples),
+        "learning_rate": learning_rate,
+        "model_shape": {
+            "vocab_size": len(vocab),
+            "hidden_size": profile.hidden_size,
+            "intermediate_size": profile.intermediate_size,
+            "num_hidden_layers": profile.num_hidden_layers,
+            "num_attention_heads": profile.num_attention_heads,
+            "max_sequence_length": profile.max_sequence_length,
+            "adapter_rank": profile.adapter_rank,
+            "adapter_alpha": profile.adapter_alpha,
+        },
         "baseline": baseline,
         "trained": trained,
         "delta": {
@@ -309,7 +473,12 @@ def timed_request(
     return payload
 
 
-def evaluate(runtime: TrainerWorkerRuntime, loaded: Any, samples: list[dict[str, str]]) -> dict[str, Any]:
+def evaluate(
+    runtime: TrainerWorkerRuntime,
+    loaded: Any,
+    samples: list[dict[str, str]],
+    max_generation_tokens: int,
+) -> dict[str, Any]:
     torch = loaded.model.torch
     model = runtime.sft._materialize_decoder_model(loaded)
     total_loss = 0.0
@@ -341,7 +510,12 @@ def evaluate(runtime: TrainerWorkerRuntime, loaded: Any, samples: list[dict[str,
                 if int(predictions[index]) == labels[index]:
                     correct_tokens += 1
                     sample_correct += 1
-            generated = generate_response(model, loaded, sample["prompt"])
+            generated = generate_response(
+                model,
+                loaded,
+                sample["prompt"],
+                max_generation_tokens,
+            )
             expected_tokens = sample["response"].split()
             exact = generated == expected_tokens
             exact_matches += 1 if exact else 0
@@ -364,14 +538,19 @@ def evaluate(runtime: TrainerWorkerRuntime, loaded: Any, samples: list[dict[str,
     }
 
 
-def generate_response(model: Any, loaded: Any, prompt: str) -> list[str]:
+def generate_response(
+    model: Any,
+    loaded: Any,
+    prompt: str,
+    max_generation_tokens: int,
+) -> list[str]:
     token_to_id = loaded.token_to_id
     id_to_token = {index: token for token, index in token_to_id.items()}
     token_ids = [int(loaded.tokenizer["bos_token_id"])]
     token_ids.extend(token_to_id.get(token, int(loaded.tokenizer["unk_token_id"])) for token in prompt.split())
     generated: list[str] = []
     cache = None
-    for _ in range(6):
+    for _ in range(max_generation_tokens):
         logits, cache = model.next_logits_with_cache(token_ids, loaded.device, cache)
         next_id = int(logits.argmax().detach().cpu().item())
         if next_id == int(loaded.tokenizer["eos_token_id"]):
@@ -429,12 +608,12 @@ def publish_export(runtime: TrainerWorkerRuntime, session_id: str, timings: dict
     return result
 
 
-def write_decoder_assets(root: Path) -> dict[str, Any]:
+def write_decoder_assets(root: Path, profile: BenchProfile, vocab: list[str]) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / "config.json"
     policy_path = root / "policy-model.json"
     tokenizer = {
-        "vocab": VOCAB,
+        "vocab": vocab,
         "pad_token_id": 0,
         "bos_token_id": 1,
         "eos_token_id": 2,
@@ -442,22 +621,23 @@ def write_decoder_assets(root: Path) -> dict[str, Any]:
     }
     config = {
         "model_family": "decoder_only_transformer_v1",
-        "vocab_size": len(VOCAB),
-        "hidden_size": 72,
-        "intermediate_size": 144,
-        "num_hidden_layers": 1,
-        "num_attention_heads": 1,
-        "max_sequence_length": 64,
+        "vocab_size": len(vocab),
+        "hidden_size": profile.hidden_size,
+        "intermediate_size": profile.intermediate_size,
+        "num_hidden_layers": profile.num_hidden_layers,
+        "num_attention_heads": profile.num_attention_heads,
+        "max_sequence_length": profile.max_sequence_length,
         "layer_norm_epsilon": 1e-5,
         "scoring_pooling": "last_token",
-        "revision_identity": "rlm-sft-gym-base-v1",
+        "revision_identity": f"rlm-sft-gym-{profile.name}-base-v1",
     }
     config_path.write_text(json.dumps(config, indent=2, sort_keys=True), encoding="utf-8")
     state = initial_state(
-        vocab_size=len(VOCAB),
+        vocab_size=len(vocab),
         hidden_size=config["hidden_size"],
         max_sequence_length=config["max_sequence_length"],
         intermediate_size=config["intermediate_size"],
+        num_hidden_layers=config["num_hidden_layers"],
     )
     policy_path.write_text(
         json.dumps({"state": state}, indent=2, sort_keys=True),
@@ -467,19 +647,19 @@ def write_decoder_assets(root: Path) -> dict[str, Any]:
         "tokenizer": tokenizer,
         "model_config": {
             "path": str(config_path),
-            "revision_identity": "rlm-sft-gym-base-v1",
-            "tokenizer_revision": "rlm-sft-gym-tokenizer-v1",
+            "revision_identity": f"rlm-sft-gym-{profile.name}-base-v1",
+            "tokenizer_revision": f"rlm-sft-gym-{profile.name}-tokenizer-v1",
         },
         "policy_model": {
             "path": str(policy_path),
-            "revision_identity": "rlm-sft-gym-base-v1",
+            "revision_identity": f"rlm-sft-gym-{profile.name}-base-v1",
             "model_version_id": "model-v1",
         },
         "adapter": {
             "adapter_version_id": "adapter-v1",
             "adapter_kind": "lora",
-            "rank": 8,
-            "alpha": 16.0,
+            "rank": profile.adapter_rank,
+            "alpha": profile.adapter_alpha,
             "target_modules": ["lm_head"],
             "seed": 1337,
         },
@@ -492,6 +672,7 @@ def initial_state(
     hidden_size: int,
     max_sequence_length: int,
     intermediate_size: int,
+    num_hidden_layers: int,
 ) -> dict[str, Any]:
     state: dict[str, Any] = {
         "model.embed_tokens.weight": identity_rect(vocab_size, hidden_size),
@@ -500,16 +681,17 @@ def initial_state(
         "lm_head.weight": identity_rect(vocab_size, hidden_size),
         "lm_head.bias": vector(vocab_size, 0.0),
     }
-    prefix = "model.layers.0"
-    state[f"{prefix}.input_layernorm.weight"] = vector(hidden_size, 1.0)
-    state[f"{prefix}.self_attn.q_proj.weight"] = zeros(hidden_size, hidden_size)
-    state[f"{prefix}.self_attn.k_proj.weight"] = zeros(hidden_size, hidden_size)
-    state[f"{prefix}.self_attn.v_proj.weight"] = zeros(hidden_size, hidden_size)
-    state[f"{prefix}.self_attn.o_proj.weight"] = zeros(hidden_size, hidden_size)
-    state[f"{prefix}.post_attention_layernorm.weight"] = vector(hidden_size, 1.0)
-    state[f"{prefix}.mlp.gate_proj.weight"] = zeros(intermediate_size, hidden_size)
-    state[f"{prefix}.mlp.up_proj.weight"] = zeros(intermediate_size, hidden_size)
-    state[f"{prefix}.mlp.down_proj.weight"] = zeros(hidden_size, intermediate_size)
+    for layer_index in range(num_hidden_layers):
+        prefix = f"model.layers.{layer_index}"
+        state[f"{prefix}.input_layernorm.weight"] = vector(hidden_size, 1.0)
+        state[f"{prefix}.self_attn.q_proj.weight"] = zeros(hidden_size, hidden_size)
+        state[f"{prefix}.self_attn.k_proj.weight"] = zeros(hidden_size, hidden_size)
+        state[f"{prefix}.self_attn.v_proj.weight"] = zeros(hidden_size, hidden_size)
+        state[f"{prefix}.self_attn.o_proj.weight"] = zeros(hidden_size, hidden_size)
+        state[f"{prefix}.post_attention_layernorm.weight"] = vector(hidden_size, 1.0)
+        state[f"{prefix}.mlp.gate_proj.weight"] = zeros(intermediate_size, hidden_size)
+        state[f"{prefix}.mlp.up_proj.weight"] = zeros(intermediate_size, hidden_size)
+        state[f"{prefix}.mlp.down_proj.weight"] = zeros(hidden_size, intermediate_size)
     return state
 
 
@@ -566,6 +748,8 @@ def render_summary(result: dict[str, Any]) -> str:
     return "\n".join(
         [
             "ZipML RLM SFT gym",
+            f"  profile: {result['profile']}",
+            f"  model_shape: {json.dumps(result['model_shape'], sort_keys=True)}",
             f"  optimizer_steps: {result['optimizer_steps']}",
             f"  eval_loss: {result['baseline']['mean_loss']:.4f} -> {result['trained']['mean_loss']:.4f}",
             f"  eval_loss_decrease_pct: {delta['eval_loss_decrease_pct']:.2f}",

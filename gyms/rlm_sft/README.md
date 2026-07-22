@@ -16,9 +16,18 @@ Run from the repository root:
 PYTHONPATH=python python3 gyms/rlm_sft/bench.py --format json
 ```
 
+Profiles:
+
+- `small`: fixed-vocabulary regression profile matching the original benchmark.
+- `large`: larger corpus, larger decoder-only asset, and tuned schedule for a
+  stronger production-shaped signal.
+
+```bash
+PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile large --format json
+```
+
 Outputs:
 
 - `gyms/rlm_sft/run/results/latest.json`
 - `gyms/rlm_sft/run/artifacts/checkpoints/ckpt-final/training_state.pt`
 - `gyms/rlm_sft/run/artifacts/exports/adapter-export-final/model.pt`
-
