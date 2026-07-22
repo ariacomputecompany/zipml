@@ -41,6 +41,7 @@ def main() -> int:
     parser.add_argument("--train-jsonl", type=Path, required=True)
     parser.add_argument("--eval-jsonl", type=Path, required=True)
     parser.add_argument("--initial-adapter-state-path", type=Path)
+    parser.add_argument("--resume-checkpoint-path", type=Path)
     parser.add_argument("--max-train-samples", type=int, default=8)
     parser.add_argument("--max-eval-samples", type=int, default=12)
     parser.add_argument("--updates", type=int, default=4)
@@ -122,12 +123,33 @@ def main() -> int:
         timings=timings,
         work_dir=work_dir,
     )
+    restored: dict[str, Any] | None = None
+    if args.resume_checkpoint_path is not None:
+        append_progress(
+            progress_path,
+            {
+                "event": "restore_checkpoint_begin",
+                "elapsed_ms": elapsed_ms(started_at),
+                "checkpoint_path": str(args.resume_checkpoint_path),
+            },
+        )
+        restored = restore_checkpoint(runtime, session_id, args.resume_checkpoint_path)
+        append_progress(
+            progress_path,
+            {
+                "event": "restore_checkpoint_complete",
+                "elapsed_ms": elapsed_ms(started_at),
+                "checkpoint_path": restored["checkpoint_path"],
+                "optimizer_step": restored["optimizer_step"],
+            },
+        )
     append_progress(
         progress_path,
         {
             "event": "start_session_complete",
             "elapsed_ms": elapsed_ms(started_at),
             "start_session_ms": timings["start_session_ms"],
+            "restored_optimizer_step": None if restored is None else restored["optimizer_step"],
         },
     )
     train_tasks = build_tasks(train_samples, args.choices_per_prompt)
@@ -278,6 +300,8 @@ def main() -> int:
         "initial_adapter_state_path": (
             None if args.initial_adapter_state_path is None else str(args.initial_adapter_state_path)
         ),
+        "resumed_from": None if restored is None else restored["checkpoint_path"],
+        "restored_optimizer_step": None if restored is None else restored["optimizer_step"],
         "download_ms": download_ms,
         "baseline": baseline,
         "trained": trained,
@@ -503,6 +527,29 @@ def load_samples(path: Path, limit: int) -> list[dict[str, str]]:
     if not output:
         raise ValueError(f"{path} did not contain usable samples")
     return output
+
+
+def restore_checkpoint(
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
+    checkpoint_path: Path,
+) -> dict[str, Any]:
+    return timed_request(
+        runtime,
+        {
+            "request_id": f"hf-rl-restore-{checkpoint_path.parent.name}",
+            "session_id": session_id,
+            "method": "restore_checkpoint",
+            "payload": {
+                "trainer_kind": "rl",
+                "checkpoint": {
+                    "record": {"checkpoint_id": checkpoint_path.parent.name},
+                    "training_state_path": str(checkpoint_path.resolve()),
+                },
+            },
+        },
+        None,
+    )
 
 
 def build_tasks(
