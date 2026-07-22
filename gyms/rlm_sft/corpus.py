@@ -538,9 +538,12 @@ def main() -> int:
     parser.add_argument("--clone", action="store_true")
     parser.add_argument(
         "--focus",
-        choices=["full", "file_repo_boundary"],
+        choices=["full", "file_repo_boundary", "canonical_tool_confusions"],
         default="full",
-        help="emit either the full mixed corpus or a focused production tool-boundary stage",
+        help=(
+            "emit the full mixed corpus, a focused file/repo boundary stage, "
+            "or a focused canonical tool-confusion stage"
+        ),
     )
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
@@ -581,10 +584,12 @@ def main() -> int:
     strict_tools = strict_tool_train_samples()
     intent_contrast_tools = strict_tool_intent_contrast_samples()
     file_repo_boundary_tools = strict_file_repo_boundary_samples()
+    canonical_confusion_tools = strict_canonical_tool_confusion_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
     tool_samples.extend(file_repo_boundary_tools)
+    tool_samples.extend(canonical_confusion_tools)
     tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
@@ -604,6 +609,11 @@ def main() -> int:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in file_repo_boundary_tools
+        ]
+    elif args.focus == "canonical_tool_confusions":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in canonical_confusion_tools
         ]
     else:
         train_samples = [
@@ -641,6 +651,7 @@ def main() -> int:
         "strict_tool_train_samples": len(strict_tools),
         "strict_tool_intent_contrast_samples": len(intent_contrast_tools),
         "strict_file_repo_boundary_samples": len(file_repo_boundary_tools),
+        "strict_canonical_tool_confusion_samples": len(canonical_confusion_tools),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1396,6 +1407,120 @@ def strict_file_repo_boundary_samples() -> list[dict[str, Any]]:
                     ),
                     tool="repo_index",
                     arguments={"repo": repo},
+                ),
+            ]
+        )
+    return samples
+
+
+def strict_canonical_tool_confusion_samples() -> list[dict[str, Any]]:
+    file_cases = [
+        ("project", "/rlm/repos/project/src/main.rs", "main source file"),
+        ("project", "/rlm/repos/project/src/lib.rs", "library entrypoint"),
+        ("zipml", "/rlm/repos/zipml/python/torch_worker/sft.py", "SFT worker"),
+        ("zipml", "/rlm/repos/zipml/python/torch_worker/rl.py", "RL worker"),
+        ("localcode", "/rlm/repos/localcode/crates/runtime/src/tools.rs", "tool runtime"),
+        ("fozzy", "/rlm/repos/fozzy/crates/runner/src/replay.rs", "replay runner"),
+        ("sock", "/rlm/repos/sock/engine/src/cli.rs", "CLI dispatch"),
+        ("mesh", "/rlm/repos/mesh/crates/runtime/src/placement.rs", "placement runtime"),
+    ]
+    deploy_cases = [
+        (
+            "zipml-worker",
+            ["run_tests", "canary", "smoke"],
+            ["stop_traffic", "restore_previous"],
+            "worker rollout",
+        ),
+        (
+            "zipml-trainer",
+            ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+            ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+            "trainer resume fix",
+        ),
+        (
+            "sock-server",
+            ["build", "serve_smoke", "inference_probe", "latency_watch"],
+            ["kill_new_server", "restore_previous_model", "verify_endpoint"],
+            "model server update",
+        ),
+        (
+            "aria-firmware",
+            ["arc_check", "arc_build", "upload_local", "tool_smoke"],
+            ["pause_runtime", "restore_previous_bundle", "verify_tools"],
+            "firmware upload",
+        ),
+    ]
+    samples: list[dict[str, Any]] = []
+    for repo, path, concern in file_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=f"toolcall read repo file {path}",
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall canonical train read_file json only: read the exact file {path} "
+                        f"for {concern}. Even though the repo is {repo}, a concrete /rlm/repos path "
+                        "requires read_file, never repo_index. Return exactly one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall canonical train read_file json only: open {path}; do not build "
+                        "a repository map first, do not call repo_index, and do not change the path. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall canonical train repo_index json only: map repo {repo} because "
+                        "the user asked for repository structure and did not provide a concrete "
+                        "/rlm/repos file path. Return exactly one JSON object."
+                    ),
+                    tool="repo_index",
+                    arguments={"repo": repo},
+                ),
+                tool_case(
+                    prompt=f"toolcall deterministic repo index for {repo}",
+                    tool="repo_index",
+                    arguments={"repo": repo},
+                ),
+            ]
+        )
+    for service, steps, rollback, concern in deploy_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall deploy safely service {service} steps {' '.join(steps)} "
+                        f"rollback {' '.join(rollback)}"
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall canonical train deploy_plan json only: safely deploy service {service} "
+                        f"for {concern} with steps {' '.join(steps)} and rollback {' '.join(rollback)}. "
+                        "The canonical rollout tool is deploy_plan, not deploy. Return exactly one JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall canonical train deploy_plan json only: create a non-executing rollout "
+                        f"plan for {service}; include steps {' '.join(steps)} and rollback {' '.join(rollback)}. "
+                        "Do not execute commands and do not emit a deploy tool. Return exactly one JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
                 ),
             ]
         )

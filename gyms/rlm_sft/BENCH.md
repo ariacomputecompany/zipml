@@ -59,6 +59,65 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-22 - Hard-v14 Shorthand Canonical Confusion Probe From Hard-v11 Checkpoint
+
+Status: not promoted. This run added shorthand training examples for the exact
+canonical dispatch confusions exposed by the corrected v12 eval surface:
+`read_file` vs `repo_index` and `deploy_plan` vs the invalid non-canonical
+`deploy` shape. The SFT bench now records an explicit `artifacts.recommended`
+checkpoint selected by tool-safe generation metrics; for this run it correctly
+points back to the resumed hard-v11 checkpoint.
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `3.8315` | `3.7420` | `-2.34%` |
+| Token accuracy | `60.91%` | `62.01%` | `+1.10pp` / `+1.81%` |
+| Generation token-F1 | `37.66%` | `36.08%` | `-1.58pp` / `-4.19%` |
+| Exact generation match | `3.57%` | `7.14%` | `+3.57pp` / `+100.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `66.67%` | `66.67%` | `0.00%` |
+| Tool name match rate | `66.67%` | `66.67%` | `0.00%` |
+| Exact argument match rate | `6.67%` | `13.33%` | `+6.66pp` / `+100.00%` |
+| Mean micro-batch latency | `53.77ms` | - | - |
+| Mean optimizer-step latency | `540.86ms` | - | - |
+| Wall clock | `131109.18ms` | - | - |
+
+Interpretation:
+
+- The shorthand corpus fixed the held-out `read_file(path=/rlm/repos/project/src/main.rs)` greedy generation miss.
+- The same run did not fix the shorthand deploy prompt; generation still emitted invalid `{"tool":"deploy","arguments":{"command":...}}`.
+- Because broad generation F1 decreased and the tool-safe selector chose the resumed checkpoint, this checkpoint is not promoted despite the useful file/repo boundary win.
+
+### 2026-07-22 - Hard-v13 Canonical Confusion Probe From Hard-v11 Checkpoint
+
+Status: rejected. This run added verbose canonical-confusion examples but did
+not include the shorthand prompt style used by the held-out eval misses.
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `3.8315` | `3.7611` | `-1.84%` |
+| Token accuracy | `60.91%` | `62.13%` | `+1.22pp` / `+2.01%` |
+| Generation token-F1 | `37.66%` | `36.15%` | `-1.51pp` / `-3.99%` |
+| Exact generation match | `3.57%` | `3.57%` | `0.00%` |
+| JSON valid rate | `100.00%` | `93.33%` | `-6.67pp` |
+| Tool schema valid rate | `66.67%` | `53.33%` | `-13.34pp` / `-20.00%` |
+| Tool name match rate | `66.67%` | `53.33%` | `-13.34pp` / `-20.00%` |
+| Exact argument match rate | `6.67%` | `6.67%` | `0.00%` |
+| Mean micro-batch latency | `52.24ms` | - | - |
+| Mean optimizer-step latency | `589.06ms` | - | - |
+| Wall clock | `166199.82ms` | - | - |
+
+Interpretation:
+
+- Loss-only improvement is not sufficient for this gym. The generated tool
+  surface regressed, so this checkpoint is rejected.
+- This run motivated two production fixes: shorthand canonical-confusion data
+  and explicit recommended-checkpoint reporting based on generation/tool safety.
+
 ### 2026-07-22 - Hard-v10 Tool-First Probe From Hard-v9 Checkpoint
 
 Status: rejected. The experiment changed generated corpus responses to `{"tool": ..., "arguments": ...}` and tested a 50-step SFT probe from the hard-v9 checkpoint.

@@ -16,6 +16,37 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v14 Canonical Distractor RL Smoke
+
+Status: not promoted. This 3-update smoke starts from the hard-v14 shorthand
+SFT checkpoint and adds direct invalid near-miss distractors for the observed
+tool failures: non-canonical `deploy`, invalid `scratchpad.command` /
+`scratchpad.content`, and `write_minize`.
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `39.29%` | `39.29%` | `0.00%` |
+| Mean reward margin | `-26.0176` | `-25.4396` | `+0.5780` |
+| Target logprob mean | `-109.0521` | `-108.8391` | `+0.2130` |
+| Generation token-F1 | `36.08%` | `34.75%` | `-1.33pp` / `-3.69%` |
+| Generation exact match | `7.14%` | `7.14%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `66.67%` | `66.67%` | `0.00%` |
+| Tool name match rate | `66.67%` | `66.67%` | `0.00%` |
+| Exact argument match rate | `13.33%` | `13.33%` | `0.00%` |
+| Execution valid rate | `66.67%` | `66.67%` | `0.00%` |
+| Mean update latency | `12052.81ms` | - | - |
+| P95 update latency | `12692.86ms` | - | - |
+| Wall clock | `155526.75ms` | - | - |
+
+Interpretation:
+
+- The contrastive objective now ranks the canonical shorthand deploy target above the invalid `deploy(command=...)` distractor, which proves the reward surface is aimed at the right failure.
+- Greedy generation did not move in 3 updates: the shorthand deploy prompt still emits invalid `deploy`, while the shorthand `read_file` prompt remains fixed from hard-v14 SFT.
+- This is a useful RL plumbing improvement but not a promoted model checkpoint. The next model-quality move should either use more balanced SFT/RL data over all canonical tools or introduce a production grammar/tool-router layer rather than relying on scalar RL alone to recover tool names.
+
 ### 2026-07-22 - HF Qwen Tool-First Prefix Smoke
 
 Status: rejected. This smoke changed the constrained tool-call prefix from `{"` to `{"tool": "` against the hard-v9 checkpoint.

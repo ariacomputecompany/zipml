@@ -292,6 +292,35 @@ def main() -> int:
             "artifact_id": export["artifact_id"],
         },
     )
+    checkpoint_selection = select_checkpoints(
+        [
+            {
+                "event": "baseline",
+                "optimizer_step": (
+                    int(resume["optimizer_step"]) if resume is not None else 0
+                ),
+                "elapsed_ms": 0.0,
+                "metrics": summarize_eval(baseline),
+                "evaluation": baseline,
+            },
+            *snapshots,
+            {
+                "event": "final",
+                "optimizer_step": optimizer_step,
+                "elapsed_ms": total_ms,
+                "metrics": summarize_eval(trained),
+                "evaluation": trained,
+            },
+        ]
+    )
+    recommended_artifacts = selected_artifact_refs(
+        checkpoint_selection.get("best_tool_safe"),
+        work_dir=work_dir,
+        final_optimizer_step=optimizer_step,
+        final_checkpoint_path=checkpoint["checkpoint_path"],
+        final_export_dir=str(work_dir / "artifacts" / "exports" / export["artifact_id"]),
+        resume_checkpoint_path=args.resume_checkpoint_path,
+    )
     result = {
         "schema": "zipml.rlm_hf_sft_bench.v1",
         "model_id": args.model_id,
@@ -323,27 +352,7 @@ def main() -> int:
         "baseline": baseline,
         "trained": trained,
         "snapshots": snapshots,
-        "checkpoint_selection": select_checkpoints(
-            [
-                {
-                    "event": "baseline",
-                    "optimizer_step": (
-                        int(resume["optimizer_step"]) if resume is not None else 0
-                    ),
-                    "elapsed_ms": 0.0,
-                    "metrics": summarize_eval(baseline),
-                    "evaluation": baseline,
-                },
-                *snapshots,
-                {
-                    "event": "final",
-                    "optimizer_step": optimizer_step,
-                    "elapsed_ms": total_ms,
-                    "metrics": summarize_eval(trained),
-                    "evaluation": trained,
-                },
-            ]
-        ),
+        "checkpoint_selection": checkpoint_selection,
         "delta": {
             "eval_loss_decrease_pct": percent_decrease(
                 baseline["mean_loss"], trained["mean_loss"]
@@ -402,6 +411,7 @@ def main() -> int:
         "artifacts": {
             "checkpoint_path": checkpoint["checkpoint_path"],
             "export_dir": str(work_dir / "artifacts" / "exports" / export["artifact_id"]),
+            "recommended": recommended_artifacts,
         },
     }
     results_dir = work_dir / "results"
@@ -544,6 +554,65 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
             )
         ),
     }
+
+
+def selected_artifact_refs(
+    selection: dict[str, Any] | None,
+    *,
+    work_dir: Path,
+    final_optimizer_step: int,
+    final_checkpoint_path: str,
+    final_export_dir: str,
+    resume_checkpoint_path: Path | None,
+) -> dict[str, Any]:
+    if not selection:
+        return {
+            "optimizer_step": final_optimizer_step,
+            "checkpoint_path": final_checkpoint_path,
+            "export_dir": final_export_dir,
+            "source": "final",
+        }
+    selected_step = int(selection["optimizer_step"])
+    if selected_step == final_optimizer_step:
+        return {
+            "optimizer_step": selected_step,
+            "checkpoint_path": final_checkpoint_path,
+            "export_dir": final_export_dir,
+            "source": "final",
+        }
+    if resume_checkpoint_path is not None:
+        resume_step = optimizer_step_from_checkpoint_path(resume_checkpoint_path)
+        if resume_step == selected_step:
+            return {
+                "optimizer_step": selected_step,
+                "checkpoint_path": str(resume_checkpoint_path.resolve()),
+                "export_dir": None,
+                "source": "resume",
+            }
+    checkpoint_path = (
+        work_dir
+        / "artifacts"
+        / "checkpoints"
+        / f"hf-ckpt-step-{selected_step:06d}"
+        / "training_state.pt"
+    )
+    return {
+        "optimizer_step": selected_step,
+        "checkpoint_path": str(checkpoint_path) if checkpoint_path.exists() else None,
+        "export_dir": None,
+        "source": "intermediate" if checkpoint_path.exists() else "metrics_only",
+    }
+
+
+def optimizer_step_from_checkpoint_path(path: Path) -> int | None:
+    stem = path.parent.name
+    prefix = "hf-ckpt-step-"
+    if not stem.startswith(prefix):
+        return None
+    try:
+        return int(stem.removeprefix(prefix))
+    except ValueError:
+        return None
 
 
 def append_progress(path: Path, payload: dict[str, Any]) -> None:

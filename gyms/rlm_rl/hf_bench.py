@@ -807,12 +807,15 @@ def tool_contrast_distractors(response: str) -> list[str]:
             path = str(arguments.get("path") or "/rlm/workspace/src/lib.rs")
             content = str(arguments.get("content") or "pub fn verified() -> bool { true }")
             return [
+                tool_response("write_minize", {"path": path, "content": content}),
                 tool_response("scratchpad", {"note": content}),
                 tool_response("read_file", {"path": path}),
             ]
         case "scratchpad":
             note = str(arguments.get("note") or "verify before patching")
             return [
+                tool_response("scratchpad", {"command": note}),
+                tool_response("scratchpad", {"content": note}),
                 tool_response(
                     "write_code",
                     {"path": "/rlm/workspace/src/notes.rs", "content": note},
@@ -833,7 +836,15 @@ def tool_contrast_distractors(response: str) -> list[str]:
             ]
         case "deploy_plan":
             service = str(arguments.get("service") or "service")
+            steps = arguments.get("steps")
+            rollback = arguments.get("rollback")
+            command_parts = [service]
+            if isinstance(steps, list):
+                command_parts.extend(str(step) for step in steps)
+            if isinstance(rollback, list):
+                command_parts.extend(str(step) for step in rollback)
             return [
+                tool_response("deploy", {"command": " ".join(command_parts)}),
                 tool_response("bash", {"command": f"systemctl status {service}"}),
                 tool_response("approval_pause", {"risk": "deployment risk", "reason": service}),
             ]
