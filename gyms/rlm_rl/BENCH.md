@@ -14,6 +14,71 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v5 SFT15k RL 200-Update Campaign
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v5-sft15k-rl-full-v1 \
+  --max-train-samples 64 \
+  --max-eval-samples 32 \
+  --updates 200 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 12 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Execution note:
+
+- The GMK WSL runtime was shutting down background jobs around the ten-minute mark, so the campaign was completed as durable foreground chunks using the production `restore_checkpoint` path.
+- Chunk `0-50` wrote checkpoint `hf-rl-ckpt-step-000300`.
+- Chunk `50-100` restored optimizer step `300` and wrote checkpoint `hf-rl-ckpt-step-000600`.
+- Chunk `100-150` restored optimizer step `600` and wrote checkpoint `hf-rl-ckpt-step-000900`.
+- Chunk `150-200` restored optimizer step `900` and wrote checkpoint `hf-rl-ckpt-step-001200`.
+
+Combined results, original baseline to final checkpoint:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `56.25%` | `56.25%` | `0.00%` |
+| Mean reward margin | `11.9970` | `15.9190` | `+3.9220` / `+32.69%` |
+| Target logprob mean | `-126.0260` | `-132.0698` | `-6.0438` / `-4.80%` |
+| Generation token-F1 | `20.56%` | `10.05%` | `-10.51pp` / `-51.10%` |
+| JSON valid rate | `10.00%` | `10.00%` | `0.00%` |
+| Tool schema valid rate | `10.00%` | `10.00%` | `0.00%` |
+
+Chunk results:
+
+| Span | Optimizer step | Preference | Margin | Generation token-F1 | Mean update latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `0-50` | `300` | `56.25%` | `13.7937` | not completed before WSL shutdown | ~`5.2s` |
+| `50-100` | `600` | `53.12%` | `14.8030` | `11.78%` | `5922.04ms` |
+| `100-150` | `900` | `56.25%` | `15.5437` | `12.65%` | `5974.52ms` |
+| `150-200` | `1200` | `56.25%` | `15.9190` | `10.05%` | `6006.68ms` |
+
+Interpretation:
+
+- The RL learner is functional and durable: checkpoint restore preserved optimizer state across chunks, and verifier reward margin improved monotonically through `200` updates.
+- The model did not become materially better as a coding generator under the direct held-out generation probe. The final direct generation token-F1 was worse than the original SFT-start baseline.
+- This strongly suggests the current RL environment is over-optimizing pairwise verifier ranking by pushing distractors down, not improving the policy's free-form answer quality.
+- Next RL work should improve the reward model/environment before longer runs: add direct generation rewards, stricter tool-schema rewards, correctness execution rewards, and a guardrail against margin-only progress when target logprob and generated-answer quality degrade.
+- Throughput note: CUDA can use larger `logprob_batch_size`; this AMD/WSL ROCm path still requires `logprob_batch_size=1` because injected LoRA batched logprob scoring hits `hipErrorInvalidValue` even at batch `2`.
+
 ### 2026-07-22 - HF Qwen Full-Campaign Harness Smoke
 
 Command:
