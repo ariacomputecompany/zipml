@@ -1327,7 +1327,11 @@ def tool_json_generation_prefix(expected: str) -> str | None:
 
 
 def expected_tool_schema(payload: dict[str, Any] | None) -> bool:
-    return isinstance(payload, dict) and isinstance(payload.get("tool"), str)
+    if not isinstance(payload, dict) or not isinstance(payload.get("tool"), str):
+        return False
+    arguments = payload.get("arguments")
+    required = TOOL_ARGUMENTS.get(str(payload["tool"]))
+    return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
 
 
 def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
@@ -1336,7 +1340,8 @@ def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload.get("tool"), str):
         return False
     arguments = payload.get("arguments")
-    return isinstance(arguments, dict)
+    required = TOOL_ARGUMENTS.get(str(payload["tool"]))
+    return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
 
 
 def score_execution_contract(
