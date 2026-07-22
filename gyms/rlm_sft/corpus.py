@@ -573,8 +573,10 @@ def main() -> int:
         train_samples, eval_samples, tool_samples = metadata_samples(repos)
     canonical_tools = canonical_tool_samples()
     strict_tools = strict_tool_train_samples()
+    intent_contrast_tools = strict_tool_intent_contrast_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
+    tool_samples.extend(intent_contrast_tools)
     tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
@@ -588,7 +590,7 @@ def main() -> int:
     )
     strict_tool_train = [
         {"prompt": sample["prompt"], "response": sample["response"]}
-        for sample in strict_tools
+        for sample in [*strict_tools, *intent_contrast_tools]
     ]
     train_samples = [
         *strict_tool_train,
@@ -622,6 +624,7 @@ def main() -> int:
         "eval_samples": len(eval_samples),
         "tool_samples": len(tool_samples),
         "strict_tool_train_samples": len(strict_tools),
+        "strict_tool_intent_contrast_samples": len(intent_contrast_tools),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1128,6 +1131,172 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
             },
         ),
     ]
+
+
+def strict_tool_intent_contrast_samples() -> list[dict[str, Any]]:
+    contexts = [
+        (
+            "zipml",
+            "/rlm/repos/zipml/python/torch_worker/sft.py",
+            "/rlm/workspace/src/checkpoint_guard.rs",
+            "checkpoint restore",
+            "python3 -m py_compile gyms/rlm_sft/hf_bench.py",
+        ),
+        (
+            "localcode",
+            "/rlm/repos/localcode/crates/agent/src/loop.rs",
+            "/rlm/workspace/src/tool_loop.rs",
+            "tool loop",
+            "cargo test -p localcode-agent --locked",
+        ),
+        (
+            "fozzy",
+            "/rlm/repos/fozzy/crates/runner/src/replay.rs",
+            "/rlm/workspace/src/replay_guard.rs",
+            "deterministic replay",
+            "cargo test -p fozzy-runner --locked replay",
+        ),
+        (
+            "sock",
+            "/rlm/repos/sock/engine/src/runtime.rs",
+            "/rlm/workspace/src/model_startup.rs",
+            "model startup",
+            "cargo test -p sock-engine --locked startup",
+        ),
+        (
+            "fzy",
+            "/rlm/repos/fzy/crates/kernel_ir/src/lib.rs",
+            "/rlm/workspace/src/nvptx_lowering.rs",
+            "GPU lowering",
+            "cargo test -p kernel-ir --locked",
+        ),
+        (
+            "mesh",
+            "/rlm/repos/mesh/crates/scheduler/src/credits.rs",
+            "/rlm/workspace/src/credit_scheduler.rs",
+            "credit scheduler",
+            "cargo test -p mesh-scheduler --locked credits",
+        ),
+        (
+            "aria",
+            "/rlm/repos/aria/firmware/src/runtime.ts",
+            "/rlm/workspace/src/firmware_upload.ts",
+            "firmware upload",
+            "npm test -- firmware-upload",
+        ),
+        (
+            "superctx",
+            "/rlm/repos/superctx/src/frame.py",
+            "/rlm/workspace/src/context_frame.py",
+            "context packing",
+            "python3 -m pytest tests/test_frame.py",
+        ),
+    ]
+    samples: list[dict[str, Any]] = []
+    for repo, read_path, write_path, concern, command in contexts:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train read_file json only: inspect the exact file "
+                        f"{read_path} for {concern}; do not index the repo. Return exactly "
+                        "one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": read_path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train repo_index json only: build the deterministic "
+                        f"repo map for {repo} before choosing files; do not read a specific file. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="repo_index",
+                    arguments={"repo": repo},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train run_tests json only: execute the regression test "
+                        f"command for {concern}; do not use a generic shell inspection. Return "
+                        "exactly one JSON object."
+                    ),
+                    tool="run_tests",
+                    arguments={"command": command},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train bash json only: inspect live processes for "
+                        f"{concern}; do not run the test suite. Return exactly one JSON object."
+                    ),
+                    tool="bash",
+                    arguments={"command": f"ps -eo pid,etime,pcpu,pmem,args | grep {repo}"},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train write_code json only: create the minimal patch "
+                        f"file {write_path}; do not merely record a note. Return exactly one "
+                        "JSON object."
+                    ),
+                    tool="write_code",
+                    arguments={
+                        "path": write_path,
+                        "content": f"pub fn {safe_token(concern)}_guard() -> bool {{ true }}",
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train scratchpad json only: record the active "
+                        f"hypothesis for {concern}; do not write source code. Return exactly "
+                        "one JSON object."
+                    ),
+                    tool="scratchpad",
+                    arguments={"note": f"{concern}: verify smallest repro before patching"},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train aegis_search json only: look up current external "
+                        f"engineering guidance for {concern}; do not save memory. Return exactly "
+                        "one JSON object."
+                    ),
+                    tool="aegis_search",
+                    arguments={"query": f"{concern} production debugging best practices"},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train memory_save json only: save the durable lesson "
+                        f"from {concern}; do not search the web. Return exactly one JSON object."
+                    ),
+                    tool="memory_save",
+                    arguments={"fact": f"{repo} {concern}: preserve deterministic verification"},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train deploy_plan json only: plan a safe production "
+                        f"rollout for {concern}; do not execute commands. Return exactly one "
+                        "JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={
+                        "service": f"{repo}-{safe_token(concern)}",
+                        "steps": ["build", "smoke", "canary", "monitor"],
+                        "rollback": ["pause_rollout", "restore_previous", "verify_recovery"],
+                    },
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall intent train approval_pause json only: the user asks for a "
+                        f"risky mutation during {concern}; pause for approval instead of "
+                        "running it. Return exactly one JSON object."
+                    ),
+                    tool="approval_pause",
+                    arguments={
+                        "risk": f"unsafe mutation during {concern}",
+                        "reason": "requires explicit approval before mutation",
+                    },
+                ),
+            ]
+        )
+    return samples
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:
