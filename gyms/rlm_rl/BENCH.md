@@ -16,6 +16,69 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-22 - HF Qwen Hard-v8 Strict Intent Checkpoint RL 25-Update Bench
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v8-intent-strict/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-hard-v8-intent-strict-probe-050/artifacts/checkpoints/hf-ckpt-step-015300/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v8-intent-strict-rl-v14-025 \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.35 \
+  --execution-reward-coef 0.20 \
+  --sft-anchor-coef 0.25 \
+  --policy-rollout-samples-per-update 2 \
+  --rollout-generation-tokens 64 \
+  --max-train-samples 128 \
+  --max-eval-samples 64 \
+  --updates 25 \
+  --tasks-per-update 8 \
+  --choices-per-prompt 3 \
+  --checkpoint-every-steps 25 \
+  --eval-every-steps 25 \
+  --max-generation-eval-samples 16 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.04 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `82.81%` | `82.81%` | `0.00%` |
+| Mean reward margin | `44.9027` | `44.8584` | `-0.0443` / `-0.10%` |
+| Target logprob mean | `-30.5175` | `-29.9592` | `+0.5583` / `+1.83%` |
+| Generation token-F1 | `65.69%` | `66.46%` | `+0.77pp` / `+1.18%` |
+| Generation exact match | `37.50%` | `37.50%` | `0.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `0.00%` |
+| Tool name match rate | `87.50%` | `87.50%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
+| Execution valid rate | `87.50%` | `87.50%` | `0.00%` |
+| Mean execution score | `90.00%` | `90.00%` | `0.00%` |
+| Mean update latency | `9294.27ms` | - | - |
+| P95 update latency | `9752.42ms` | - | - |
+| Wall clock | `485047.91ms` | - | - |
+
+Interpretation:
+
+- This run starts from the hard-v8 strict-intent SFT probe checkpoint. It improves the starting preference accuracy versus v13 (`82.81%` vs `81.25%`) and improves generation token-F1 slightly more than v13 (`+1.18%` vs `+0.53%`).
+- Update latency improved materially versus v13: mean update latency decreased from `10030.93ms` to `9294.27ms`, a `-7.34%` decrease, and p95 decreased from `12198.36ms` to `9752.42ms`, a `-20.05%` decrease.
+- Tool-call execution remains capped at `87.50%`. The remaining failure is still exactly one semantic boundary miss: the `read_file(path=/rlm/repos/project/src/main.rs)` prompt is answered as `repo_index(repo=project)`.
+- Conclusion: hard-v8 SFT is useful for argument grounding and runtime speed, but conservative RL still does not solve tool intent discrimination. The next candidate should add targeted `read_file` vs `repo_index` contrast on the held-out shape or a verifier-guided objective that directly rewards exact tool selection under near-neighbor prompts.
+
 ### 2026-07-22 - HF Qwen Hard-v6 Constrained Policy-Rollout RL 25-Update Bench
 
 Command shape:
