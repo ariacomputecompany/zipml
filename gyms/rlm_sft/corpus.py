@@ -49,6 +49,8 @@ CODE_EXTENSIONS = {
 TOOL_SCHEMAS: dict[str, set[str]] = {
     "read_file": {"path"},
     "bash": {"command"},
+    "scratchpad": {"note"},
+    "repo_index": {"repo"},
     "write_code": {"path", "content"},
     "run_tests": {"command"},
     "aegis_search": {"query"},
@@ -312,6 +314,7 @@ def collect_source_records(
                 "language": CODE_EXTENSIONS[path.suffix.lower()],
                 "line_count": len(text.splitlines()),
                 "tokens": text_tokens(text, limit=96),
+                "excerpt": compact_source_excerpt(text, limit=420),
                 "concerns": infer_concerns(relative, text),
             }
         )
@@ -350,6 +353,11 @@ def text_tokens(text: str, limit: int) -> list[str]:
     return tokens
 
 
+def compact_source_excerpt(text: str, limit: int) -> str:
+    normalized = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    return normalized[:limit]
+
+
 def infer_concerns(path: str, text: str) -> list[str]:
     haystack = f"{path}\n{text[:4000]}".lower()
     concerns: list[str] = []
@@ -357,16 +365,43 @@ def infer_concerns(path: str, text: str) -> list[str]:
         ("cuda", "cuda"),
         ("rocm", "rocm"),
         ("hip", "rocm"),
+        ("spirv", "gpu_ir"),
+        ("nvptx", "gpu_ir"),
+        ("metal", "apple_gpu"),
+        ("wgpu", "gpu_ir"),
+        ("shader", "gpu_ir"),
+        ("torch", "training"),
+        ("sft", "training"),
+        ("lora", "training"),
+        ("checkpoint", "training"),
+        ("dataset", "training"),
         ("unsafe", "memory_safety"),
+        ("allocator", "memory_safety"),
         ("deploy", "deploy"),
         ("rollback", "deploy"),
         ("test", "testing"),
         ("bench", "benchmark"),
+        ("profile", "benchmark"),
+        ("perf", "benchmark"),
+        ("react", "ui_design"),
+        ("tailwind", "ui_design"),
+        ("css", "ui_design"),
+        ("component", "ui_design"),
+        ("aria", "agent_prompt"),
         ("prompt", "agent_prompt"),
         ("tool", "tool_calling"),
         ("memory", "memory"),
         ("trace", "observability"),
         ("metric", "observability"),
+        ("fozzy", "fzy"),
+        ("fzy", "fzy"),
+        ("compiler", "compiler"),
+        ("parser", "compiler"),
+        ("lower", "compiler"),
+        ("mesh", "distributed"),
+        ("shard", "distributed"),
+        ("topology", "distributed"),
+        ("backpressure", "distributed"),
     ]:
         if needle in haystack and concern not in concerns:
             concerns.append(concern)
@@ -388,10 +423,16 @@ def samples_from_records(
             "prompt": f"repo {repo_token} {language} {concern} inspect",
             "response": response_for_concern(concern),
         }
+        context_sample = {
+            "prompt": context_prompt(record, concern),
+            "response": context_response(record, concern),
+        }
         if index % 5 == 0:
             eval_.append(sample)
+            eval_.append(context_sample)
         else:
             train.append(sample)
+            train.append(context_sample)
         tools.extend(tool_samples_for_record(repo_token, path_token, concern))
     return train, eval_, tools
 
@@ -429,23 +470,58 @@ def response_for_concern(concern: str) -> str:
     return {
         "cuda": "inspect kernel benchmark coalesce memory verify",
         "rocm": "inspect hip wavefront align benchmark",
+        "gpu_ir": "inspect lowering target kernel verify",
+        "apple_gpu": "inspect metal memory dispatch verify",
+        "training": "inspect dataset checkpoint metrics verify",
         "memory_safety": "inspect bounds ownership test verify",
         "deploy": "plan canary smoke rollback approval",
         "testing": "run_tests inspect failure patch verify",
         "benchmark": "compare baseline isolate regression patch",
+        "ui_design": "inspect component state accessibility responsive verify",
         "agent_prompt": "inspect prompt tool_call memory_save verify",
         "tool_calling": "json tool arguments validate schema",
         "memory": "persist recall context memory_save",
         "observability": "inspect logs trace metric verify",
+        "fzy": "inspect fzy showcase type lower emit verify",
+        "compiler": "inspect parser lower type emit verify",
+        "distributed": "inspect topology placement backpressure verify",
     }.get(concern, "inspect architecture patch tests verify")
+
+
+def context_prompt(record: dict[str, Any], concern: str) -> str:
+    repo_token = repo_slug(str(record["repo"]))
+    path_token = path_slug(str(record["path"]))
+    language = str(record["language"])
+    excerpt = str(record.get("excerpt") or "")
+    return (
+        f"rlm task repo={repo_token} file={path_token} lang={language} "
+        f"concern={concern} source={excerpt!r} next"
+    )
+
+
+def context_response(record: dict[str, Any], concern: str) -> str:
+    repo_token = repo_slug(str(record["repo"]))
+    path_token = path_slug(str(record["path"]))
+    base = response_for_concern(concern)
+    return f"repo_index read_file inspect {base} run_tests memory_save verify {repo_token} {path_token}"
 
 
 def tool_samples_for_record(repo_token: str, path_token: str, concern: str) -> list[dict[str, Any]]:
     samples = [
         tool_case(
+            prompt=f"index repo {repo_token}",
+            tool="repo_index",
+            arguments={"repo": repo_token},
+        ),
+        tool_case(
             prompt=f"read file {repo_token} {path_token}",
             tool="read_file",
             arguments={"path": f"/rlm/repos/{repo_token}/{path_token}"},
+        ),
+        tool_case(
+            prompt=f"scratch plan {repo_token} {concern}",
+            tool="scratchpad",
+            arguments={"note": f"inspect {repo_token}/{path_token}; concern={concern}; verify before answer"},
         ),
         tool_case(
             prompt=f"run tests {repo_token} {concern}",
@@ -478,6 +554,14 @@ def tool_samples_for_record(repo_token: str, path_token: str, concern: str) -> l
                 arguments={"query": f"{repo_token} {concern} best practices"},
             )
         )
+    if concern in {"compiler", "fzy", "gpu_ir", "training", "distributed"}:
+        samples.append(
+            tool_case(
+                prompt=f"research implementation {repo_token} {concern}",
+                tool="aegis_search",
+                arguments={"query": f"{repo_token} {concern} current production implementation"},
+            )
+        )
     return samples
 
 
@@ -503,9 +587,19 @@ def canonical_tool_samples() -> list[dict[str, Any]]:
             arguments={"command": "cargo test --all-targets"},
         ),
         tool_case(
+            prompt="toolcall deterministic repo index",
+            tool="repo_index",
+            arguments={"repo": "project"},
+        ),
+        tool_case(
             prompt="toolcall bash inspect processes",
             tool="bash",
             arguments={"command": "ps aux | grep zipml"},
+        ),
+        tool_case(
+            prompt="toolcall scratchpad root cause",
+            tool="scratchpad",
+            arguments={"note": "hypothesis: isolate failure with smallest compile/test loop before patching"},
         ),
         tool_case(
             prompt="toolcall write code inside rlm",

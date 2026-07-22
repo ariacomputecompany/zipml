@@ -39,10 +39,12 @@ python3 gyms/rlm_sft/corpus.py \
 ```
 
 The corpus builder uses the public GitHub API by default and honors
-`GITHUB_TOKEN` or `gh auth token` when present. It emits train/eval JSONL plus a
-strict `tool_calls.jsonl` curriculum covering `read_file`, `run_tests`, `bash`,
-`write_code`, `aegis_search`, `memory_save`, `deploy_plan`, and
-`approval_pause`.
+`GITHUB_TOKEN` or `gh auth token` when present. Cloned repos are converted into
+source-aware RLM prompts with compact excerpts, concern labels, and deterministic
+repo/file identifiers. It emits train/eval JSONL plus a strict
+`tool_calls.jsonl` curriculum covering `repo_index`, `read_file`,
+`scratchpad`, `run_tests`, `bash`, `write_code`, `aegis_search`, `memory_save`,
+`deploy_plan`, and `approval_pause`.
 
 Run the generated corpus through the SFT gym:
 

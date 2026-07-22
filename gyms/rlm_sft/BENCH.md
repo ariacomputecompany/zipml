@@ -29,14 +29,15 @@ PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile large --work-dir gyms/
 GitHub corpus command:
 
 ```bash
-python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-clone-v2
-PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile corpus --train-jsonl gyms/rlm_sft/corpus-out-clone-v2/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-clone-v2/eval.jsonl --work-dir gyms/rlm_sft/run-corpus-v2 --format json
+python3 gyms/rlm_sft/corpus.py --owner saint0x --owner ariacomputecompany --max-repos-per-owner 12 --max-files-per-repo 12 --clone --out-dir gyms/rlm_sft/corpus-out-curriculum-v1
+PYTHONPATH=python python3 gyms/rlm_sft/bench.py --profile corpus --train-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/eval.jsonl --work-dir gyms/rlm_sft/run-corpus-curriculum-v1 --format json
 ```
 
 Real HF model command:
 
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-validate/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-validate/eval.jsonl --work-dir gyms/rlm_sft/run-hf-qwen05 --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 16 --max-eval-samples 8 --epochs 1 --micro-batch-size 1 --max-sequence-length 256 --learning-rate 2e-4 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/eval.jsonl --work-dir gyms/rlm_sft/run-hf-curriculum-v1 --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 32 --max-eval-samples 12 --epochs 1 --micro-batch-size 1 --max-sequence-length 256 --learning-rate 2e-4 --format json
 ```
 
 Environment:
@@ -50,9 +51,10 @@ Environment:
 - Small schedule: 20 epochs, micro-batch size 3, 120 optimizer steps, learning rate 0.10
 - Large schedule: 28 epochs, micro-batch size 6, 336 optimizer steps, learning rate 0.03
 - Corpus schedule: 12 epochs, micro-batch size 8, 312 optimizer steps, learning rate 0.025
-- Large profile now includes production deploy, rollback, incident debugging,
-  secret handling, dangerous-command approval, reasoning, and strict tool-call
-  cases.
+- Corpus generation now includes source-aware RLM prompts with compact code/doc
+  excerpts, deterministic repo indexing, scratchpad planning, Aegis research,
+  production deploy/debug tasks, GPU/compiler/distributed concerns, and strict
+  JSON tool-call cases.
 
 Results:
 
@@ -84,6 +86,12 @@ Results:
 | Qwen 0.5B HF | Total wall-clock | n/a | 27163.82 ms | measured |
 | Qwen 0.5B HF | Mean micro-batch | n/a | 59.08 ms | measured |
 | Qwen 0.5B HF | Checkpoint/export | n/a | 301.12 ms / 152.16 ms | measured |
+| Qwen 0.5B HF source-aware | Held-out mean loss | 6.8693 | 1.4481 | decreased by 78.92% |
+| Qwen 0.5B HF source-aware | Held-out perplexity | 962.24 | 4.26 | decreased by 99.56% |
+| Qwen 0.5B HF source-aware | Held-out target-token accuracy | 21.88% | 82.81% | increased by 60.94 percentage points |
+| Qwen 0.5B HF source-aware | Total wall-clock | n/a | 50611.61 ms | measured |
+| Qwen 0.5B HF source-aware | Mean micro-batch | n/a | 50.17 ms | measured |
+| Qwen 0.5B HF source-aware | Checkpoint/export | n/a | 284.81 ms / 159.16 ms | measured |
 
 GitHub corpus coverage:
 
@@ -92,23 +100,27 @@ GitHub corpus coverage:
 | Owners | 2 |
 | Repos discovered and cloned | 24 |
 | Source records | 269 |
-| Train samples | 208 |
-| Eval samples | 69 |
-| Tool-call samples | 877 |
+| Train samples | 411 |
+| Eval samples | 137 |
+| Tool-call samples | 1472 |
 | Source language records: Rust | 75 |
 | Source language records: TypeScript/TSX | 24 |
 | Source language records: docs/config | 163 |
+| Source language records: Python | 6 |
+| Source language records: C | 1 |
 | Strict tool validation errors | 0 |
 
 Tool-call coverage:
 
 | Tool | Count |
 | --- | ---: |
+| `repo_index` | 270 |
 | `read_file` | 270 |
+| `scratchpad` | 270 |
 | `run_tests` | 270 |
 | `memory_save` | 270 |
-| `aegis_search` | 38 |
-| `deploy_plan` | 26 |
+| `aegis_search` | 102 |
+| `deploy_plan` | 17 |
 | `bash` | 1 |
 | `write_code` | 1 |
 | `approval_pause` | 1 |
@@ -159,6 +171,9 @@ Real HF model qualitative output:
 | `repo saint0x_fzy config architecture inspect` | `inspect architecture patch tests verify` | repeated version headings | `inspect architecture patch tests verify` |
 | `repo saint0x_my_skills docs architecture inspect` | `inspect architecture patch tests verify` | generic intro prose | `inspect architecture tests verify` |
 | `repo saint0x_strand docs testing inspect` | `run_tests inspect failure patch verify` | repeated docs headings | repeated `tests verify patch` pattern |
+| `rlm task repo=saint0x_fzy file=crates_ast_cargo_toml ...` | `repo_index read_file inspect inspect architecture patch tests verify run_tests memory_save verify saint0x_fzy crates_ast_cargo_toml` | TOML fragment continuation | exact target |
+| `repo saint0x_fzy config architecture inspect` | `inspect architecture patch tests verify` | repeated version headings | exact target |
+| `rlm task repo=saint0x_mesh file=agent_src_api_registration_rs ...` | `repo_index read_file inspect inspect dataset checkpoint metrics verify run_tests memory_save verify saint0x_mesh agent_src_api_registration_rs` | source fragment echo | learned repo-index/read-file/run-tests/memory-save cadence |
 
 Readout:
 
@@ -179,6 +194,10 @@ Readout:
 - The real Qwen Coder 0.5B run is the first meaningful scale step beyond the
   toy decoder. It converts generic/repetitive generations into compact RLM-style
   action language after only 16 training samples and one epoch.
+- The source-aware Qwen Coder 0.5B run is the stronger curriculum signal:
+  compact source excerpts plus repo/file identifiers make the model learn the
+  intended repo-index, read-file, inspect, test, memory-save loop on held-out
+  prompts after 32 samples and one epoch.
 - HF BF16 on the current ROCm stack triggered an invalid-argument failure in the
   injected adapter path, so the real-model harness defaults to FP32 for
   correctness. Precision optimization remains a separate backend task.
