@@ -59,6 +59,65 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-22 - Hard-v6 Unique Tool-Variant Mixed Refresh From SFT 15k
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/corpus.py \
+  --owner saint0x \
+  --owner ariacomputecompany \
+  --max-repos-per-owner 0 \
+  --max-files-per-repo 0 \
+  --out-dir gyms/rlm_sft/corpus-out-hard-v6-tool-variants \
+  --format json
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-hard-v6-tool-variants/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-hard-v6-tool-variants/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_sft/run-hf-hard-v4-20k/artifacts/checkpoints/hf-ckpt-step-015000/training_state.pt \
+  --work-dir gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250 \
+  --max-train-samples 145 \
+  --max-eval-samples 28 \
+  --additional-optimizer-steps 250 \
+  --micro-batch-size 1 \
+  --progress-every-steps 25 \
+  --eval-every-steps 50 \
+  --checkpoint-every-steps 50 \
+  --export-every-steps 50 \
+  --max-generation-tokens 96 \
+  --generation-prompt-tokens 384 \
+  --learning-rate 5e-5 \
+  --precision float32 \
+  --max-sequence-length 384
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `5.3185` | `4.2762` | `-19.60%` |
+| Token accuracy | `51.96%` | `58.33%` | `+6.37pp` / `+12.26%` |
+| Generation token-F1 | `15.23%` | `21.99%` | `+6.76pp` / `+44.39%` |
+| Exact generation match | `0.00%` | `0.00%` | `0.00%` |
+| JSON valid rate | `33.33%` | `46.67%` | `+13.33pp` / `+40.00%` |
+| Tool schema valid rate | `33.33%` | `46.67%` | `+13.33pp` / `+40.00%` |
+| Prompt echo overlap | `2.14%` | `4.33%` | worsened |
+| Mean micro-batch latency | `52.47ms` | - | - |
+| Mean optimizer-step latency | `534.38ms` | - | - |
+| Wall clock | `371640.24ms` | - | - |
+
+Interpretation:
+
+- This is the preferred strict-tool refresh so far. The corpus generator now creates `120` unique strict-tool training variants across `12` production contexts and all ten tools, instead of repeating the same static tool rows.
+- The mixed corpus contains `145` train rows and `28` eval rows. It keeps hard reasoning and production-operation examples alongside tool-call examples, which avoids the sharper free-generation degradation seen in the tool-only duplicate run.
+- The final checkpoint improved both general generation and strict tool form: token-F1 increased `+44.39%`, JSON validity increased `+40.00%`, and tool-schema validity increased `+40.00%`.
+- Prompt echo still increased from `2.14%` to `4.33%`, so the next corpus pass should add explicit negative/contrastive pressure against action-chain prefixes before JSON, or add a runtime grammar/constrained-emission path for tool calls.
+- Final checkpoint: `gyms/rlm_sft/run-hf-hard-v6-tool-variants-refresh-250/artifacts/checkpoints/hf-ckpt-step-015250/training_state.pt`.
+
 ### 2026-07-22 - Hard-v5 Deduped Tool-Only Refresh From SFT 15k
 
 Command shape:
