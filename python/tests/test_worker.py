@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from torch_worker.asset_contracts import normalize_preference_assets
+from torch_worker.asset_contracts import normalize_preference_assets, normalize_sft_assets
 from torch_worker.rollout import RolloutBackend
 from torch_worker.vendored_pytorch import torch_is_available as vendored_torch_is_available
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
@@ -772,6 +772,78 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 sorted(normalized["inventory"]["assets"].keys()),
                 ["model_config", "policy_model", "reference_model", "tokenizer"],
             )
+
+    def test_hf_causal_lm_sft_asset_contract_requires_adapter_training(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = {
+                "hf_model": {
+                    "model_family": "hf_causal_lm",
+                    "model_version_id": "model-v1",
+                    "pretrained_model_name_or_path": str(root / "hf-model"),
+                    "revision": "model-rev",
+                    "tokenizer_revision": "tokenizer-rev",
+                    "parameter_count": 1_100_000_000,
+                    "max_sequence_length": 2048,
+                    "local_files_only": True,
+                },
+                "adapter": {
+                    "adapter_version_id": "adapter-v1",
+                    "adapter_kind": "lora",
+                    "rank": 16,
+                    "alpha": 32.0,
+                    "target_modules": ["q_proj", "v_proj", "o_proj"],
+                },
+            }
+
+            normalized = normalize_sft_assets(
+                request={
+                    "identity": {
+                        "job": {
+                            "job_id": "job-hf-1",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                        },
+                        "update_mode": "adapter",
+                    }
+                },
+                assets=assets,
+                config={
+                    "precision": "bfloat16",
+                    "artifact_root": str(root / "artifacts"),
+                },
+            )
+
+            self.assertEqual(normalized["manifest"]["execution"]["model_family"], "hf_causal_lm")
+            self.assertEqual(normalized["manifest"]["execution"]["update_mode"], "adapter")
+            self.assertEqual(normalized["manifest"]["adapter_version_id"], "adapter-v1")
+            self.assertEqual(
+                sorted(normalized["inventory"]["assets"].keys()),
+                ["adapter", "hf_model", "tokenizer"],
+            )
+            self.assertEqual(
+                normalized["inventory"]["assets"]["adapter"]["shape"]["target_modules"],
+                ["q_proj", "v_proj", "o_proj"],
+            )
+
+            with self.assertRaisesRegex(ValueError, "requires update_mode adapter"):
+                normalize_sft_assets(
+                    request={
+                        "identity": {
+                            "job": {
+                                "job_id": "job-hf-1",
+                                "model_version_id": "model-v1",
+                                "adapter_version_id": "adapter-v1",
+                            },
+                            "update_mode": "full_weight",
+                        }
+                    },
+                    assets=assets,
+                    config={
+                        "precision": "bfloat16",
+                        "artifact_root": str(root / "artifacts"),
+                    },
+                )
 
     def test_rl_asset_contract_accepts_decoder_only_policy_and_reference_assets(self) -> None:
         from torch_worker.asset_contracts import normalize_rl_assets

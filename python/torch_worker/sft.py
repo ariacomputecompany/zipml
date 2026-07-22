@@ -48,11 +48,28 @@ class _LoadedDecoderOnlySftSession:
     dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _LoadedHfSftSession:
+    session_id: str
+    assets: JsonDict
+    config: JsonDict
+    tokenizer: Any
+    model: Any
+    optimizer: Any
+    device: Any
+    device_kind: str
+    precision: str
+    adapter_config: JsonDict
+    scheduler_step: int = 0
+    dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
+
+
 class SftBackend:
     def __init__(self, runtime: TrainerWorkerRuntime) -> None:
         self.runtime = runtime
         self.kernel = SftKernel()
         self.loaded_decoder_sessions: dict[str, _LoadedDecoderOnlySftSession] = {}
+        self.loaded_hf_sessions: dict[str, _LoadedHfSftSession] = {}
 
     def start_session(self, payload: SftStartSessionPayload) -> JsonDict:
         require_torch()
@@ -75,7 +92,19 @@ class SftBackend:
         )
         self.runtime.sessions[session.session_id] = session
 
-        if self._is_decoder_only_assets(assets):
+        if self._is_hf_assets(assets):
+            loaded_hf = self._start_hf_session(session, assets, config, update_mode)
+            self.loaded_hf_sessions[session.session_id] = loaded_hf
+            session.metadata.update(
+                {
+                    "model_family": "hf_causal_lm",
+                    "device_kind": loaded_hf.device_kind,
+                    "precision": loaded_hf.precision,
+                    "execution_mode": "hf_causal_lm_adapter",
+                    "adapter_kind": loaded_hf.adapter_config["adapter_kind"],
+                }
+            )
+        elif self._is_decoder_only_assets(assets):
             loaded = self._start_decoder_only_session(session, assets, config, update_mode)
             self.loaded_decoder_sessions[session.session_id] = loaded
             session.metadata.update(
@@ -111,6 +140,19 @@ class SftBackend:
         self, session_id: str | None, payload: SftRestoreCheckpointPayload
     ) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            checkpoint = payload.checkpoint
+            directory = Path(loaded_hf.config["artifact_root"]) / "checkpoints" / checkpoint[
+                "record"
+            ]["checkpoint_id"]
+            self._restore_hf_checkpoint(loaded_hf, directory / "training_state.pt")
+            session.checkpoint_path = str(directory / "training_state.pt")
+            session.optimizer_step = loaded_hf.scheduler_step
+            return {
+                "session_id": session.session_id,
+                "checkpoint_path": session.checkpoint_path,
+            }
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             checkpoint = payload.checkpoint
@@ -164,6 +206,21 @@ class SftBackend:
         self, session_id: str | None, payload: SftRunMicroBatchPayload
     ) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            slice_payload = payload.batch_slice
+            start = int(slice_payload["start_sample"])
+            count = int(slice_payload["sample_count"])
+            end = start + count
+            dataset = self._load_hf_dataset(loaded_hf, str(slice_payload["storage_uri"]))
+            samples = dataset[start:end]
+            if len(samples) != count:
+                raise ValueError(
+                    f"dataset slice {start}..{end} is out of range for {slice_payload['storage_uri']}"
+                )
+            self._accumulate_hf_micro_batch(loaded_hf, samples)
+            session.processed_items += count
+            return {"samples_processed": count}
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             slice_payload = payload.batch_slice
@@ -205,6 +262,17 @@ class SftBackend:
         self, session_id: str | None, payload: SftFinishOptimizerStepPayload
     ) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            self._finish_hf_optimizer_step(loaded_hf)
+            session.optimizer_step = loaded_hf.scheduler_step
+            return {
+                "optimizer_step_completed": int(payload.optimizer_step),
+                "backend_state_reference": (
+                    f"{payload.window_id}:optimizer_step:{payload.optimizer_step}"
+                ),
+                "durable_state_size_bytes": self._hf_durable_state_size_bytes(loaded_hf),
+            }
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             self._finish_decoder_only_optimizer_step(loaded)
@@ -238,6 +306,22 @@ class SftBackend:
         self, session_id: str | None, payload: SftWriteCheckpointPayload
     ) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            checkpoint = payload.checkpoint
+            checkpoint_id = str(checkpoint["record"]["checkpoint_id"])
+            directory = Path(loaded_hf.config["artifact_root"]) / "checkpoints" / checkpoint_id
+            directory.mkdir(parents=True, exist_ok=True)
+            self._write_hf_checkpoint(loaded_hf, directory)
+            self._write_checkpoint_sidecars(directory, checkpoint)
+            persist_asset_contract(directory, loaded_hf.assets)
+            checkpoint_path = directory / "training_state.pt"
+            session.checkpoint_path = str(checkpoint_path)
+            return {
+                "session_id": session.session_id,
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_path": str(checkpoint_path),
+            }
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             checkpoint = payload.checkpoint
@@ -278,6 +362,43 @@ class SftBackend:
 
     def publish_export(self, session_id: str | None, payload: SftPublishExportPayload) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            export = payload.export
+            directory = Path(loaded_hf.config["artifact_root"]) / "exports" / export["artifact_id"]
+            directory.mkdir(parents=True, exist_ok=True)
+            torch_module = require_torch()
+            torch_module.save(
+                {
+                    "state": self._cpu_state_dict(self._hf_adapter_state(loaded_hf.model)),
+                    "adapter_config": loaded_hf.adapter_config,
+                    "update_mode": "adapter",
+                    "precision": loaded_hf.precision,
+                    "checkpoint_id": export["checkpoint_id"],
+                },
+                directory / "model.pt",
+            )
+            atomic_json_write(
+                directory / "export.json",
+                {
+                    "publication_id": export["publication_id"],
+                    "artifact_id": export["artifact_id"],
+                    "artifact_kind": export["artifact_kind"],
+                    "model_version_id": export["model_version_id"],
+                    "adapter_version_id": export.get("adapter_version_id"),
+                    "checkpoint_id": export["checkpoint_id"],
+                    "precision": loaded_hf.precision,
+                    "model_format": "hf_lora_adapter_state_dict",
+                },
+            )
+            persist_asset_contract(directory, loaded_hf.assets)
+            loaded_hf.tokenizer.save_pretrained(directory / "tokenizer")
+            atomic_json_write(directory / "adapter.json", loaded_hf.adapter_config)
+            atomic_json_write(directory / "publication_assets.json", export["publication_assets"])
+            return {
+                "artifact_id": export["artifact_id"],
+                "publication_id": export["publication_id"],
+            }
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             export = payload.export
@@ -403,6 +524,216 @@ class SftBackend:
             lines = path.read_text(encoding="utf-8").splitlines()
             state.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
         return state.dataset_cache[path]
+
+    def _start_hf_session(
+        self,
+        session: WorkerSession,
+        assets: JsonDict,
+        config: JsonDict,
+        update_mode: str,
+    ) -> _LoadedHfSftSession:
+        if update_mode != "adapter":
+            raise ValueError("hf causal lm pytorch sft requires update_mode adapter")
+        torch_module = require_torch()
+        transformers = _require_transformers()
+        requested_precision = str(config.get("precision") or "float32")
+        device, device_kind, precision, dtype = self._select_device_and_dtype(
+            torch_module, requested_precision
+        )
+        hf_model = cast(JsonDict, assets["hf_model"])
+        adapter = cast(JsonDict, assets["adapter"])
+        model_ref = str(hf_model["pretrained_model_name_or_path"])
+        local_files_only = bool(hf_model.get("local_files_only", True))
+        trust_remote_code = bool(hf_model.get("trust_remote_code", False))
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            model_ref,
+            local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
+        )
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            model_ref,
+            local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
+            torch_dtype=dtype,
+        )
+        model.to(device)
+        model.train()
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
+        target_modules = [str(module) for module in adapter["target_modules"]]
+        injected = _inject_lora_modules(
+            torch_module=torch_module,
+            model=model,
+            target_modules=target_modules,
+            rank=int(adapter["rank"]),
+            alpha=float(adapter["alpha"]),
+            dtype=dtype,
+            device=device,
+        )
+        if injected == 0:
+            raise ValueError("hf LoRA adapter did not inject into any target module")
+        optimizer = torch_module.optim.AdamW(
+            [parameter for parameter in model.parameters() if parameter.requires_grad],
+            lr=float(config["learning_rate"]),
+            weight_decay=float(config["weight_decay"]),
+        )
+        return _LoadedHfSftSession(
+            session_id=session.session_id,
+            assets=assets,
+            config=config,
+            tokenizer=tokenizer,
+            model=model,
+            optimizer=optimizer,
+            device=device,
+            device_kind=device_kind,
+            precision=precision,
+            adapter_config={
+                **adapter,
+                "injected_module_count": injected,
+            },
+        )
+
+    def _load_hf_dataset(
+        self, loaded: _LoadedHfSftSession, storage_uri: str
+    ) -> list[dict[str, str]]:
+        path = self.resolve_storage_path(storage_uri)
+        if path not in loaded.dataset_cache:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            loaded.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
+        return loaded.dataset_cache[path]
+
+    def _accumulate_hf_micro_batch(
+        self,
+        loaded: _LoadedHfSftSession,
+        samples: list[dict[str, str]],
+    ) -> None:
+        torch_module = require_torch()
+        max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
+        encoded = [
+            self._prepare_hf_sample(loaded, sample, max_length)
+            for sample in samples
+        ]
+        max_width = max(len(item["input_ids"]) for item in encoded)
+        pad_id = int(loaded.tokenizer.pad_token_id)
+        input_ids = []
+        attention_mask = []
+        labels = []
+        for item in encoded:
+            width = len(item["input_ids"])
+            pad = max_width - width
+            input_ids.append(item["input_ids"] + [pad_id] * pad)
+            attention_mask.append([1] * width + [0] * pad)
+            labels.append(item["labels"] + [-100] * pad)
+        batch = {
+            "input_ids": torch_module.tensor(input_ids, dtype=torch_module.long, device=loaded.device),
+            "attention_mask": torch_module.tensor(
+                attention_mask, dtype=torch_module.long, device=loaded.device
+            ),
+            "labels": torch_module.tensor(labels, dtype=torch_module.long, device=loaded.device),
+        }
+        output = loaded.model(**batch)
+        loss = output.loss
+        loss.backward()
+
+    def _prepare_hf_sample(
+        self,
+        loaded: _LoadedHfSftSession,
+        sample: dict[str, str],
+        max_length: int,
+    ) -> JsonDict:
+        prompt_ids = loaded.tokenizer.encode(str(sample["prompt"]), add_special_tokens=True)
+        response_ids = loaded.tokenizer.encode(str(sample["response"]), add_special_tokens=False)
+        eos_token_id = loaded.tokenizer.eos_token_id
+        if eos_token_id is not None:
+            response_ids = [*response_ids, int(eos_token_id)]
+        input_ids = [*prompt_ids, *response_ids]
+        if len(input_ids) > max_length:
+            raise ValueError("hf sft sample exceeds max_sequence_length")
+        labels = [-100] * len(prompt_ids) + response_ids
+        return {
+            "input_ids": input_ids,
+            "labels": labels,
+        }
+
+    def _finish_hf_optimizer_step(self, loaded: _LoadedHfSftSession) -> None:
+        torch_module = require_torch()
+        next_step = loaded.scheduler_step + 1
+        learning_rate = self._scheduled_learning_rate(
+            float(loaded.config["learning_rate"]),
+            int(loaded.config["warmup_steps"]),
+            next_step,
+        )
+        for group in loaded.optimizer.param_groups:
+            group["lr"] = learning_rate
+        torch_module.nn.utils.clip_grad_norm_(
+            [parameter for parameter in loaded.model.parameters() if parameter.requires_grad],
+            max_norm=float(loaded.config["max_grad_norm"]),
+        )
+        loaded.optimizer.step()
+        loaded.optimizer.zero_grad(set_to_none=True)
+        loaded.scheduler_step = next_step
+
+    def _write_hf_checkpoint(self, loaded: _LoadedHfSftSession, directory: Path) -> None:
+        torch_module = require_torch()
+        torch_module.save(
+            {
+                "adapter_state": self._cpu_state_dict(self._hf_adapter_state(loaded.model)),
+                "adapter_config": loaded.adapter_config,
+                "optimizer": loaded.optimizer.state_dict(),
+                "scheduler_step": loaded.scheduler_step,
+                "precision": loaded.precision,
+                "update_mode": "adapter",
+            },
+            directory / "training_state.pt",
+        )
+        loaded.tokenizer.save_pretrained(directory / "tokenizer")
+        atomic_json_write(directory / "adapter.json", loaded.adapter_config)
+
+    def _restore_hf_checkpoint(
+        self, loaded: _LoadedHfSftSession, checkpoint_path: Path
+    ) -> None:
+        torch_module = require_torch()
+        persisted = cast(
+            JsonDict,
+            torch_module.load(checkpoint_path, map_location=loaded.device, weights_only=False),
+        )
+        if str(persisted.get("update_mode") or "") != "adapter":
+            raise ValueError("hf sft checkpoint must have update_mode adapter")
+        missing, unexpected = loaded.model.load_state_dict(
+            cast(dict[str, Any], persisted["adapter_state"]),
+            strict=False,
+        )
+        unexpected_lora = [name for name in unexpected if "lora_" in name]
+        if unexpected_lora:
+            raise ValueError(f"hf sft checkpoint had unexpected LoRA tensors {unexpected_lora}")
+        missing_lora = [name for name in missing if "lora_" in name]
+        if missing_lora:
+            raise ValueError(f"hf sft checkpoint is missing LoRA tensors {missing_lora}")
+        loaded.optimizer.load_state_dict(persisted["optimizer"])
+        loaded.scheduler_step = int(persisted["scheduler_step"])
+
+    def _hf_durable_state_size_bytes(self, loaded: _LoadedHfSftSession) -> int:
+        torch_module = require_torch()
+        buffer = io.BytesIO()
+        torch_module.save(
+            {
+                "adapter_state": self._cpu_state_dict(self._hf_adapter_state(loaded.model)),
+                "optimizer": loaded.optimizer.state_dict(),
+                "scheduler_step": loaded.scheduler_step,
+            },
+            buffer,
+        )
+        return int(buffer.tell())
+
+    @staticmethod
+    def _hf_adapter_state(model: Any) -> dict[str, Any]:
+        return {
+            name: tensor
+            for name, tensor in model.state_dict().items()
+            if "lora_a" in name or "lora_b" in name
+        }
 
     def _start_decoder_only_session(
         self,
@@ -696,6 +1027,10 @@ class SftBackend:
         )
 
     @staticmethod
+    def _is_hf_assets(assets: JsonDict) -> bool:
+        return isinstance(assets.get("hf_model"), dict)
+
+    @staticmethod
     def _tensor_state_dict(
         raw_state: JsonDict,
         torch_module: Any,
@@ -877,3 +1212,112 @@ def _resolve_lora_target_weights(
     if not deduped:
         raise ValueError("LoRA adapter must target at least one model weight")
     return deduped
+
+
+def _require_transformers() -> Any:
+    try:
+        import transformers  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "HF causal-LM SFT requires transformers in the ZipML vendored PyTorch runtime. "
+            "Install ZipML trainer dependencies into .zipml/pytorch-runtime/site-packages."
+        ) from exc
+    return transformers
+
+
+def _inject_lora_modules(
+    *,
+    torch_module: Any,
+    model: Any,
+    target_modules: list[str],
+    rank: int,
+    alpha: float,
+    dtype: Any,
+    device: Any,
+) -> int:
+    matched = 0
+    for module_name, module in list(model.named_modules()):
+        leaf_name = module_name.rsplit(".", 1)[-1]
+        if leaf_name not in target_modules and module_name not in target_modules:
+            continue
+        if not isinstance(module, torch_module.nn.Linear):
+            raise ValueError(f"LoRA target {module_name!r} is not a torch.nn.Linear module")
+        parent, child_name = _parent_module(model, module_name)
+        setattr(
+            parent,
+            child_name,
+            _LoraLinear(
+                torch_module=force_torch_module(torch_module),
+                base=module,
+                rank=rank,
+                alpha=alpha,
+                dtype=dtype,
+                device=device,
+            ),
+        )
+        matched += 1
+    if matched == 0:
+        raise ValueError(f"LoRA target_modules matched no modules: {target_modules}")
+    return matched
+
+
+def _parent_module(model: Any, module_name: str) -> tuple[Any, str]:
+    if not module_name:
+        raise ValueError("cannot replace the root module with LoRA")
+    parent = model
+    parts = module_name.split(".")
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    return parent, parts[-1]
+
+
+def force_torch_module(torch_module: Any) -> Any:
+    return torch_module
+
+
+class _LoraLinear:
+    def __new__(
+        cls,
+        *,
+        torch_module: Any,
+        base: Any,
+        rank: int,
+        alpha: float,
+        dtype: Any,
+        device: Any,
+    ) -> Any:
+        class LoraLinear(torch_module.nn.Module):  # type: ignore[misc]
+            def __init__(self) -> None:
+                super().__init__()
+                self.base = base
+                for parameter in self.base.parameters():
+                    parameter.requires_grad_(False)
+                self.rank = rank
+                self.alpha = float(alpha)
+                self.scale = float(alpha) / max(1, rank)
+                self.lora_a = torch_module.nn.Parameter(
+                    torch_module.randn(
+                        (rank, int(base.in_features)),
+                        dtype=dtype,
+                        device=device,
+                    )
+                    * 0.01
+                )
+                self.lora_b = torch_module.nn.Parameter(
+                    torch_module.zeros(
+                        (int(base.out_features), rank),
+                        dtype=dtype,
+                        device=device,
+                    )
+                )
+
+            def forward(self, input_tensor: Any) -> Any:
+                base_output = self.base(input_tensor)
+                delta = torch_module.nn.functional.linear(
+                    input_tensor,
+                    self.lora_b @ self.lora_a,
+                    None,
+                )
+                return base_output + delta * self.scale
+
+        return LoraLinear()

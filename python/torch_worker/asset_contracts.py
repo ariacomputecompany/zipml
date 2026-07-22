@@ -18,6 +18,14 @@ def normalize_sft_assets(request: JsonDict, assets: JsonDict, config: JsonDict) 
     identity = _require_json_dict(request, "identity")
     job = _require_json_dict(identity, "job")
     update_mode = _require_string(identity, "update_mode")
+    if isinstance(normalized.get("hf_model"), dict):
+        return _normalize_hf_causal_lm_sft_assets(
+            normalized=normalized,
+            job=job,
+            update_mode=update_mode,
+            precision=_normalize_precision(_require_string(config, "precision")),
+            artifact_root=_artifact_root(config),
+        )
     tokenizer = _require_json_dict(normalized, "tokenizer")
     precision = _normalize_precision(_require_string(config, "precision"))
     artifact_root = _artifact_root(config)
@@ -442,6 +450,106 @@ def _normalize_decoder_only_sft_assets(
             "artifact_root": str(artifact_root),
             "update_mode": update_mode,
             "model_family": "decoder_only_transformer_v1",
+        },
+        assets=manifest_assets,
+    )
+    normalized["inventory"] = {
+        "validated": True,
+        "manifest_identity": normalized["manifest"]["revision_identity"],
+        "assets": manifest_assets,
+    }
+    return normalized
+
+
+def _normalize_hf_causal_lm_sft_assets(
+    *,
+    normalized: JsonDict,
+    job: JsonDict,
+    update_mode: str,
+    precision: str,
+    artifact_root: Path,
+) -> JsonDict:
+    if update_mode != "adapter":
+        raise ValueError("hf causal lm sft requires update_mode adapter")
+    hf_model = _require_json_dict(normalized, "hf_model")
+    adapter = _require_json_dict(normalized, "adapter")
+    job_model_version_id = _require_string(job, "model_version_id")
+    model_version_id = _require_optional_string(hf_model, "model_version_id")
+    if model_version_id is not None and model_version_id != job_model_version_id:
+        raise ValueError("hf_model asset does not match job model_version_id")
+    adapter_version_id = _require_string(job, "adapter_version_id")
+    if _require_string(adapter, "adapter_version_id") != adapter_version_id:
+        raise ValueError("hf adapter asset does not match job adapter_version_id")
+    model_ref = _require_string(hf_model, "pretrained_model_name_or_path")
+    model_family = _require_string(hf_model, "model_family")
+    if model_family != "hf_causal_lm":
+        raise ValueError(f"unsupported hf_model model_family {model_family!r}")
+    adapter_kind = _require_string(adapter, "adapter_kind").lower()
+    if adapter_kind != "lora":
+        raise ValueError(f"unsupported hf adapter_kind {adapter_kind!r}")
+    rank = _require_positive_int(adapter, "rank")
+    alpha = _require_positive_float(adapter, "alpha")
+    target_modules_value = adapter.get("target_modules")
+    if not isinstance(target_modules_value, list) or not target_modules_value:
+        raise ValueError("hf adapter target_modules must be a non-empty list")
+    target_modules = [str(module).strip() for module in target_modules_value]
+    if any(not module for module in target_modules):
+        raise ValueError("hf adapter target_modules cannot contain blanks")
+    adapter["adapter_kind"] = adapter_kind
+    adapter["rank"] = rank
+    adapter["alpha"] = alpha
+    adapter["target_modules"] = target_modules
+    max_sequence_length = _require_positive_int(hf_model, "max_sequence_length")
+    tokenizer_revision = _require_optional_string(hf_model, "tokenizer_revision") or "unknown"
+    model_revision = _require_optional_string(hf_model, "revision") or "unknown"
+    manifest_assets: JsonDict = {
+        "hf_model": _component_contract(
+            logical_name="hf_model",
+            asset_kind="hf_causal_lm",
+            revision_identity=model_revision,
+            format_name="huggingface",
+            shape={
+                "model_family": model_family,
+                "max_sequence_length": max_sequence_length,
+                "parameter_count": _require_positive_int(hf_model, "parameter_count"),
+            },
+            payload=hf_model,
+            storage_uri=model_ref,
+        ),
+        "tokenizer": _component_contract(
+            logical_name="tokenizer",
+            asset_kind="hf_tokenizer",
+            revision_identity=tokenizer_revision,
+            format_name="huggingface",
+            shape={"max_sequence_length": max_sequence_length},
+            payload={"pretrained_model_name_or_path": model_ref},
+            storage_uri=model_ref,
+        ),
+        "adapter": _component_contract(
+            logical_name="adapter",
+            asset_kind="lora_adapter_config",
+            revision_identity=adapter_version_id,
+            format_name="json",
+            shape={
+                "rank": rank,
+                "alpha": alpha,
+                "target_modules": target_modules,
+            },
+            payload=adapter,
+            storage_uri=f"file://{artifact_root / 'exports' / 'adapter.json'}",
+        ),
+    }
+    normalized["manifest"] = _manifest_contract(
+        runtime_family="sft",
+        model_version_id=job_model_version_id,
+        adapter_version_id=adapter_version_id,
+        execution={
+            "backend": "pytorch",
+            "precision": precision,
+            "max_sequence_length": max_sequence_length,
+            "artifact_root": str(artifact_root),
+            "update_mode": update_mode,
+            "model_family": model_family,
         },
         assets=manifest_assets,
     )
