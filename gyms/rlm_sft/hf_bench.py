@@ -78,14 +78,43 @@ def main() -> int:
 
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = work_dir / "results" / "progress.jsonl"
+    started_at = time.perf_counter()
+    append_progress(
+        progress_path,
+        {
+            "event": "start",
+            "elapsed_ms": elapsed_ms(started_at),
+            "model_id": args.model_id,
+            "train_jsonl": str(args.train_jsonl),
+            "eval_jsonl": str(args.eval_jsonl),
+        },
+    )
     train_samples = load_samples(args.train_jsonl, args.max_train_samples, seed=args.seed)
     eval_samples = load_samples(args.eval_jsonl, args.max_eval_samples, seed=args.seed + 1)
-    started_at = time.perf_counter()
+    append_progress(
+        progress_path,
+        {
+            "event": "samples_loaded",
+            "elapsed_ms": elapsed_ms(started_at),
+            "train_samples": len(train_samples),
+            "eval_samples": len(eval_samples),
+        },
+    )
     model_path, download_ms = resolve_model_snapshot(
         args.model_id,
         revision=args.revision,
         cache_dir=args.model_cache_dir.resolve(),
         local_files_only=args.local_files_only,
+    )
+    append_progress(
+        progress_path,
+        {
+            "event": "model_resolved",
+            "elapsed_ms": elapsed_ms(started_at),
+            "download_ms": download_ms,
+            "model_path": str(model_path),
+        },
     )
     runtime = make_runtime(work_dir)
     timings: dict[str, Any] = {
@@ -94,6 +123,7 @@ def main() -> int:
         "checkpoints_ms": [],
         "exports_ms": [],
     }
+    append_progress(progress_path, {"event": "start_session_begin", "elapsed_ms": elapsed_ms(started_at)})
     session_id = start_session(
         runtime,
         model_path=model_path,
@@ -109,6 +139,14 @@ def main() -> int:
         timings=timings,
         work_dir=work_dir,
     )
+    append_progress(
+        progress_path,
+        {
+            "event": "start_session_complete",
+            "elapsed_ms": elapsed_ms(started_at),
+            "start_session_ms": timings["start_session_ms"],
+        },
+    )
     loaded = runtime.sft.loaded_hf_sessions[session_id]
     dataset_report = filter_to_sequence_budget(
         loaded,
@@ -118,15 +156,41 @@ def main() -> int:
     )
     train_samples = dataset_report["train_samples"]
     eval_samples = dataset_report["eval_samples"]
+    append_progress(
+        progress_path,
+        {
+            "event": "dataset_filtered",
+            "elapsed_ms": elapsed_ms(started_at),
+            "report": dataset_report["report"],
+        },
+    )
     write_jsonl(work_dir / "train.jsonl", train_samples)
     write_jsonl(work_dir / "eval.jsonl", eval_samples)
     resume = None
     if args.resume_checkpoint_path is not None:
+        append_progress(
+            progress_path,
+            {
+                "event": "restore_checkpoint_begin",
+                "elapsed_ms": elapsed_ms(started_at),
+                "checkpoint_path": str(args.resume_checkpoint_path.resolve()),
+            },
+        )
         resume = restore_checkpoint(
             runtime,
             session_id,
             checkpoint_path=args.resume_checkpoint_path.resolve(),
         )
+        append_progress(
+            progress_path,
+            {
+                "event": "restore_checkpoint_complete",
+                "elapsed_ms": elapsed_ms(started_at),
+                "checkpoint_path": str(args.resume_checkpoint_path.resolve()),
+                "optimizer_step": int(resume["optimizer_step"]),
+            },
+        )
+    append_progress(progress_path, {"event": "baseline_eval_begin", "elapsed_ms": elapsed_ms(started_at)})
     baseline = evaluate(
         loaded,
         eval_samples,
@@ -134,7 +198,6 @@ def main() -> int:
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
     )
-    progress_path = work_dir / "results" / "progress.jsonl"
     append_progress(
         progress_path,
         {
