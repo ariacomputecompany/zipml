@@ -497,10 +497,11 @@ class RlBackend:
             parameter.requires_grad_(False)
         for parameter in reference_model.parameters():
             parameter.requires_grad_(False)
+        target_modules = [str(module) for module in adapter["target_modules"]]
         injected = _inject_lora_modules(
             torch_module=torch_module,
             model=policy_model,
-            target_modules=[str(module) for module in adapter["target_modules"]],
+            target_modules=target_modules,
             rank=int(adapter["rank"]),
             alpha=float(adapter["alpha"]),
             dtype=dtype,
@@ -508,13 +509,26 @@ class RlBackend:
         )
         if injected == 0:
             raise ValueError("hf RL LoRA adapter did not inject into any target module")
+        reference_injected = _inject_lora_modules(
+            torch_module=torch_module,
+            model=reference_model,
+            target_modules=target_modules,
+            rank=int(adapter["rank"]),
+            alpha=float(adapter["alpha"]),
+            dtype=dtype,
+            device=device,
+        )
+        if reference_injected != injected:
+            raise ValueError(
+                "hf RL reference LoRA injection count did not match policy injection count"
+            )
         seed_adapter_checkpoint_path = config.get("seed_adapter_checkpoint_path")
         if seed_adapter_checkpoint_path is not None:
-            self._seed_hf_adapter_from_checkpoint(
-                policy_model,
-                Path(str(seed_adapter_checkpoint_path)).expanduser(),
-                device,
-            )
+            seed_path = Path(str(seed_adapter_checkpoint_path)).expanduser()
+            self._seed_hf_adapter_from_checkpoint(policy_model, seed_path, device)
+            self._seed_hf_adapter_from_checkpoint(reference_model, seed_path, device)
+        for parameter in reference_model.parameters():
+            parameter.requires_grad_(False)
         optimizer = torch_module.optim.AdamW(
             [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
             lr=self._learning_rate(config),

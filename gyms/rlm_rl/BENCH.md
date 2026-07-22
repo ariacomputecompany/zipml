@@ -74,6 +74,7 @@ gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-st
 Implementation note:
 
 - The SFT adapter checkpoint is used as a policy seed at RL session startup.
+- The frozen RL reference policy is seeded from the same SFT adapter, so KL regularizes against the initial SFT policy rather than the raw base model.
 - It is not treated as an RL restore checkpoint because it has no RL optimizer or snapshot state.
 - RL then owns subsequent optimizer state, checkpoints, and policy publications.
 - PPO ratio and KL exponent inputs are bounded before `exp`.
@@ -108,3 +109,39 @@ Overfit sanity results:
 - Mean `run_rl_update` latency was `2880.02ms`.
 
 Interpretation: HF RL continuation is now wired through the production worker path and can safely seed from an SFT adapter. The objective direction is valid on same-task sanity. Held-out improvement needs larger task count and a longer continuation run; tiny four-task held-out smoke is too sparse to claim generalization.
+
+### 2026-07-22 - HF RL Reference Seeding Correction
+
+Correction:
+
+- Initial HF RL implementation seeded the policy adapter from SFT but left the frozen reference as the raw base model.
+- Correct behavior is to seed both policy and frozen reference from the same SFT adapter checkpoint, then train only the policy.
+- This makes KL regularization local to the SFT starting policy instead of pulling toward the raw base model.
+
+Held-out smoke command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/eval.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-seed18k-refseed-smoke --max-train-samples 4 --max-eval-samples 4 --updates 3 --checkpoint-every 3 --precision float32 --learning-rate 0.000005 --kl-coef 0.02
+```
+
+Held-out smoke results:
+
+- Preference accuracy stayed `25.00%`.
+- Mean reward margin changed from `-7.8453` to `-7.8765`, a `-0.0312` absolute change and `-0.40%`.
+- Target logprob was effectively unchanged.
+- Mean `run_rl_update` latency was `2941.27ms`.
+
+Overfit sanity command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --model-cache-dir gyms/rlm_sft/hf-cache --local-files-only --train-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-hard-v5/train.jsonl --seed-adapter-checkpoint-path gyms/rlm_sft/run-hf-hard-v5-resume-15k-plus-10k/artifacts/checkpoints/hf-ckpt-step-018000/training_state.pt --work-dir gyms/rlm_rl/run-hf-hard-v5-refseed-overfit-smoke --max-train-samples 4 --max-eval-samples 4 --updates 3 --checkpoint-every 3 --precision float32 --learning-rate 0.000005 --kl-coef 0.02
+```
+
+Overfit sanity results:
+
+- Preference accuracy stayed `100.00%`.
+- Mean reward margin increased from `132.7036` to `135.7063`, a `+3.0027` absolute gain and `+2.26%`.
+- Target logprob was effectively unchanged; the margin gain came from lowering distractor preference.
+- Mean `run_rl_update` latency was `2872.19ms`.
+
+Interpretation: reference seeding removes destructive KL pressure. The reward direction remains valid, but sparse held-out improvement still requires a larger continuation run.
