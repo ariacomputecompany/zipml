@@ -358,6 +358,14 @@ def main() -> int:
                 baseline["generation_metrics"]["tool_schema_valid_rate"],
                 trained["generation_metrics"]["tool_schema_valid_rate"],
             ),
+            "tool_name_match_increase_pct": percent_increase(
+                baseline["generation_metrics"]["tool_name_match_rate"],
+                trained["generation_metrics"]["tool_name_match_rate"],
+            ),
+            "argument_match_increase_pct": percent_increase(
+                baseline["generation_metrics"]["argument_match_rate"],
+                trained["generation_metrics"]["argument_match_rate"],
+            ),
             "prompt_echo_drift_decrease_pct": percent_decrease(
                 baseline["generation_metrics"]["mean_prompt_echo_overlap"],
                 trained["generation_metrics"]["mean_prompt_echo_overlap"],
@@ -448,6 +456,8 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
             "strict_json_boundary_rate",
             "json_valid_rate",
             "tool_schema_valid_rate",
+            "tool_name_match_rate",
+            "argument_match_rate",
             "mean_prompt_echo_overlap",
         ):
             metrics[key] = float(generation_metrics.get(key, 0.0))
@@ -794,6 +804,16 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
     boundary = json_boundary_score(json_expected, generated)
     tool_schema_expected = expected_tool_schema(json_expected)
     tool_schema_generated = generated_tool_schema(json_generated)
+    tool_name_match = (
+        bool(tool_schema_expected)
+        and bool(tool_schema_generated)
+        and str(json_expected.get("tool")) == str(json_generated.get("tool"))
+    )
+    arguments_match = (
+        bool(tool_schema_expected)
+        and bool(tool_schema_generated)
+        and json_expected.get("arguments") == json_generated.get("arguments")
+    )
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
@@ -806,6 +826,8 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         "tool_schema_valid": (
             tool_schema_generated if tool_schema_expected else True
         ),
+        "tool_name_match": tool_name_match,
+        "arguments_match": arguments_match,
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
 
@@ -822,6 +844,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "embedded_json_like_rate": 0.0,
             "tool_schema_expected_count": 0.0,
             "tool_schema_valid_rate": 0.0,
+            "tool_name_match_rate": 0.0,
+            "argument_match_rate": 0.0,
             "mean_prompt_echo_overlap": 0.0,
         }
     scores = [dict(generation.get("score") or {}) for generation in generations]
@@ -837,6 +861,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "embedded_json_like_rate": mean_bool(json_scores, "embedded_json_like"),
         "tool_schema_expected_count": float(len(tool_scores)),
         "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
+        "tool_name_match_rate": mean_bool(tool_scores, "tool_name_match"),
+        "argument_match_rate": mean_bool(tool_scores, "arguments_match"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
     }
 
@@ -1155,6 +1181,8 @@ def render_summary(result: dict[str, Any]) -> str:
             f"  generation_token_f1: {baseline_generation['mean_token_f1']:.3f} -> {trained_generation['mean_token_f1']:.3f}",
             f"  strict_json_boundary: {baseline_generation['strict_json_boundary_rate']:.3f} -> {trained_generation['strict_json_boundary_rate']:.3f}",
             f"  json_validity: {baseline_generation['json_valid_rate']:.3f} -> {trained_generation['json_valid_rate']:.3f}",
+            f"  tool_name_match: {baseline_generation['tool_name_match_rate']:.3f} -> {trained_generation['tool_name_match_rate']:.3f}",
+            f"  argument_match: {baseline_generation['argument_match_rate']:.3f} -> {trained_generation['argument_match_rate']:.3f}",
             f"  prompt_echo_overlap: {baseline_generation['mean_prompt_echo_overlap']:.3f} -> {trained_generation['mean_prompt_echo_overlap']:.3f}",
             f"  total_ms: {result['timings_ms']['total']:.2f}",
             f"  mean_micro_batch_ms: {result['timings_ms']['mean_micro_batch']:.2f}",
