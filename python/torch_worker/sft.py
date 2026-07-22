@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import io
 import json
 from dataclasses import dataclass, field
@@ -543,14 +544,23 @@ class SftBackend:
         hf_model = cast(JsonDict, assets["hf_model"])
         adapter = cast(JsonDict, assets["adapter"])
         model_ref = str(hf_model["pretrained_model_name_or_path"])
-        if isinstance(hf_model.get("quantization"), dict):
-            scheme = str(cast(JsonDict, hf_model["quantization"])["scheme"])
-            raise ValueError(
-                "quantized HF causal-LM SFT requires a quantized-training loader; "
-                f"dense HF loader cannot train quantization scheme {scheme!r}"
-            )
         local_files_only = bool(hf_model.get("local_files_only", True))
         trust_remote_code = bool(hf_model.get("trust_remote_code", False))
+        quantization = (
+            cast(JsonDict, hf_model["quantization"])
+            if isinstance(hf_model.get("quantization"), dict)
+            else None
+        )
+        model_load_kwargs = _hf_model_load_kwargs(
+            transformers=transformers,
+            torch_module=torch_module,
+            local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
+            dtype=dtype,
+            device=device,
+            device_kind=device_kind,
+            quantization=quantization,
+        )
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             model_ref,
             local_files_only=local_files_only,
@@ -560,11 +570,10 @@ class SftBackend:
             tokenizer.pad_token = tokenizer.eos_token
         model = transformers.AutoModelForCausalLM.from_pretrained(
             model_ref,
-            local_files_only=local_files_only,
-            trust_remote_code=trust_remote_code,
-            dtype=dtype,
+            **model_load_kwargs,
         )
-        model.to(device)
+        if quantization is None:
+            model.to(device)
         model.train()
         for parameter in model.parameters():
             parameter.requires_grad_(False)
@@ -1231,6 +1240,114 @@ def _require_transformers() -> Any:
     return transformers
 
 
+def _hf_model_load_kwargs(
+    *,
+    transformers: Any,
+    torch_module: Any,
+    local_files_only: bool,
+    trust_remote_code: bool,
+    dtype: Any,
+    device: Any,
+    device_kind: str,
+    quantization: JsonDict | None,
+) -> JsonDict:
+    kwargs: JsonDict = {
+        "local_files_only": local_files_only,
+        "trust_remote_code": trust_remote_code,
+    }
+    if quantization is None:
+        kwargs["dtype"] = dtype
+        return kwargs
+    kwargs.update(
+        _hf_quantized_model_load_kwargs(
+            transformers=transformers,
+            torch_module=torch_module,
+            quantization=quantization,
+            device=device,
+            device_kind=device_kind,
+            fallback_dtype=dtype,
+        )
+    )
+    return kwargs
+
+
+def _hf_quantized_model_load_kwargs(
+    *,
+    transformers: Any,
+    torch_module: Any,
+    quantization: JsonDict,
+    device: Any,
+    device_kind: str,
+    fallback_dtype: Any,
+) -> JsonDict:
+    scheme = str(quantization["scheme"])
+    if scheme in {"bitsandbytes_4bit", "bitsandbytes_8bit"}:
+        _require_bitsandbytes_for_hf_quantization(scheme, device_kind)
+        compute_dtype = _hf_quantized_compute_dtype(
+            torch_module,
+            str(quantization.get("compute_dtype") or ""),
+            fallback_dtype,
+        )
+        config_kwargs: JsonDict
+        if scheme == "bitsandbytes_4bit":
+            config_kwargs = {
+                "load_in_4bit": True,
+                "bnb_4bit_compute_dtype": compute_dtype,
+                "bnb_4bit_quant_type": str(quantization.get("quant_type") or "nf4"),
+                "bnb_4bit_use_double_quant": bool(quantization.get("double_quant", True)),
+            }
+        else:
+            config_kwargs = {
+                "load_in_8bit": True,
+            }
+        return {
+            "quantization_config": transformers.BitsAndBytesConfig(**config_kwargs),
+            "device_map": {"": _hf_quantized_device_index(torch_module, device)},
+        }
+    raise ValueError(
+        "HF quantized SFT currently supports bitsandbytes_4bit and bitsandbytes_8bit "
+        f"adapter training; {scheme!r} requires a dedicated loader"
+    )
+
+
+def _require_bitsandbytes_for_hf_quantization(scheme: str, device_kind: str) -> None:
+    if importlib.util.find_spec("bitsandbytes") is None:
+        raise RuntimeError(
+            f"{scheme} HF adapter training requires bitsandbytes in the ZipML vendored "
+            "PyTorch runtime. Run `zipml pytorch trainer-deps --with-quantized` on a "
+            "compatible CUDA runtime."
+        )
+    if device_kind != "cuda":
+        raise RuntimeError(
+            f"{scheme} HF adapter training requires a CUDA bitsandbytes runtime; "
+            f"current device_kind is {device_kind!r}"
+        )
+
+
+def _hf_quantized_compute_dtype(
+    torch_module: Any,
+    requested: str,
+    fallback_dtype: Any,
+) -> Any:
+    normalized = requested.strip().lower()
+    if normalized in {"", "auto"}:
+        return fallback_dtype
+    if normalized in {"bf16", "bfloat16"}:
+        return torch_module.bfloat16
+    if normalized in {"fp16", "float16"}:
+        return torch_module.float16
+    if normalized in {"fp32", "float32"}:
+        return torch_module.float32
+    raise ValueError(f"unsupported HF quantization compute_dtype {requested!r}")
+
+
+def _hf_quantized_device_index(torch_module: Any, device: Any) -> int:
+    index = getattr(device, "index", None)
+    if index is not None:
+        return int(index)
+    return int(torch_module.cuda.current_device())
+
+
 def _inject_lora_modules(
     *,
     torch_module: Any,
@@ -1246,8 +1363,10 @@ def _inject_lora_modules(
         leaf_name = module_name.rsplit(".", 1)[-1]
         if leaf_name not in target_modules and module_name not in target_modules:
             continue
-        if not isinstance(module, torch_module.nn.Linear):
-            raise ValueError(f"LoRA target {module_name!r} is not a torch.nn.Linear module")
+        if not _is_lora_linear_target(torch_module, module):
+            raise ValueError(
+                f"LoRA target {module_name!r} is not a supported linear-like module"
+            )
         parent, child_name = _parent_module(model, module_name)
         setattr(
             parent,
@@ -1265,6 +1384,16 @@ def _inject_lora_modules(
     if matched == 0:
         raise ValueError(f"LoRA target_modules matched no modules: {target_modules}")
     return matched
+
+
+def _is_lora_linear_target(torch_module: Any, module: Any) -> bool:
+    if isinstance(module, torch_module.nn.Linear):
+        return True
+    return (
+        callable(getattr(module, "forward", None))
+        and hasattr(module, "in_features")
+        and hasattr(module, "out_features")
+    )
 
 
 def _parent_module(model: Any, module_name: str) -> tuple[Any, str]:

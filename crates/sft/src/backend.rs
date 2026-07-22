@@ -238,6 +238,10 @@ pub struct HfQuantizationAsset {
     pub group_size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_dtype: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub double_quant: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -407,6 +411,9 @@ impl HfQuantizationAsset {
         }
         if let Some(compute_dtype) = &self.compute_dtype {
             require_non_empty("quantization compute_dtype", compute_dtype)?;
+        }
+        if let Some(quant_type) = &self.quant_type {
+            require_non_empty("quantization quant_type", quant_type)?;
         }
         Ok(())
     }

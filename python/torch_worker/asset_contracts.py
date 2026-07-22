@@ -602,6 +602,20 @@ def _normalize_hf_quantization(hf_model: JsonDict) -> JsonDict | None:
     compute_dtype = _require_optional_string(quantization, "compute_dtype")
     if compute_dtype is not None:
         normalized["compute_dtype"] = compute_dtype
+    quant_type = _require_optional_string(quantization, "quant_type")
+    if quant_type is not None:
+        if scheme != "bitsandbytes_4bit":
+            raise ValueError("hf_model quantization quant_type is only valid for bitsandbytes_4bit")
+        normalized["quant_type"] = quant_type.lower()
+    double_quant = quantization.get("double_quant")
+    if double_quant is not None:
+        if scheme != "bitsandbytes_4bit":
+            raise ValueError(
+                "hf_model quantization double_quant is only valid for bitsandbytes_4bit"
+            )
+        if not isinstance(double_quant, bool):
+            raise ValueError("hf_model quantization double_quant must be boolean when provided")
+        normalized["double_quant"] = bool(double_quant)
     hf_model["quantization"] = normalized
     return normalized
 

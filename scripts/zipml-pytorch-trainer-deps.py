@@ -31,7 +31,12 @@ TRAINER_REQUIREMENTS = [
     "urllib3>=2.2",
 ]
 
+TRAINER_QUANTIZED_REQUIREMENTS = [
+    "bitsandbytes>=0.46",
+]
+
 MANAGED_PACKAGE_ROOTS = [
+    "bitsandbytes",
     "certifi",
     "charset_normalizer",
     "filelock",
@@ -62,9 +67,13 @@ def runtime_paths(repo_root: Path) -> tuple[Path, Path, Path]:
     return runtime_root, site_packages, source_root
 
 
-def install_requirements(site_packages: Path) -> None:
+def install_requirements(site_packages: Path, *, with_quantized: bool) -> list[str]:
     site_packages.mkdir(parents=True, exist_ok=True)
     clean_managed_packages(site_packages)
+    requirements = [
+        *TRAINER_REQUIREMENTS,
+        *(TRAINER_QUANTIZED_REQUIREMENTS if with_quantized else []),
+    ]
     subprocess.run(
         [
             sys.executable,
@@ -75,11 +84,12 @@ def install_requirements(site_packages: Path) -> None:
             "--target",
             str(site_packages),
             "--no-deps",
-            *TRAINER_REQUIREMENTS,
+            *requirements,
         ],
         check=True,
         stdout=sys.stderr,
     )
+    return requirements
 
 
 def clean_managed_packages(site_packages: Path) -> None:
@@ -95,16 +105,31 @@ def clean_managed_packages(site_packages: Path) -> None:
                 path.unlink()
 
 
-def validate(repo_root: Path, runtime_root: Path, site_packages: Path, source_root: Path) -> dict[str, Any]:
+def validate(
+    repo_root: Path,
+    runtime_root: Path,
+    site_packages: Path,
+    source_root: Path,
+    *,
+    with_quantized: bool,
+) -> dict[str, Any]:
     script = """
+import importlib.util
 import json
 import pathlib
+import sys
 
 from torch_worker.vendored_pytorch import require_torch, vendored_pytorch_runtime
 
 torch = require_torch()
 import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
+with_quantized = sys.argv[1] == "1"
+bitsandbytes_spec = importlib.util.find_spec("bitsandbytes")
+if with_quantized and bitsandbytes_spec is None:
+    raise RuntimeError("quantized trainer dependencies requested but bitsandbytes is unavailable")
+if with_quantized:
+    import bitsandbytes
 
 runtime = vendored_pytorch_runtime().to_json()
 torch_origin = pathlib.Path(torch.__file__).resolve()
@@ -117,6 +142,8 @@ payload = {
     "transformers_imported_from": str(transformers_origin),
     "automodel_available": AutoModelForCausalLM is not None,
     "autotokenizer_available": AutoTokenizer is not None,
+    "bitsandbytes_available": bitsandbytes_spec is not None,
+    "bitsandbytes_version": getattr(bitsandbytes, "__version__", None) if with_quantized else None,
     "cuda_available": bool(torch.cuda.is_available()),
     "hip_version": getattr(getattr(torch, "version", None), "hip", None),
 }
@@ -130,7 +157,11 @@ print(json.dumps(payload, sort_keys=True))
         "ZIPML_PYTORCH_SITE_PACKAGES": str(site_packages),
         "ZIPML_PYTORCH_SOURCE_ROOT": str(source_root),
     }
-    output = subprocess.check_output([sys.executable, "-S", "-c", script], env=env, text=True)
+    output = subprocess.check_output(
+        [sys.executable, "-S", "-c", script, "1" if with_quantized else "0"],
+        env=env,
+        text=True,
+    )
     payload = json.loads(output)
     site_root = site_packages.resolve()
     source_root_resolved = source_root.resolve()
@@ -152,6 +183,11 @@ def is_inside(path: Path, root: Path) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="zipml-pytorch-trainer-deps")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument(
+        "--with-quantized",
+        action="store_true",
+        help="install and validate quantized trainer dependencies such as bitsandbytes",
+    )
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -162,12 +198,19 @@ def main() -> int:
             "vendored PyTorch runtime is not active; run `zipml pytorch build` before trainer-deps"
         )
 
-    install_requirements(site_packages)
-    validation = validate(repo_root, runtime_root, site_packages, source_root)
+    requirements = install_requirements(site_packages, with_quantized=args.with_quantized)
+    validation = validate(
+        repo_root,
+        runtime_root,
+        site_packages,
+        source_root,
+        with_quantized=args.with_quantized,
+    )
     payload = {
         "runtimeRoot": str(runtime_root),
         "sitePackages": str(site_packages),
-        "requirements": TRAINER_REQUIREMENTS,
+        "requirements": requirements,
+        "quantizedTrainerDepsRequested": args.with_quantized,
         **validation,
     }
     print(json.dumps(payload, indent=2, sort_keys=True))

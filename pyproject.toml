@@ -28,6 +28,11 @@ dependencies = [
   "urllib3>=2.2",
 ]
 
+[project.optional-dependencies]
+quantized = [
+  "bitsandbytes>=0.46",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["python/torch_worker"]
 

@@ -857,6 +857,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                         "bits": 4,
                         "group_size": 128,
                         "compute_dtype": "bfloat16",
+                        "quant_type": "nf4",
+                        "double_quant": True,
                     },
                 },
                 "adapter": {
@@ -904,6 +906,17 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(
                 normalized["inventory"]["assets"]["hf_model"]["shape"]["quantization"]["bits"],
                 4,
+            )
+            self.assertEqual(
+                normalized["inventory"]["assets"]["hf_model"]["shape"]["quantization"][
+                    "quant_type"
+                ],
+                "nf4",
+            )
+            self.assertTrue(
+                normalized["inventory"]["assets"]["hf_model"]["shape"]["quantization"][
+                    "double_quant"
+                ]
             )
 
             with self.assertRaisesRegex(ValueError, "requires update_mode adapter"):
@@ -2353,64 +2366,110 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
 
     @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
-    def test_hf_causal_lm_dense_loader_rejects_quantized_assets(self) -> None:
+    def test_hf_causal_lm_quantized_loader_requires_bitsandbytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-hf-quant-sft", runtime_family="sft")
             runtime.paths.ensure()
-            response = runtime.handle_request(
-                {
-                    "request_id": "req-start-hf-quant-sft",
-                    "method": "start_session",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "request": {
-                            "identity": {
-                                "job": {
-                                    "job_id": "job-1",
+            original_find_spec = importlib.util.find_spec
+            with mock.patch(
+                "torch_worker.sft.importlib.util.find_spec",
+                side_effect=lambda name: None
+                if name == "bitsandbytes"
+                else original_find_spec(name),
+            ):
+                response = runtime.handle_request(
+                    {
+                        "request_id": "req-start-hf-quant-sft",
+                        "method": "start_session",
+                        "payload": {
+                            "trainer_kind": "sft",
+                            "request": {
+                                "identity": {
+                                    "job": {
+                                        "job_id": "job-1",
+                                        "model_version_id": "model-v1",
+                                        "adapter_version_id": "adapter-v1",
+                                    },
+                                    "update_mode": "adapter",
+                                }
+                            },
+                            "assets": {
+                                "hf_model": {
+                                    "model_family": "hf_causal_lm",
                                     "model_version_id": "model-v1",
+                                    "pretrained_model_name_or_path": str(root / "missing-model"),
+                                    "revision": "quant-rev",
+                                    "tokenizer_revision": "quant-tokenizer-rev",
+                                    "parameter_count": 1_000_000,
+                                    "max_sequence_length": 32,
+                                    "local_files_only": True,
+                                    "quantization": {
+                                        "scheme": "bitsandbytes_4bit",
+                                        "bits": 4,
+                                        "compute_dtype": "bfloat16",
+                                    },
+                                },
+                                "adapter": {
                                     "adapter_version_id": "adapter-v1",
-                                },
-                                "update_mode": "adapter",
-                            }
-                        },
-                        "assets": {
-                            "hf_model": {
-                                "model_family": "hf_causal_lm",
-                                "model_version_id": "model-v1",
-                                "pretrained_model_name_or_path": str(root / "missing-model"),
-                                "revision": "quant-rev",
-                                "tokenizer_revision": "quant-tokenizer-rev",
-                                "parameter_count": 1_000_000,
-                                "max_sequence_length": 32,
-                                "local_files_only": True,
-                                "quantization": {
-                                    "scheme": "bitsandbytes_4bit",
-                                    "bits": 4,
-                                    "compute_dtype": "bfloat16",
+                                    "adapter_kind": "lora",
+                                    "rank": 2,
+                                    "alpha": 4.0,
+                                    "target_modules": ["q_proj"],
                                 },
                             },
-                            "adapter": {
-                                "adapter_version_id": "adapter-v1",
-                                "adapter_kind": "lora",
-                                "rank": 2,
-                                "alpha": 4.0,
-                                "target_modules": ["q_proj"],
+                            "config": {
+                                "learning_rate": 0.05,
+                                "weight_decay": 0.0,
+                                "max_grad_norm": 1.0,
+                                "warmup_steps": 1,
+                                "precision": "float32",
+                                "artifact_root": str(root / "artifacts"),
                             },
                         },
-                        "config": {
-                            "learning_rate": 0.05,
-                            "weight_decay": 0.0,
-                            "max_grad_norm": 1.0,
-                            "warmup_steps": 1,
-                            "precision": "float32",
-                            "artifact_root": str(root / "artifacts"),
-                        },
-                    },
-                }
-            )
+                    }
+                )
             self.assertFalse(response["success"], response)
-            self.assertIn("quantized-training loader", response["error"]["message"])
+            self.assertIn("requires bitsandbytes", response["error"]["message"])
+            self.assertIn("trainer-deps --with-quantized", response["error"]["message"])
+
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
+    def test_hf_quantized_loader_builds_bitsandbytes_4bit_config(self) -> None:
+        from torch_worker import sft as sft_module
+
+        class FakeBitsAndBytesConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class FakeTransformers:
+            BitsAndBytesConfig = FakeBitsAndBytesConfig
+
+        class FakeDevice:
+            index = 0
+
+        torch = require_torch()
+        with mock.patch("torch_worker.sft.importlib.util.find_spec", return_value=object()):
+            kwargs = sft_module._hf_quantized_model_load_kwargs(
+                transformers=FakeTransformers,
+                torch_module=torch,
+                quantization={
+                    "scheme": "bitsandbytes_4bit",
+                    "bits": 4,
+                    "compute_dtype": "bfloat16",
+                    "quant_type": "nf4",
+                    "double_quant": True,
+                },
+                device=FakeDevice(),
+                device_kind="cuda",
+                fallback_dtype=torch.float16,
+            )
+
+        config = kwargs["quantization_config"]
+        self.assertEqual(kwargs["device_map"], {"": 0})
+        self.assertTrue(config.kwargs["load_in_4bit"])
+        self.assertEqual(config.kwargs["bnb_4bit_compute_dtype"], torch.bfloat16)
+        self.assertEqual(config.kwargs["bnb_4bit_quant_type"], "nf4")
+        self.assertTrue(config.kwargs["bnb_4bit_use_double_quant"])
 
     @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_decoder_only_adapter_sft_trains_lora_without_mutating_base_weights(self) -> None:

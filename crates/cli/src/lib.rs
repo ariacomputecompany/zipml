@@ -293,16 +293,23 @@ pub fn build_pytorch_runtime(
     Ok(PytorchBuildReport { payload })
 }
 
-pub fn install_pytorch_trainer_deps(repo_root: &Path) -> Result<PytorchTrainerDepsReport> {
+pub fn install_pytorch_trainer_deps(
+    repo_root: &Path,
+    with_quantized: bool,
+) -> Result<PytorchTrainerDepsReport> {
+    let mut args = vec![
+        "--repo-root".to_string(),
+        repo_root.to_string_lossy().into_owned(),
+    ];
+    if with_quantized {
+        args.push("--with-quantized".to_string());
+    }
     let payload = run_python_json(
         repo_root,
         &zipml_distribution_root()
             .join("scripts")
             .join("zipml-pytorch-trainer-deps.py"),
-        &[
-            "--repo-root".to_string(),
-            repo_root.to_string_lossy().into_owned(),
-        ],
+        &args,
         "failed to install vendored PyTorch trainer dependencies",
     )?;
     Ok(PytorchTrainerDepsReport { payload })

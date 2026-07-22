@@ -327,6 +327,8 @@ enum PytorchSubcommand {
     TrainerDeps {
         #[arg(long)]
         repo_root: Option<PathBuf>,
+        #[arg(long)]
+        with_quantized: bool,
     },
 }
 
@@ -686,12 +688,15 @@ fn run() -> Result<()> {
                 let report = cli::inspect_pytorch_runtime(&repo_root)?;
                 render_pytorch_runtime(&report, format)?
             }
-            PytorchSubcommand::TrainerDeps { repo_root } => {
+            PytorchSubcommand::TrainerDeps {
+                repo_root,
+                with_quantized,
+            } => {
                 let repo_root = match repo_root {
                     Some(repo_root) => repo_root,
                     None => std::env::current_dir()?,
                 };
-                let report = cli::install_pytorch_trainer_deps(&repo_root)?;
+                let report = cli::install_pytorch_trainer_deps(&repo_root, with_quantized)?;
                 render_pytorch_trainer_deps(&report, format)?
             }
         },
