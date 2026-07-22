@@ -38,6 +38,7 @@ Real HF model command:
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-validate/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-validate/eval.jsonl --work-dir gyms/rlm_sft/run-hf-qwen05 --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 16 --max-eval-samples 8 --epochs 1 --micro-batch-size 1 --max-sequence-length 256 --learning-rate 2e-4 --format json
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/eval.jsonl --work-dir gyms/rlm_sft/run-hf-curriculum-v1 --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 32 --max-eval-samples 12 --epochs 1 --micro-batch-size 1 --max-sequence-length 256 --learning-rate 2e-4 --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py --model-id Qwen/Qwen2.5-Coder-0.5B --train-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/train.jsonl --eval-jsonl gyms/rlm_sft/corpus-out-curriculum-v1/eval.jsonl --work-dir gyms/rlm_sft/run-hf-qwen05-20k --model-cache-dir gyms/rlm_sft/hf-cache --max-train-samples 411 --max-eval-samples 24 --max-optimizer-steps 20000 --eval-every-steps 1000 --progress-every-steps 100 --checkpoint-every-steps 1000 --export-every-steps 5000 --micro-batch-size 1 --max-sequence-length 384 --learning-rate 2e-4 --format json
 ```
 
 Environment:
@@ -92,6 +93,48 @@ Results:
 | Qwen 0.5B HF source-aware | Total wall-clock | n/a | 50611.61 ms | measured |
 | Qwen 0.5B HF source-aware | Mean micro-batch | n/a | 50.17 ms | measured |
 | Qwen 0.5B HF source-aware | Checkpoint/export | n/a | 284.81 ms / 159.16 ms | measured |
+| Qwen 0.5B HF 20k | Held-out mean loss | 6.6504 | 0.000043 | decreased by 99.9994% |
+| Qwen 0.5B HF 20k | Held-out perplexity | 773.07 | 1.000043 | decreased by 99.8706% |
+| Qwen 0.5B HF 20k | Held-out target-token accuracy | 22.45% | 100.00% | increased by 77.55 percentage points |
+| Qwen 0.5B HF 20k | Total wall-clock | n/a | 10051881.16 ms | measured |
+| Qwen 0.5B HF 20k | Mean micro-batch | n/a | 53.64 ms | measured |
+| Qwen 0.5B HF 20k | Mean optimizer step | n/a | 427.30 ms | measured |
+| Qwen 0.5B HF 20k | Mean checkpoint/export | n/a | 311.99 ms / 166.30 ms | measured |
+
+20k source-aware evaluation curve:
+
+| Step | Mean Loss | Perplexity | Target-Token Accuracy |
+| ---: | ---: | ---: | ---: |
+| 0 | 6.650373 | 773.0723 | 22.45% |
+| 1000 | 0.030420 | 1.0309 | 98.96% |
+| 2000 | 0.000083 | 1.0001 | 100.00% |
+| 3000 | 0.016108 | 1.0162 | 99.48% |
+| 4000 | 0.002696 | 1.0027 | 100.00% |
+| 5000 | 0.000100 | 1.0001 | 100.00% |
+| 6000 | 0.000511 | 1.0005 | 100.00% |
+| 7000 | 0.000169 | 1.0002 | 100.00% |
+| 8000 | 0.009067 | 1.0091 | 99.48% |
+| 9000 | 0.000033 | 1.0000 | 100.00% |
+| 10000 | 0.000033 | 1.0000 | 100.00% |
+| 11000 | 0.000039 | 1.0000 | 100.00% |
+| 12000 | 0.000030 | 1.0000 | 100.00% |
+| 13000 | 0.040001 | 1.0408 | 99.48% |
+| 14000 | 0.017289 | 1.0174 | 99.74% |
+| 15000 | 0.000045 | 1.0000 | 100.00% |
+| 16000 | 0.000074 | 1.0001 | 100.00% |
+| 17000 | 0.000030 | 1.0000 | 100.00% |
+| 18000 | 0.002858 | 1.0029 | 100.00% |
+| 19000 | 0.000052 | 1.0001 | 100.00% |
+| 20000 | 0.000043 | 1.0000 | 100.00% |
+
+20k source-aware artifacts:
+
+| Step | Artifact |
+| ---: | --- |
+| 5000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-005000` |
+| 10000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-010000` |
+| 15000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-015000` |
+| 20000 | `gyms/rlm_sft/run-hf-qwen05-20k/artifacts/exports/hf-adapter-export-step-020000` |
 
 GitHub corpus coverage:
 
@@ -198,6 +241,17 @@ Readout:
   compact source excerpts plus repo/file identifiers make the model learn the
   intended repo-index, read-file, inspect, test, memory-save loop on held-out
   prompts after 32 samples and one epoch.
+- The 20k Qwen Coder 0.5B run pushes the same source-aware curriculum to
+  saturation through the production worker path. It writes checkpoints every
+  1000 steps, exports adapters every 5000 steps, completes in 2h 47m 31.88s,
+  and ends at 100% held-out target-token accuracy. The small oscillations at
+  3000, 8000, 13000, 14000, and 18000 steps are useful evidence that the run is
+  still exercising the optimizer rather than reporting a frozen metric.
+- The 20k result proves the tiny model can be aggressively specialized into the
+  RLM source-aware action grammar. It also saturates this eval suite, so the next
+  benchmark step should add harder long-horizon tool-call traces, adversarial
+  failure recovery, and compile/test-verified outputs rather than only more
+  steps over the same held-out grammar.
 - HF BF16 on the current ROCm stack triggered an invalid-argument failure in the
   injected adapter path, so the real-model harness defaults to FP32 for
   correctness. Precision optimization remains a separate backend task.
