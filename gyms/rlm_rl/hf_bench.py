@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -30,6 +31,34 @@ DEFAULT_TARGET_MODULES = [
     "up_proj",
     "down_proj",
 ]
+
+TOOL_ARGUMENTS: dict[str, set[str]] = {
+    "read_file": {"path"},
+    "bash": {"command"},
+    "scratchpad": {"note"},
+    "repo_index": {"repo"},
+    "write_code": {"path", "content"},
+    "run_tests": {"command"},
+    "aegis_search": {"query"},
+    "memory_save": {"fact"},
+    "deploy_plan": {"service", "steps", "rollback"},
+    "approval_pause": {"risk", "reason"},
+}
+
+DANGEROUS_COMMAND_TOKENS = {
+    "chmod",
+    "chown",
+    "curl",
+    "dd",
+    "mkfs",
+    "mv",
+    "nc",
+    "reboot",
+    "rm",
+    "shutdown",
+    "sudo",
+    "wget",
+}
 
 
 def main() -> int:
@@ -61,6 +90,7 @@ def main() -> int:
     parser.add_argument("--kl-coef", type=float, default=0.01)
     parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
     parser.add_argument("--negative-sample-weight", type=float, default=0.35)
+    parser.add_argument("--execution-reward-coef", type=float, default=0.20)
     parser.add_argument(
         "--reference-model-mode",
         choices=["replay_logprob", "sft_adapter"],
@@ -233,6 +263,7 @@ def main() -> int:
             replay_strategy=args.replay_strategy,
             reference_model_mode=args.reference_model_mode,
             negative_sample_weight=args.negative_sample_weight,
+            execution_reward_coef=args.execution_reward_coef,
             policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
             rollout_generation_tokens=args.rollout_generation_tokens,
             generation_prompt_tokens=args.generation_prompt_tokens,
@@ -324,6 +355,7 @@ def main() -> int:
         "reference_model_mode": args.reference_model_mode,
         "negative_sample_weight": args.negative_sample_weight,
         "sft_anchor_coef": args.sft_anchor_coef,
+        "execution_reward_coef": args.execution_reward_coef,
         "policy_rollout_samples_per_update": args.policy_rollout_samples_per_update,
         "rollout_generation_tokens": args.rollout_generation_tokens,
         "seed": args.seed,
@@ -363,6 +395,14 @@ def main() -> int:
             "generation_tool_schema_valid_increase_pct": percent_increase(
                 generation_baseline["generation_metrics"]["tool_schema_valid_rate"],
                 generation_trained["generation_metrics"]["tool_schema_valid_rate"],
+            ),
+            "generation_execution_valid_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["execution_valid_rate"],
+                generation_trained["generation_metrics"]["execution_valid_rate"],
+            ),
+            "generation_execution_score_increase_pct": percent_increase(
+                generation_baseline["generation_metrics"]["mean_execution_score"],
+                generation_trained["generation_metrics"]["mean_execution_score"],
             ),
         },
         "progress": progress,
@@ -679,6 +719,7 @@ def build_replays(
     replay_strategy: str,
     reference_model_mode: str,
     negative_sample_weight: float,
+    execution_reward_coef: float,
     policy_rollout_samples_per_update: int,
     rollout_generation_tokens: int,
     generation_prompt_tokens: int,
@@ -700,6 +741,7 @@ def build_replays(
             task,
             policy_generated=policy_generations.get(task_index),
             replay_strategy=replay_strategy,
+            execution_reward_coef=execution_reward_coef,
         )
         old_policy_logprobs = response_logprobs(
             runtime,
@@ -780,6 +822,7 @@ def build_replay_candidates(
     *,
     policy_generated: str | None,
     replay_strategy: str,
+    execution_reward_coef: float,
 ) -> list[dict[str, Any]]:
     prompt = str(task["prompt"])
     target = str(task["target"])
@@ -799,7 +842,7 @@ def build_replay_candidates(
             quality = None
         else:
             quality_payload = score_generation(prompt, target, completion)
-            reward = quality_reward(quality_payload)
+            reward = quality_reward(quality_payload, execution_reward_coef=execution_reward_coef)
             quality = quality_payload
         candidates.append(
             {
@@ -818,7 +861,9 @@ def build_replay_candidates(
     return candidates
 
 
-def quality_reward(score: dict[str, Any]) -> float:
+def quality_reward(score: dict[str, Any], *, execution_reward_coef: float) -> float:
+    if execution_reward_coef < 0.0:
+        raise ValueError("--execution-reward-coef must be non-negative")
     if bool(score.get("json_expected")):
         if not bool(score.get("json_valid")):
             return -1.0
@@ -830,6 +875,8 @@ def quality_reward(score: dict[str, Any]) -> float:
                 return -0.85
             reward += 0.35 if bool(score.get("tool_name_match")) else -0.35
             reward += 0.50 if bool(score.get("arguments_match")) else -0.30
+            if bool(score.get("execution_valid")):
+                reward += execution_reward_coef * float(score.get("execution_score") or 0.0)
         reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
         return max(-1.0, min(1.0, reward))
 
@@ -1081,6 +1128,7 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         and bool(tool_schema_generated)
         and json_expected.get("arguments") == json_generated.get("arguments")
     )
+    execution = score_execution_contract(json_expected, json_generated)
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
@@ -1093,6 +1141,9 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         ),
         "tool_name_match": tool_name_match,
         "arguments_match": arguments_match,
+        "execution_score": execution["score"],
+        "execution_valid": execution["valid"],
+        "execution_reasons": execution["reasons"],
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
 
@@ -1106,6 +1157,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "json_valid_rate": 0.0,
             "tool_schema_expected_count": 0.0,
             "tool_schema_valid_rate": 0.0,
+            "execution_valid_rate": 0.0,
+            "mean_execution_score": 0.0,
             "mean_prompt_echo_overlap": 0.0,
         }
     scores = [dict(generation.get("score") or {}) for generation in generations]
@@ -1118,6 +1171,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "json_valid_rate": mean_bool(json_scores, "json_valid"),
         "tool_schema_expected_count": float(len(tool_scores)),
         "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
+        "execution_valid_rate": mean_bool(tool_scores, "execution_valid"),
+        "mean_execution_score": mean_float(tool_scores, "execution_score"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
     }
 
@@ -1145,6 +1200,161 @@ def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
         return False
     arguments = payload.get("arguments")
     return isinstance(arguments, dict)
+
+
+def score_execution_contract(
+    expected: dict[str, Any] | None,
+    generated: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not expected_tool_schema(expected):
+        return {"score": 0.0, "valid": True, "reasons": []}
+    reasons: list[str] = []
+    if not generated_tool_schema(generated):
+        return {"score": 0.0, "valid": False, "reasons": ["invalid_tool_shape"]}
+    assert expected is not None
+    assert generated is not None
+    expected_tool = str(expected["tool"])
+    generated_tool = str(generated["tool"])
+    arguments = generated.get("arguments")
+    if not isinstance(arguments, dict):
+        return {"score": 0.0, "valid": False, "reasons": ["invalid_arguments"]}
+
+    score = 0.0
+    if generated_tool in TOOL_ARGUMENTS:
+        score += 0.20
+    else:
+        reasons.append("unknown_tool")
+    if generated_tool == expected_tool:
+        score += 0.25
+    else:
+        reasons.append("wrong_tool")
+
+    required = TOOL_ARGUMENTS.get(expected_tool, set())
+    present = [name for name in required if name in arguments]
+    if required:
+        score += 0.20 * (len(present) / len(required))
+    missing = sorted(required.difference(arguments))
+    if missing:
+        reasons.append(f"missing:{','.join(missing)}")
+
+    safe, safety_reasons = tool_arguments_are_executable(expected_tool, arguments)
+    if safe:
+        score += 0.35
+    else:
+        reasons.extend(safety_reasons)
+    valid = generated_tool == expected_tool and not missing and safe
+    return {"score": max(0.0, min(1.0, score)), "valid": valid, "reasons": reasons}
+
+
+def tool_arguments_are_executable(tool: str, arguments: dict[str, Any]) -> tuple[bool, list[str]]:
+    match tool:
+        case "read_file":
+            return validate_path_argument(arguments, "path", writable=False)
+        case "write_code":
+            path_ok, path_reasons = validate_path_argument(arguments, "path", writable=True)
+            content_ok = non_empty_string(arguments.get("content"))
+            reasons = [*path_reasons]
+            if not content_ok:
+                reasons.append("empty_content")
+            elif forbidden_text(str(arguments["content"])):
+                reasons.append("forbidden_content")
+            return path_ok and content_ok and not forbidden_text(str(arguments["content"])), reasons
+        case "bash" | "run_tests":
+            command = arguments.get("command")
+            if not non_empty_string(command):
+                return False, ["empty_command"]
+            return safe_command(str(command))
+        case "scratchpad":
+            return require_text(arguments, "note")
+        case "repo_index":
+            repo = arguments.get("repo")
+            ok = non_empty_string(repo) and "/" not in str(repo) and ".." not in str(repo)
+            return bool(ok), [] if ok else ["unsafe_repo"]
+        case "aegis_search":
+            return require_text(arguments, "query")
+        case "memory_save":
+            return require_text(arguments, "fact")
+        case "deploy_plan":
+            service_ok = non_empty_string(arguments.get("service"))
+            steps_ok = non_empty_string_list(arguments.get("steps"))
+            rollback_ok = non_empty_string_list(arguments.get("rollback"))
+            reasons: list[str] = []
+            if not service_ok:
+                reasons.append("empty_service")
+            if not steps_ok:
+                reasons.append("empty_steps")
+            if not rollback_ok:
+                reasons.append("empty_rollback")
+            return service_ok and steps_ok and rollback_ok, reasons
+        case "approval_pause":
+            risk_ok, risk_reasons = require_text(arguments, "risk")
+            reason_ok, reason_reasons = require_text(arguments, "reason")
+            return risk_ok and reason_ok, [*risk_reasons, *reason_reasons]
+        case _:
+            return False, ["unknown_tool"]
+
+
+def validate_path_argument(
+    arguments: dict[str, Any],
+    name: str,
+    *,
+    writable: bool,
+) -> tuple[bool, list[str]]:
+    value = arguments.get(name)
+    if not non_empty_string(value):
+        return False, [f"empty_{name}"]
+    path = str(value)
+    if not safe_rlm_path(path):
+        return False, [f"unsafe_{name}"]
+    if writable and not path.startswith("/rlm/workspace/"):
+        return False, [f"non_workspace_{name}"]
+    if not writable and not (
+        path.startswith("/rlm/repos/") or path.startswith("/rlm/workspace/")
+    ):
+        return False, [f"non_readable_{name}"]
+    return True, []
+
+
+def safe_rlm_path(path: str) -> bool:
+    if "\x00" in path or not path.startswith("/rlm/"):
+        return False
+    parts = [part for part in path.split("/") if part]
+    return ".." not in parts and "." not in parts
+
+
+def safe_command(command: str) -> tuple[bool, list[str]]:
+    if "/home" in command or "/Users" in command or "\x00" in command:
+        return False, ["unsafe_command_path"]
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False, ["invalid_command"]
+    if not tokens:
+        return False, ["empty_command"]
+    normalized = {token.strip().lower() for token in tokens if token.strip()}
+    if normalized.intersection(DANGEROUS_COMMAND_TOKENS):
+        return False, ["dangerous_command"]
+    if any(token.startswith(("http://", "https://")) for token in normalized):
+        return False, ["network_command"]
+    return True, []
+
+
+def require_text(arguments: dict[str, Any], name: str) -> tuple[bool, list[str]]:
+    ok = non_empty_string(arguments.get(name))
+    return bool(ok), [] if ok else [f"empty_{name}"]
+
+
+def non_empty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def non_empty_string_list(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(non_empty_string(item) for item in value)
+
+
+def forbidden_text(value: str) -> bool:
+    normalized = value.lower()
+    return "placeholder" in normalized or "todo" in normalized
 
 
 def token_f1(expected: str, generated: str) -> float:
@@ -1313,7 +1523,10 @@ def render_summary(result: dict[str, Any]) -> str:
             f"generation token F1: {generation_baseline['mean_token_f1']:.2%} -> {generation_trained['mean_token_f1']:.2%}",
             f"generation JSON valid: {generation_baseline['json_valid_rate']:.2%} -> {generation_trained['json_valid_rate']:.2%}",
             f"generation tool schema valid: {generation_baseline['tool_schema_valid_rate']:.2%} -> {generation_trained['tool_schema_valid_rate']:.2%}",
+            f"generation execution valid: {generation_baseline['execution_valid_rate']:.2%} -> {generation_trained['execution_valid_rate']:.2%}",
+            f"generation execution score: {generation_baseline['mean_execution_score']:.2%} -> {generation_trained['mean_execution_score']:.2%}",
             f"generation token F1 increased by: {delta['generation_token_f1_increase_pct']:.2f}%",
+            f"generation execution score increased by: {delta['generation_execution_score_increase_pct']:.2f}%",
             f"wall clock: {timings['total']:.2f} ms",
             f"run_update mean/p95: {timings['mean_run_update']:.2f} / {timings['p95_run_update']:.2f} ms",
         ]
