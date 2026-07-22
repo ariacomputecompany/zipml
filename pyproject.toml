@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Internal PyTorch trainer workers for ZipML"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.4", "numpy>=1.26", "safetensors>=0.4", "tokenizers>=0.19"]
+dependencies = ["numpy>=1.26", "safetensors>=0.4", "tokenizers>=0.19"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["python/torch_worker"]

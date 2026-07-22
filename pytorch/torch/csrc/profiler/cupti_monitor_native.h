@@ -126,7 +126,7 @@ class TORCH_API CuptiMonitorBuffers {
   std::map<uint64_t, std::vector<CuptiRecordLayout>> layouts_;
 };
 
-// Free functions matching the CUPTI v1 buffer-callback signatures. CUcontext is
+// Free functions matching the CUPTI v1 buffer-callback signatures. hipCtx_t is
 // an opaque pointer, taken as void* to avoid a CUPTI header dependency.
 TORCH_API void cuptiMonitorBufferRequested(
     uint8_t** buffer,
@@ -145,7 +145,7 @@ TORCH_API void cuptiMonitorBufferCompleted(
 // the CUPTI-side argument lists differ. The trailing info pointers
 // (CUpti_BufferCallbackRequestInfo* / CUpti_BufferCallbackCompleteInfo*) are
 // taken as void* to avoid a CUPTI v2 header dependency. v2 does not pass
-// CUcontext/streamId to the completion callback (they become selectable record
+// hipCtx_t/streamId to the completion callback (they become selectable record
 // fields), so buffers completed on this path carry ctx and stream of 0; the
 // record-layout descriptor in the complete info is snapshotted once via
 // capture_layouts() so the decoder can parse records after the callback.

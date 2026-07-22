@@ -94,7 +94,7 @@ void CuptiMonitorBuffers::on_complete_v2(
     std::lock_guard<std::mutex> guard(mutex_);
     // Capture + tag under one lock so the buffer's epoch and its layout stay
     // consistent even if next_layout_epoch() races a completion. v2 delivers
-    // neither CUcontext nor streamId (they are selectable record fields), so
+    // neither hipCtx_t nor streamId (they are selectable record fields), so
     // ctx/stream are 0.
     capture_layouts_locked(complete_info);
     completed_.push_back({buffer, valid_size, 0, 0, current_epoch_});

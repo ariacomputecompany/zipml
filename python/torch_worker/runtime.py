@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from .common import atomic_json_write, torch_is_available, utc_now
+from .common import atomic_json_write, require_torch, utc_now
 from .models import (
     JsonDict,
     PreferencePublishMetricsPayload,
@@ -97,15 +97,11 @@ class TrainerWorkerRuntime:
 
     def health_payload(self) -> JsonDict:
         status = "ready"
-        resolved_torch_version = None
-        resolved_cuda_available = False
+        require_torch()
+        resolved_torch_version = torch_version()
+        resolved_cuda_available = cuda_available()
         execution_payload: JsonDict | None = None
         rollout_runtime_payload: JsonDict | None = None
-        if torch_is_available():
-            resolved_torch_version = torch_version()
-            resolved_cuda_available = cuda_available()
-        else:
-            status = "degraded_missing_torch"
         pytorch_runtime = vendored_pytorch_runtime()
         payload: JsonDict = {
             "worker_id": self.worker_id,
@@ -177,9 +173,8 @@ class TrainerWorkerRuntime:
 
     def _supported_execution_targets(self) -> list[str]:
         if self.runtime_family == "rollout":
-            if torch_is_available():
-                return available_execution_targets()
-            return ["cpu"]
+            require_torch()
+            return available_execution_targets()
         return ["cpu"]
 
     def run(self, poll_interval_ms: int) -> int:

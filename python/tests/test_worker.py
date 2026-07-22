@@ -11,6 +11,7 @@ from unittest import mock
 
 from torch_worker.asset_contracts import normalize_preference_assets
 from torch_worker.rollout import RolloutBackend
+from torch_worker.vendored_pytorch import torch_is_available as vendored_torch_is_available
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths
 
 from python.tests.rollout_assets import (
@@ -22,8 +23,8 @@ from python.tests.rollout_assets import (
 
 LIVE_ROLLOUT_DEPS = all(
     importlib.util.find_spec(module_name) is not None
-    for module_name in ("torch", "safetensors", "tokenizers")
-)
+    for module_name in ("safetensors", "tokenizers")
+) and vendored_torch_is_available()
 
 
 def make_paths(root: Path) -> WorkerPaths:
@@ -260,7 +261,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(metrics["metrics"]["processed_items"], 0)
             self.assertEqual(metrics["metrics"]["output"]["worker_id"], "trainer-1")
 
-    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_bootstrap_startup_request_can_seed_runtime_specific_sft_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -885,7 +886,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             runtime.paths.ensure()
 
             with (
-                mock.patch("torch_worker.runtime.torch_is_available", return_value=True),
+                mock.patch("torch_worker.runtime.require_torch", return_value=object()),
                 mock.patch("torch_worker.runtime.torch_version", return_value="2.7.0"),
                 mock.patch("torch_worker.runtime.cuda_available", return_value=True),
                 mock.patch(
@@ -976,7 +977,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(device_kind, "rocm")
         self.assertEqual(device_name, "cuda:2")
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_preference_session_runs_real_dpo_window_and_writes_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1138,7 +1139,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 (root / "artifacts" / "metrics" / "metrics-1.json").exists()
             )
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_rl_session_runs_real_grpo_update_and_publishes_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1654,7 +1655,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertIn("rollout_runtime", metrics["metrics"]["output"])
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_sft_session_runs_micro_batch_and_writes_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1829,7 +1830,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 (root / "artifacts" / "exports" / "export-1" / "tokenizer.json").exists()
             )
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_decoder_only_sft_session_runs_real_weighted_checkpoint_restore_and_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1992,7 +1993,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
+    @unittest.skipUnless(vendored_torch_is_available(), "vendored torch is not active")
     def test_sft_start_session_rejects_shape_invalid_assets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

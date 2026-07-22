@@ -1070,10 +1070,7 @@ mod tests {
             }
         };
         assert_eq!(health.backend, ExternalTrainerBackend::PytorchWorker);
-        assert!(matches!(
-            health.status.as_str(),
-            "ready" | "degraded_missing_torch"
-        ));
+        assert_eq!(health.status, "ready");
         assert_eq!(
             health.capabilities.process_model,
             TrainerWorkerProcessModel::SeparateSupervisedProcess

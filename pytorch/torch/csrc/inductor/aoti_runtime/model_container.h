@@ -48,7 +48,7 @@ struct ConstantBufferSet {
 
   void* ensure_blob(size_t blob_size) {
     if (!blob) {
-#if defined(USE_CUDA) || defined(USE_XPU) || defined(USE_MPS)
+#if defined(USE_ROCM) || defined(USE_XPU) || defined(USE_MPS)
       blob = RAII_gpuMalloc(blob_size);
 #else
       blob = RAII_cpuMalloc(blob_size);
@@ -688,12 +688,12 @@ class AOTInductorModelContainer {
         // constants_internal_offset_[this_main_idx]
         offset = constants_internal_offset_[this_main_idx] /
             aoti_torch_dtype_element_size(dtype);
-#elif USE_CUDA
+#elif USE_ROCM
         aoti_cuda_memcpy_throttled(
             internal_constants_ptr,
             user_constant_ptr,
             static_cast<size_t>(constant_size),
-            cudaMemcpyDefault);
+            hipMemcpyDefault);
 #else
         memcpy(internal_constants_ptr, user_constant_ptr, constant_size);
 #endif

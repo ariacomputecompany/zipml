@@ -173,7 +173,10 @@ pub struct PytorchRuntimeReport {
     pub source_exists: bool,
     pub source_revision: Option<String>,
     pub manifest_revision: String,
-    pub importable_from_source: bool,
+    pub runtime_root: PathBuf,
+    pub site_packages: PathBuf,
+    pub built_extension: bool,
+    pub active: bool,
     pub torch_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torch_version: Option<String>,
@@ -182,6 +185,12 @@ pub struct PytorchRuntimeReport {
     pub cuda_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hip_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PytorchBuildReport {
+    #[serde(flatten)]
+    pub payload: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,12 +227,31 @@ pub fn inspect_pytorch_runtime(repo_root: &Path) -> Result<PytorchRuntimeReport>
         .join(&manifest.source_root)
         .canonicalize()
         .unwrap_or_else(|_| repo_root.join(&manifest.source_root));
-    let python = inspect_installed_torch(repo_root)?;
+    let runtime_root = repo_root.join(".zipml").join("pytorch-runtime");
+    let site_packages = runtime_root.join("site-packages");
+    let python: PythonTorchInspection = run_python_json(
+        repo_root,
+        &zipml_distribution_root()
+            .join("scripts")
+            .join("zipml-pytorch-runtime.py"),
+        &[
+            "--source-root".to_string(),
+            source_root.to_string_lossy().into_owned(),
+            "--runtime-root".to_string(),
+            runtime_root.to_string_lossy().into_owned(),
+            "--site-packages".to_string(),
+            site_packages.to_string_lossy().into_owned(),
+        ],
+        "failed to inspect vendored PyTorch runtime",
+    )?;
     Ok(PytorchRuntimeReport {
         source_exists: source_root.exists(),
-        importable_from_source: source_tree_has_built_extension(&source_root),
+        built_extension: python.built_extension,
+        active: python.active,
         source_revision: source_revision(&source_root),
         source_root,
+        runtime_root: python.runtime_root,
+        site_packages: python.site_packages,
         manifest_revision: manifest.revision,
         torch_available: python.torch_available,
         torch_version: python.torch_version,
@@ -231,6 +259,32 @@ pub fn inspect_pytorch_runtime(repo_root: &Path) -> Result<PytorchRuntimeReport>
         cuda_available: python.cuda_available,
         hip_version: python.hip_version,
     })
+}
+
+pub fn build_pytorch_runtime(
+    repo_root: &Path,
+    provider: &str,
+    jobs: Option<usize>,
+) -> Result<PytorchBuildReport> {
+    let mut args = vec![
+        "--repo-root".to_string(),
+        repo_root.to_string_lossy().into_owned(),
+        "--provider".to_string(),
+        provider.to_string(),
+    ];
+    if let Some(jobs) = jobs {
+        args.push("--jobs".to_string());
+        args.push(jobs.to_string());
+    }
+    let payload = run_python_json(
+        repo_root,
+        &zipml_distribution_root()
+            .join("scripts")
+            .join("zipml-pytorch-build.py"),
+        &args,
+        "failed to build vendored PyTorch runtime",
+    )?;
+    Ok(PytorchBuildReport { payload })
 }
 
 pub fn render_pytorch_runtime(
@@ -250,11 +304,10 @@ pub fn render_pytorch_runtime(
         report.source_revision.as_deref().unwrap_or("unknown")
     )?;
     writeln!(out, "- manifest_revision={}", report.manifest_revision)?;
-    writeln!(
-        out,
-        "- importable_from_source={}",
-        report.importable_from_source
-    )?;
+    writeln!(out, "- runtime_root={}", report.runtime_root.display())?;
+    writeln!(out, "- site_packages={}", report.site_packages.display())?;
+    writeln!(out, "- built_extension={}", report.built_extension)?;
+    writeln!(out, "- active={}", report.active)?;
     writeln!(out, "- torch_available={}", report.torch_available)?;
     if let Some(version) = &report.torch_version {
         writeln!(out, "- torch_version={version}")?;
@@ -269,8 +322,53 @@ pub fn render_pytorch_runtime(
     Ok(out)
 }
 
+pub fn render_pytorch_build(report: &PytorchBuildReport, format: OutputFormat) -> Result<String> {
+    if format.is_json() {
+        return emit_json(report);
+    }
+    let mut out = String::new();
+    writeln!(out, "pytorch build")?;
+    if let Some(provider) = report
+        .payload
+        .get("provider")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- provider={provider}")?;
+    }
+    if let Some(site_packages) = report
+        .payload
+        .get("sitePackages")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- site_packages={site_packages}")?;
+    }
+    if let Some(version) = report
+        .payload
+        .get("torch_version")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- torch_version={version}")?;
+    }
+    if let Some(imported_from) = report
+        .payload
+        .get("torch_imported_from")
+        .and_then(|value| value.as_str())
+    {
+        writeln!(out, "- torch_imported_from={imported_from}")?;
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct PythonTorchInspection {
+    #[serde(default)]
+    runtime_root: PathBuf,
+    #[serde(default)]
+    site_packages: PathBuf,
+    #[serde(default)]
+    built_extension: bool,
+    #[serde(default)]
+    active: bool,
     #[serde(default)]
     torch_available: bool,
     #[serde(default)]
@@ -283,46 +381,41 @@ struct PythonTorchInspection {
     hip_version: Option<String>,
 }
 
-fn inspect_installed_torch(repo_root: &Path) -> Result<PythonTorchInspection> {
-    let script = r#"
-import importlib.util, json
-payload = {"torch_available": False, "cuda_available": False}
-spec = importlib.util.find_spec("torch")
-if spec is not None:
-    payload["torch_available"] = True
-    payload["torch_imported_from"] = spec.origin
-    import torch
-    payload["torch_version"] = getattr(torch, "__version__", None)
-    payload["cuda_available"] = bool(torch.cuda.is_available())
-    payload["hip_version"] = getattr(getattr(torch, "version", None), "hip", None)
-print(json.dumps(payload))
-"#;
+fn run_python_json<T: DeserializeOwned>(
+    repo_root: &Path,
+    script: &Path,
+    args: &[String],
+    error_context: &str,
+) -> Result<T> {
     let output = ProcessCommand::new("python3")
-        .arg("-c")
         .arg(script)
+        .args(args)
         .current_dir(repo_root)
+        .env("PYTHONPATH", zipml_distribution_root().join("python"))
         .output()
-        .context("failed to inspect installed torch with python3")?;
+        .with_context(|| error_context.to_string())?;
     if !output.status.success() {
         bail!(
-            "python3 torch inspection failed: {}",
+            "{}: {}",
+            error_context,
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    serde_json::from_slice(&output.stdout).context("failed to parse python torch inspection")
+    serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "failed to parse JSON from {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
 }
 
-fn source_tree_has_built_extension(source_root: &Path) -> bool {
-    let torch_dir = source_root.join("torch");
-    fs::read_dir(torch_dir)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("_C") && name.ends_with(".so")
-        })
+fn zipml_distribution_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn source_revision(source_root: &Path) -> Option<String> {

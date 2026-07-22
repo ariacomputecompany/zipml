@@ -7,7 +7,9 @@
   "sourceRoot": "./pytorch",
   "runtimePolicy": {
     "importBuiltSourceOnly": true,
-    "fallbackToInstalledTorchUntilLocalBuildExists": true,
-    "reason": "Raw PyTorch source shadows torch wheels but cannot import until torch._C is built."
+    "runtimeRoot": "./.zipml/pytorch-runtime",
+    "sitePackages": "./.zipml/pytorch-runtime/site-packages",
+    "fallbackToInstalledTorch": false,
+    "reason": "ZipML executes only the locally built vendored PyTorch runtime."
   }
 }

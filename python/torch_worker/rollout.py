@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
-from .common import atomic_json_write, require_torch, torch_is_available
+from .common import atomic_json_write, require_torch
 from .decoder_only_transformer import (
     DecoderOnlyTransformerConfig,
     DecoderOnlyTransformerKvCache,
@@ -1112,6 +1112,7 @@ class RolloutBackend:
                 0, _coerce_int(config, "overlap_factor_micros", 0)
             ),
         }
+        require_torch()
         state.execution_surface = {
             "mode": "native_torch",
             "synthetic": False,
@@ -1125,8 +1126,6 @@ class RolloutBackend:
             "cuda_available": cuda_available(),
         }
         state.asset_inventory = asset_inventory
-        if not torch_is_available():
-            raise RuntimeError("torch is required for live pytorch rollout execution")
         self.runtime.sessions[session.session_id] = session
         self.runtime.rollout_sessions[session.session_id] = state
         self.loaded_sessions[session.session_id] = self._load_runtime_from_inventory(

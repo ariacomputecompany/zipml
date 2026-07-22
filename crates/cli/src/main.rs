@@ -6,8 +6,8 @@ use cli::{
     build_ack_request, build_release_request, build_submit_request, load_json, render_checkpoints,
     render_doctor, render_evals, render_event_history, render_job_scheduler_status,
     render_job_status, render_networks, render_observability_manifest, render_planner_status,
-    render_pytorch_runtime, render_recovery, render_release_readiness, render_replays,
-    render_role_assignment, render_role_health, render_rollout_live_readiness,
+    render_pytorch_build, render_pytorch_runtime, render_recovery, render_release_readiness,
+    render_replays, render_role_assignment, render_role_health, render_rollout_live_readiness,
     render_scheduler_status, render_topology, render_training_job, render_verification_runs,
     render_worker_log_status, render_worker_runtime_status, AckAssignmentMutation, DoctorSnapshot,
     EventHistoryItemSnapshot, ItemList, OutputFormat, RecoverySnapshot, ReleaseLeaseMutation,
@@ -312,6 +312,14 @@ struct PytorchCommand {
 
 #[derive(Subcommand)]
 enum PytorchSubcommand {
+    Build {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long, default_value = "auto")]
+        provider: String,
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     Runtime {
         #[arg(long)]
         repo_root: Option<PathBuf>,
@@ -654,6 +662,18 @@ fn run() -> Result<()> {
             }
         },
         Command::Pytorch(command) => match command.command {
+            PytorchSubcommand::Build {
+                repo_root,
+                provider,
+                jobs,
+            } => {
+                let repo_root = match repo_root {
+                    Some(repo_root) => repo_root,
+                    None => std::env::current_dir()?,
+                };
+                let report = cli::build_pytorch_runtime(&repo_root, &provider, jobs)?;
+                render_pytorch_build(&report, format)?
+            }
             PytorchSubcommand::Runtime { repo_root } => {
                 let repo_root = match repo_root {
                     Some(repo_root) => repo_root,
