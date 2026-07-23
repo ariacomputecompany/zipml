@@ -16,6 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from torch_worker.common import require_torch  # noqa: E402
+from torch_worker.training_plan import (  # noqa: E402
+    should_checkpoint_update,
+    should_snapshot_update,
+)
 from torch_worker.vendored_pytorch import activate_vendored_pytorch  # noqa: E402
 
 activate_vendored_pytorch()
@@ -309,9 +313,8 @@ def main() -> int:
         }
         progress.append(update_event)
         append_progress(progress_path, update_event)
-        should_eval = args.eval_every_steps is not None and (
-            update_index % max(args.eval_every_steps, 1) == 0
-            or update_index == args.updates
+        should_eval = should_snapshot_update(
+            update_index, args.eval_every_steps, args.updates
         )
         if should_eval:
             append_progress(
@@ -335,7 +338,9 @@ def main() -> int:
             }
             progress.append(eval_event)
             append_progress(progress_path, eval_event)
-        if update_index % max(args.checkpoint_every_steps, 1) == 0 or update_index == args.updates:
+        if should_checkpoint_update(
+            update_index, args.checkpoint_every_steps, args.updates
+        ):
             last_checkpoint = write_checkpoint(
                 runtime,
                 session_id,

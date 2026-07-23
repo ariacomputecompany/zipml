@@ -70,6 +70,18 @@ def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bo
     return interval > 0 and step % interval == 0
 
 
+def should_snapshot_update(update_index: int, interval: int | None, total_updates: int) -> bool:
+    if update_index == total_updates:
+        return True
+    return interval is not None and interval > 0 and update_index % interval == 0
+
+
+def should_checkpoint_update(update_index: int, interval: int, total_updates: int) -> bool:
+    if update_index == total_updates:
+        return True
+    return interval > 0 and update_index % interval == 0
+
+
 def next_training_window_steps(
     current_step: int, target_optimizer_steps: int, *, intervals: list[int]
 ) -> int:

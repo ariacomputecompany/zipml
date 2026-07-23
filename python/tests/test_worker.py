@@ -23,7 +23,9 @@ from torch_worker.sft import SftBackend
 from torch_worker.training_plan import (
     TrainingCadence,
     next_training_window_steps_for_cadence,
+    should_checkpoint_update,
     should_snapshot,
+    should_snapshot_update,
     target_steps,
 )
 from torch_worker.vendored_pytorch import (
@@ -2168,6 +2170,11 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
         )
         self.assertTrue(should_snapshot(250, 250, 1000))
         self.assertFalse(should_snapshot(1000, 250, 1000))
+        self.assertTrue(should_snapshot_update(4, 2, 5))
+        self.assertTrue(should_snapshot_update(5, None, 5))
+        self.assertFalse(should_snapshot_update(3, None, 5))
+        self.assertFalse(should_checkpoint_update(3, 0, 5))
+        self.assertTrue(should_checkpoint_update(5, 0, 5))
 
     def test_hf_sft_packs_short_supervised_rows_without_losing_sample_accounting(self) -> None:
         samples = [
