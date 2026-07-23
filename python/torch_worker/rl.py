@@ -944,11 +944,18 @@ class RlBackend:
         pad_id = int(loaded.tokenizer.pad_token_id)
         batch_input_ids: list[list[int]] = []
         batch_attention_mask: list[list[int]] = []
+        batch_label_ids: list[list[int]] = []
         for row in packed_rows:
             input_ids = cast(list[int], row["input_ids"])
+            label_ids = cast(list[int], row["label_ids"])
+            include_indices = cast(list[int], row["include_indices"])
             pad = max_width - len(input_ids)
+            response_labels = [-100] * len(input_ids)
+            for index in include_indices:
+                response_labels[index] = label_ids[index]
             batch_input_ids.append([*input_ids, *([pad_id] * pad)])
             batch_attention_mask.append([1] * len(input_ids) + [0] * pad)
+            batch_label_ids.append([*response_labels, *([-100] * pad)])
         input_tensor = torch_module.tensor(
             batch_input_ids,
             dtype=torch_module.long,
@@ -959,27 +966,26 @@ class RlBackend:
             dtype=torch_module.long,
             device=loaded.device,
         )
+        label_tensor = torch_module.tensor(
+            batch_label_ids,
+            dtype=torch_module.long,
+            device=loaded.device,
+        )
         output = model(input_ids=input_tensor, attention_mask=attention_mask)
-        results: list[Any] = []
-        for batch_index, row in enumerate(packed_rows):
-            include_indices = cast(list[int], row["include_indices"])
-            label_ids = cast(list[int], row["label_ids"])
-            include_index_tensor = torch_module.tensor(
-                include_indices,
-                dtype=torch_module.long,
-                device=loaded.device,
-            )
-            selected_logits = output.logits[batch_index].index_select(0, include_index_tensor)
-            selected_labels = torch_module.tensor(
-                [label_ids[index] for index in include_indices],
-                dtype=torch_module.long,
-                device=loaded.device,
-            )
-            token_log_probs = torch_module.log_softmax(selected_logits, dim=-1)
-            results.append(
-                token_log_probs.gather(1, selected_labels.unsqueeze(1)).squeeze(1).sum()
-            )
-        return results
+        include_mask = label_tensor.ne(-100)
+        selected_logits = output.logits[include_mask]
+        selected_labels = label_tensor[include_mask]
+        token_log_probs = torch_module.log_softmax(selected_logits, dim=-1).gather(
+            1, selected_labels.unsqueeze(1)
+        ).squeeze(1)
+        row_indices = torch_module.arange(
+            len(packed_rows), dtype=torch_module.long, device=loaded.device
+        ).unsqueeze(1).expand(-1, max_width)[include_mask]
+        results_tensor = torch_module.zeros(
+            (len(packed_rows),), dtype=token_log_probs.dtype, device=loaded.device
+        )
+        results_tensor.index_add_(0, row_indices, token_log_probs)
+        return [results_tensor[index] for index in range(len(packed_rows))]
 
     @staticmethod
     def _hf_logprob_batch_limit(loaded: _LoadedHfRlSession) -> int:
