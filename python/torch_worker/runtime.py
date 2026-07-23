@@ -159,20 +159,23 @@ class TrainerWorkerRuntime:
 
     @staticmethod
     def _supported_precisions(runtime_family: str) -> list[str]:
-        if runtime_family == "rollout":
+        if runtime_family in {"rollout", "sft", "rl"}:
             return ["float32", "float16", "bfloat16"]
-        if runtime_family in {"sft", "preference", "rl"}:
-            return ["float32"]
         return ["float32"]
 
     @staticmethod
     def _supported_model_families(runtime_family: str) -> list[str]:
-        if runtime_family in {"rollout", "sft", "preference", "rl"}:
+        if runtime_family in {"sft", "rl"}:
+            return ["decoder_only_transformer_v1", "hf_causal_lm"]
+        if runtime_family in {"rollout", "preference"}:
             return ["decoder_only_transformer_v1"]
         return []
 
     def _supported_execution_targets(self) -> list[str]:
         if self.runtime_family == "rollout":
+            require_torch()
+            return available_execution_targets()
+        if self.runtime_family in {"sft", "rl"}:
             require_torch()
             return available_execution_targets()
         return ["cpu"]

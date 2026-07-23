@@ -80,6 +80,7 @@ class _LoadedHfSftSession:
     scheduler_step: int = 0
     dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
     prepared_dataset_cache: dict[tuple[Path, int], list[JsonDict]] = field(default_factory=dict)
+    packed_dataset_cache: dict[tuple[Path, int], list[JsonDict]] = field(default_factory=dict)
 
 
 class SftBackend:
@@ -227,7 +228,7 @@ class SftBackend:
         self, loaded: _LoadedHfSftSession, payload: SftRunWindowPayload
     ) -> JsonDict:
         max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
-        dataset = self._load_hf_prepared_dataset(loaded, payload.storage_uri, max_length)
+        dataset = self._load_hf_packed_dataset(loaded, payload.storage_uri, max_length)
         return self._run_training_window(
             dataset=dataset,
             payload=payload,
@@ -275,7 +276,7 @@ class SftBackend:
                 started_at = time.perf_counter()
                 tokens_processed += int(accumulate(samples) or 0)
                 accumulation_timings.append(self._elapsed_ms(started_at))
-                samples_processed += len(samples)
+                samples_processed += self._logical_sample_count(samples)
             started_at = time.perf_counter()
             finish()
             optimizer_timings.append(self._elapsed_ms(started_at))
@@ -896,15 +897,64 @@ class SftBackend:
             ]
         return loaded.prepared_dataset_cache[key]
 
+    def _load_hf_packed_dataset(
+        self, loaded: _LoadedHfSftSession, storage_uri: str, max_length: int
+    ) -> list[JsonDict]:
+        path = self.resolve_storage_path(storage_uri)
+        key = (path, max_length)
+        if key not in loaded.packed_dataset_cache:
+            prepared = self._load_hf_prepared_dataset(loaded, storage_uri, max_length)
+            loaded.packed_dataset_cache[key] = self._pack_hf_supervised_rows(prepared, max_length)
+        return loaded.packed_dataset_cache[key]
+
+    @staticmethod
+    def _pack_hf_supervised_rows(samples: list[JsonDict], max_length: int) -> list[JsonDict]:
+        indexed = sorted(
+            enumerate(samples),
+            key=lambda item: (-len(cast(list[int], item[1]["input_ids"])), item[0]),
+        )
+        rows: list[JsonDict] = []
+        row_lengths: list[int] = []
+        for source_index, sample in indexed:
+            input_ids = list(cast(list[int], sample["input_ids"]))
+            labels = list(cast(list[int], sample["labels"]))
+            if len(input_ids) != len(labels):
+                raise ValueError("hf sft prepared sample input_ids and labels length mismatch")
+            if len(input_ids) > max_length:
+                raise ValueError("hf sft prepared sample exceeds max_sequence_length")
+            target_index = -1
+            smallest_remaining = max_length + 1
+            for row_index, row_length in enumerate(row_lengths):
+                remaining = max_length - row_length
+                if len(input_ids) <= remaining < smallest_remaining:
+                    target_index = row_index
+                    smallest_remaining = remaining
+            if target_index < 0:
+                target_index = len(rows)
+                rows.append(
+                    {"input_ids": [], "labels": [], "sample_count": 0, "fragments": []}
+                )
+                row_lengths.append(0)
+            row = rows[target_index]
+            cast(list[int], row["input_ids"]).extend(input_ids)
+            cast(list[int], row["labels"]).extend(labels)
+            row["sample_count"] = int(row["sample_count"]) + 1
+            cast(list[JsonDict], row["fragments"]).append(
+                {"source_index": source_index, "length": len(input_ids)}
+            )
+            row_lengths[target_index] += len(input_ids)
+        rows.sort(
+            key=lambda row: min(int(fragment["source_index"]) for fragment in row["fragments"])
+        )
+        return rows
+
     def _accumulate_hf_batch(
         self,
         loaded: _LoadedHfSftSession,
         samples: list[JsonDict],
-    ) -> None:
+    ) -> int:
         batch = self._pad_hf_supervised_batch(loaded, samples)
-        supervised_tokens = sum(
-            1 for item in samples for label in item["labels"] if int(label) != -100
-        )
+        supervised_tokens = self._supervised_token_count(samples)
         output = loaded.model(**batch)
         loss = output.loss
         loss.backward()
@@ -990,17 +1040,35 @@ class SftBackend:
         loaded.scheduler_step = int(persisted["scheduler_step"])
 
     def _hf_durable_state_size_bytes(self, loaded: _LoadedHfSftSession) -> int:
-        torch_module = require_torch()
-        buffer = io.BytesIO()
-        torch_module.save(
-            {
-                "adapter_state": self._cpu_state_dict(self._hf_adapter_state(loaded.model)),
-                "optimizer": loaded.optimizer.state_dict(),
-                "scheduler_step": loaded.scheduler_step,
-            },
-            buffer,
+        return self._tensor_state_size_bytes(
+            self._hf_adapter_state(loaded.model)
+        ) + self._optimizer_state_size_bytes(loaded.optimizer)
+
+    @staticmethod
+    def _logical_sample_count(samples: list[JsonDict]) -> int:
+        return sum(int(sample.get("sample_count") or 1) for sample in samples)
+
+    @staticmethod
+    def _supervised_token_count(samples: list[JsonDict]) -> int:
+        return sum(
+            1 for sample in samples for label in sample["labels"] if int(label) != -100
         )
-        return int(buffer.tell())
+
+    @staticmethod
+    def _tensor_state_size_bytes(state: dict[str, Any]) -> int:
+        total = 0
+        for value in state.values():
+            if isinstance(value, dict):
+                total += SftBackend._tensor_state_size_bytes(cast(dict[str, Any], value))
+            elif hasattr(value, "nelement") and hasattr(value, "element_size"):
+                total += int(value.nelement()) * int(value.element_size())
+        return total
+
+    @staticmethod
+    def _optimizer_state_size_bytes(optimizer: Any) -> int:
+        return SftBackend._tensor_state_size_bytes(
+            cast(dict[str, Any], optimizer.state_dict())
+        )
 
     @staticmethod
     def _hf_adapter_state(model: Any) -> dict[str, Any]:
@@ -1632,6 +1700,8 @@ class SftBackend:
     def _precision_dtype(torch_module: Any, precision: str, device_kind: str) -> Any:
         if precision == "bf16" and device_kind != "cpu":
             return torch_module.bfloat16
+        if precision == "fp16" and device_kind != "cpu":
+            return torch_module.float16
         return torch_module.float32
 
     @staticmethod
@@ -1898,13 +1968,13 @@ class _LoraLinear:
                 self.scale = float(alpha) / max(1, rank)
                 self.register_buffer(
                     "scale_tensor",
-                    torch_module.tensor(self.scale, dtype=torch_module.float32, device=device),
+                    torch_module.tensor(self.scale, dtype=dtype, device=device),
                     persistent=False,
                 )
                 self.lora_a = torch_module.nn.Parameter(
                     torch_module.randn(
                         (rank, int(base.in_features)),
-                        dtype=torch_module.float32,
+                        dtype=dtype,
                         device=device,
                     )
                     * 0.01
@@ -1912,7 +1982,7 @@ class _LoraLinear:
                 self.lora_b = torch_module.nn.Parameter(
                     torch_module.zeros(
                         (int(base.out_features), rank),
-                        dtype=torch_module.float32,
+                        dtype=dtype,
                         device=device,
                     )
                 )

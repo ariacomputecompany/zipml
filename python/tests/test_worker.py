@@ -17,7 +17,9 @@ except Exception:
     _optional_transformers = None
 
 from torch_worker.asset_contracts import normalize_preference_assets, normalize_sft_assets
+from torch_worker.models import JsonDict
 from torch_worker.rollout import RolloutBackend
+from torch_worker.sft import SftBackend
 from torch_worker.vendored_pytorch import (
     require_torch,
     torch_is_available as vendored_torch_is_available,
@@ -661,7 +663,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(payload["capabilities"]["max_tested_context_length"], 64)
             self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
 
-    def test_sft_health_payload_advertises_decoder_only_training_surface_truthfully(self) -> None:
+    def test_sft_health_payload_advertises_training_surface_truthfully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-sft", runtime_family="sft")
@@ -673,16 +675,19 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["sft"])
             self.assertEqual(
                 payload["capabilities"]["supported_model_families"],
-                ["decoder_only_transformer_v1"],
+                ["decoder_only_transformer_v1", "hf_causal_lm"],
             )
-            self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertEqual(
+                payload["capabilities"]["supported_precisions"],
+                ["float32", "float16", "bfloat16"],
+            )
             self.assertTrue(payload["capabilities"]["supports_training"])
             self.assertFalse(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
             self.assertEqual(payload["capabilities"]["max_tested_context_length"], None)
-            self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
+            self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
 
-    def test_preference_health_payload_advertises_decoder_only_training_surface_truthfully(
+    def test_preference_health_payload_advertises_training_surface_truthfully(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -704,7 +709,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
             self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
 
-    def test_rl_health_payload_advertises_decoder_only_training_surface_truthfully(self) -> None:
+    def test_rl_health_payload_advertises_training_surface_truthfully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = make_runtime(root, worker_id="worker-rl", runtime_family="rl")
@@ -716,13 +721,16 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(payload["capabilities"]["supported_worker_kinds"], ["rl"])
             self.assertEqual(
                 payload["capabilities"]["supported_model_families"],
-                ["decoder_only_transformer_v1"],
+                ["decoder_only_transformer_v1", "hf_causal_lm"],
             )
-            self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertEqual(
+                payload["capabilities"]["supported_precisions"],
+                ["float32", "float16", "bfloat16"],
+            )
             self.assertTrue(payload["capabilities"]["supports_training"])
             self.assertFalse(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
-            self.assertEqual(payload["capabilities"]["supported_execution_targets"], ["cpu"])
+            self.assertIn("cpu", payload["capabilities"]["supported_execution_targets"])
 
     def test_preference_asset_contract_accepts_decoder_only_policy_and_reference_assets(
         self,
@@ -2089,6 +2097,30 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "model_config.json").exists())
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
+
+    def test_hf_sft_packs_short_supervised_rows_without_losing_sample_accounting(self) -> None:
+        samples = [
+            {"input_ids": [1, 2, 3], "labels": [-100, 2, 3]},
+            {"input_ids": [4, 5], "labels": [-100, 5]},
+            {"input_ids": [6, 7], "labels": [-100, 7]},
+            {"input_ids": [8], "labels": [8]},
+        ]
+
+        packed = SftBackend._pack_hf_supervised_rows(samples, max_length=5)
+
+        self.assertLess(len(packed), len(samples))
+        self.assertTrue(all(len(row["input_ids"]) <= 5 for row in packed))
+        self.assertEqual(SftBackend._logical_sample_count(packed), 4)
+        self.assertEqual(
+            SftBackend._supervised_token_count(packed),
+            SftBackend._supervised_token_count(samples),
+        )
+        source_indices = sorted(
+            int(fragment["source_index"])
+            for row in packed
+            for fragment in cast(list[JsonDict], row["fragments"])
+        )
+        self.assertEqual(source_indices, [0, 1, 2, 3])
 
     @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
     def test_hf_causal_lm_adapter_sft_runs_local_qwen2_shape_end_to_end(self) -> None:

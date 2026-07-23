@@ -1449,6 +1449,8 @@ class RlBackend:
     def _precision_dtype(torch_module: Any, precision: str, device_kind: str) -> Any:
         if precision == "bf16" and device_kind != "cpu":
             return torch_module.bfloat16
+        if precision == "fp16" and device_kind != "cpu":
+            return torch_module.float16
         return torch_module.float32
 
     @staticmethod
