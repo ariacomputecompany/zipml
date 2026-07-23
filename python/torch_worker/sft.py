@@ -931,13 +931,23 @@ class SftBackend:
             if target_index < 0:
                 target_index = len(rows)
                 rows.append(
-                    {"input_ids": [], "labels": [], "sample_count": 0, "fragments": []}
+                    {
+                        "input_ids": [],
+                        "labels": [],
+                        "sample_count": 0,
+                        "supervised_token_count": 0,
+                        "fragments": [],
+                    }
                 )
                 row_lengths.append(0)
             row = rows[target_index]
             cast(list[int], row["input_ids"]).extend(input_ids)
             cast(list[int], row["labels"]).extend(labels)
             row["sample_count"] = int(row["sample_count"]) + 1
+            row["supervised_token_count"] = int(row["supervised_token_count"]) + int(
+                sample.get("supervised_token_count")
+                or sum(1 for label in labels if int(label) != -100)
+            )
             cast(list[JsonDict], row["fragments"]).append(
                 {"source_index": source_index, "length": len(input_ids)}
             )
@@ -979,6 +989,7 @@ class SftBackend:
             "response": str(sample["response"]),
             "input_ids": input_ids,
             "labels": labels,
+            "supervised_token_count": len(response_ids),
         }
 
     def _finish_hf_optimizer_step(self, loaded: _LoadedHfSftSession) -> None:
@@ -1049,9 +1060,13 @@ class SftBackend:
 
     @staticmethod
     def _supervised_token_count(samples: list[JsonDict]) -> int:
-        return sum(
-            1 for sample in samples for label in sample["labels"] if int(label) != -100
-        )
+        total = 0
+        for sample in samples:
+            if "supervised_token_count" in sample:
+                total += int(sample["supervised_token_count"])
+            else:
+                total += sum(1 for label in sample["labels"] if int(label) != -100)
+        return total
 
     @staticmethod
     def _tensor_state_size_bytes(state: dict[str, Any]) -> int:
