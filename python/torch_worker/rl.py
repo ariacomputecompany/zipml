@@ -42,6 +42,7 @@ class _LoadedRlSession:
     policy_model: DecoderOnlyTransformerLm
     reference_model: DecoderOnlyTransformerLm
     optimizer: Any
+    optimizer_parameters: list[Any]
     device: Any
     device_kind: str
     precision: str
@@ -58,6 +59,7 @@ class _LoadedHfRlSession:
     reference_model: Any | None
     reference_model_mode: str
     optimizer: Any
+    optimizer_parameters: list[Any]
     device: Any
     device_kind: str
     precision: str
@@ -185,8 +187,9 @@ class RlBackend:
             config=loaded.model_config,
             state=loaded.policy_state,
         )
+        loaded.optimizer_parameters = list(loaded.policy_state.values())
         loaded.optimizer = require_torch().optim.AdamW(
-            list(loaded.policy_state.values()),
+            loaded.optimizer_parameters,
             lr=self._learning_rate(state.config),
             weight_decay=self._weight_decay(state.config),
         )
@@ -293,7 +296,7 @@ class RlBackend:
                 or start + minibatch_target_samples >= len(samples)
             ):
                 torch_module.nn.utils.clip_grad_norm_(
-                    list(loaded.policy_state.values()),
+                    loaded.optimizer_parameters,
                     max_norm=max_grad_norm,
                 )
                 loaded.optimizer.step()
@@ -315,6 +318,9 @@ class RlBackend:
             current_optimizer_step=loaded.optimizer_steps,
             policy_loss=policy_loss_acc / minibatch_counter,
             kl_penalty=kl_penalty_acc / minibatch_counter,
+            sft_anchor_loss=0.0,
+            sft_anchor_count=0,
+            loss_weight=1.0,
             normalized_advantage=normalized_advantage_acc / minibatch_counter,
             importance_weight=importance_weight_acc / minibatch_counter,
             max_grad_norm=max_grad_norm,
@@ -529,8 +535,11 @@ class RlBackend:
             for parameter in reference_model.parameters():
                 parameter.requires_grad_(False)
             reference_model.eval()
+        optimizer_parameters = [
+            parameter for parameter in policy_model.parameters() if parameter.requires_grad
+        ]
         optimizer = torch_module.optim.AdamW(
-            [parameter for parameter in policy_model.parameters() if parameter.requires_grad],
+            optimizer_parameters,
             lr=self._learning_rate(config),
             weight_decay=self._weight_decay(config),
         )
@@ -543,6 +552,7 @@ class RlBackend:
             reference_model=reference_model,
             reference_model_mode=reference_model_mode,
             optimizer=optimizer,
+            optimizer_parameters=optimizer_parameters,
             device=device,
             device_kind=device_kind,
             precision=precision,
@@ -706,13 +716,8 @@ class RlBackend:
                 minibatch_counter % gradient_accumulation_steps == 0
                 or start + minibatch_target_samples >= len(samples)
             ):
-                trainable_parameters = [
-                    parameter
-                    for parameter in loaded.policy_model.parameters()
-                    if parameter.requires_grad
-                ]
                 torch_module.nn.utils.clip_grad_norm_(
-                    trainable_parameters,
+                    loaded.optimizer_parameters,
                     max_norm=max_grad_norm,
                 )
                 loaded.optimizer.step()
@@ -1212,8 +1217,9 @@ class RlBackend:
             config=model_config,
             state=reference_state,
         )
+        optimizer_parameters = list(policy_state.values())
         optimizer = torch_module.optim.AdamW(
-            list(policy_state.values()),
+            optimizer_parameters,
             lr=self._learning_rate(config),
             weight_decay=self._weight_decay(config),
         )
@@ -1229,6 +1235,7 @@ class RlBackend:
             policy_model=policy_model,
             reference_model=reference_model,
             optimizer=optimizer,
+            optimizer_parameters=optimizer_parameters,
             device=device,
             device_kind=device_kind,
             precision=precision,
