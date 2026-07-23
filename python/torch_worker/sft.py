@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import importlib.util
-import io
 import json
 import math
 import time
@@ -1295,18 +1294,9 @@ class SftBackend:
     def _decoder_durable_state_size_bytes(
         self, loaded: _LoadedDecoderOnlySftSession
     ) -> int:
-        torch_module = require_torch()
-        buffer = io.BytesIO()
-        torch_module.save(
-            {
-                "update_mode": loaded.update_mode,
-                "state": self._cpu_state_dict(loaded.trainable_state),
-                "optimizer": loaded.optimizer.state_dict(),
-                "scheduler_step": loaded.scheduler_step,
-            },
-            buffer,
-        )
-        return int(buffer.tell())
+        return self._tensor_state_size_bytes(
+            loaded.trainable_state
+        ) + self._optimizer_state_size_bytes(loaded.optimizer)
 
     def _prepare_decoder_sample(
         self, loaded: _LoadedDecoderOnlySftSession, sample: dict[str, str]
