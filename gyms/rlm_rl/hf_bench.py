@@ -942,24 +942,28 @@ def build_replays(
         max_generation_tokens=rollout_generation_tokens,
         generation_prompt_tokens=generation_prompt_tokens,
     )
+    task_candidates: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
+    logprob_pairs: list[tuple[str, str]] = []
     for task_index, task in enumerate(tasks):
-        samples: list[dict[str, Any]] = []
         candidates = build_replay_candidates(
             task,
             policy_generated=policy_generations.get(task_index),
             replay_strategy=replay_strategy,
             execution_reward_coef=execution_reward_coef,
         )
-        old_policy_logprobs = response_logprobs(
-            runtime,
-            loaded,
-            [(task["prompt"], candidate["completion"]) for candidate in candidates],
-        )
+        task_candidates.append((task_index, task, candidates))
+        logprob_pairs.extend((task["prompt"], candidate["completion"]) for candidate in candidates)
+    old_policy_logprobs = response_logprobs(runtime, loaded, logprob_pairs)
+    logprob_cursor = 0
+    for _task_index, task, candidates in task_candidates:
+        samples: list[dict[str, Any]] = []
+        task_logprobs = old_policy_logprobs[logprob_cursor : logprob_cursor + len(candidates)]
+        logprob_cursor += len(candidates)
         for candidate_index, candidate in enumerate(candidates):
             completion = str(candidate["completion"])
             reward = float(candidate["reward"])
             loss_weight = candidate_loss_weight(candidate, negative_sample_weight)
-            old_policy_logprob = old_policy_logprobs[candidate_index]
+            old_policy_logprob = task_logprobs[candidate_index]
             samples.append(
                 {
                     "prompt_id": f"{task['prompt_id']}:{candidate_index}",
@@ -1208,19 +1212,24 @@ def evaluate(
     margins: list[float] = []
     target_logprobs: list[float] = []
     best_bad_logprobs: list[float] = []
+    logprob_pairs = [
+        (task["prompt"], completion)
+        for task in tasks
+        for completion in task["choices"]
+    ]
+    all_logprobs = response_logprobs(runtime, loaded, logprob_pairs)
+    logprob_cursor = 0
     for task in tasks:
-        logprobs = response_logprobs(
-            runtime,
-            loaded,
-            [(task["prompt"], completion) for completion in task["choices"]],
-        )
+        choices = list(task["choices"])
+        logprobs = all_logprobs[logprob_cursor : logprob_cursor + len(choices)]
+        logprob_cursor += len(choices)
         scored = [
             {
                 "completion": completion,
                 "logprob": logprobs[index],
                 "is_target": completion == task["target"],
             }
-            for index, completion in enumerate(task["choices"])
+            for index, completion in enumerate(choices)
         ]
         target = next(row for row in scored if row["is_target"])
         non_targets = [row for row in scored if not row["is_target"]]
