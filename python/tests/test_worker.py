@@ -20,6 +20,12 @@ from torch_worker.asset_contracts import normalize_preference_assets, normalize_
 from torch_worker.models import JsonDict
 from torch_worker.rollout import RolloutBackend
 from torch_worker.sft import SftBackend
+from torch_worker.training_plan import (
+    TrainingCadence,
+    next_training_window_steps_for_cadence,
+    should_snapshot,
+    target_steps,
+)
 from torch_worker.vendored_pytorch import (
     require_torch,
     torch_is_available as vendored_torch_is_available,
@@ -2097,6 +2103,55 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "model_config.json").exists())
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
+
+    def test_training_plan_resolves_targets_and_window_boundaries(self) -> None:
+        self.assertEqual(
+            target_steps(
+                sample_count=10,
+                micro_batch_size=4,
+                epochs=2,
+                max_optimizer_steps=None,
+                additional_optimizer_steps=None,
+                start_optimizer_step=5,
+            ),
+            11,
+        )
+        self.assertEqual(
+            target_steps(
+                sample_count=10,
+                micro_batch_size=4,
+                epochs=1,
+                max_optimizer_steps=None,
+                additional_optimizer_steps=7,
+                start_optimizer_step=5,
+            ),
+            12,
+        )
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            target_steps(
+                sample_count=10,
+                micro_batch_size=4,
+                epochs=1,
+                max_optimizer_steps=10,
+                additional_optimizer_steps=1,
+                start_optimizer_step=0,
+            )
+        cadence = TrainingCadence(
+            progress_every_steps=100,
+            eval_every_steps=250,
+            checkpoint_every_steps=0,
+            export_every_steps=1000,
+        )
+        self.assertEqual(
+            next_training_window_steps_for_cadence(90, 1000, cadence=cadence),
+            10,
+        )
+        self.assertEqual(
+            next_training_window_steps_for_cadence(100, 1000, cadence=cadence),
+            100,
+        )
+        self.assertTrue(should_snapshot(250, 250, 1000))
+        self.assertFalse(should_snapshot(1000, 250, 1000))
 
     def test_hf_sft_packs_short_supervised_rows_without_losing_sample_accounting(self) -> None:
         samples = [

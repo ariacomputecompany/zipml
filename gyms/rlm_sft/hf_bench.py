@@ -13,6 +13,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
+from torch_worker.training_plan import (  # noqa: E402
+    next_training_window_steps,
+    should_snapshot,
+    target_steps,
+)
 from torch_worker.vendored_pytorch import activate_vendored_pytorch  # noqa: E402
 
 activate_vendored_pytorch()
@@ -511,57 +516,6 @@ def main() -> int:
     else:
         print(render_summary(result))
     return 0
-
-
-def steps_per_epoch(sample_count: int, micro_batch_size: int) -> int:
-    return math.ceil(sample_count / micro_batch_size)
-
-
-def target_steps(
-    *,
-    sample_count: int,
-    micro_batch_size: int,
-    epochs: int,
-    max_optimizer_steps: int | None,
-    additional_optimizer_steps: int | None,
-    start_optimizer_step: int,
-) -> int:
-    if max_optimizer_steps is not None and additional_optimizer_steps is not None:
-        raise ValueError("--max-optimizer-steps and --additional-optimizer-steps are mutually exclusive")
-    if additional_optimizer_steps is not None:
-        if additional_optimizer_steps < 1:
-            raise ValueError("--additional-optimizer-steps must be positive")
-        return start_optimizer_step + additional_optimizer_steps
-    if max_optimizer_steps is not None:
-        if max_optimizer_steps < 1:
-            raise ValueError("--max-optimizer-steps must be positive")
-        if max_optimizer_steps <= start_optimizer_step:
-            raise ValueError(
-                "--max-optimizer-steps must be greater than the restored optimizer step"
-            )
-        return max_optimizer_steps
-    if epochs < 1:
-        raise ValueError("--epochs must be positive")
-    return start_optimizer_step + epochs * steps_per_epoch(sample_count, micro_batch_size)
-
-
-def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bool:
-    if step == target_optimizer_steps:
-        return False
-    return interval > 0 and step % interval == 0
-
-
-def next_training_window_steps(
-    current_step: int, target_optimizer_steps: int, *, intervals: list[int]
-) -> int:
-    next_step = target_optimizer_steps
-    for interval in intervals:
-        if interval <= 0:
-            continue
-        candidate = ((current_step // interval) + 1) * interval
-        if current_step < candidate < next_step:
-            next_step = candidate
-    return max(1, next_step - current_step)
 
 
 def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
