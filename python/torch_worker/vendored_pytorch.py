@@ -80,20 +80,30 @@ def torch_is_available() -> bool:
     return runtime.active and runtime.built_extension
 
 
-def require_torch() -> Any:
+def activate_vendored_pytorch() -> VendoredPytorchRuntime:
     runtime = vendored_pytorch_runtime()
-    if not runtime.active or not runtime.built_extension:
+    existing = sys.modules.get("torch")
+    if existing is not None:
+        origin = getattr(existing, "__file__", None)
+        if origin is None or not _is_vendored_path(
+            origin, runtime.source_root, runtime.site_packages
+        ):
+            raise RuntimeError(f"non-vendored torch was imported before ZipML activation: {origin}")
+    if not runtime.built_extension:
         raise RuntimeError(
             "ZipML requires the vendored PyTorch runtime. Run `zipml pytorch build` "
             f"from {_repo_root()} and ensure {runtime.site_packages} contains a built torch package."
         )
-    existing = sys.modules.get("torch")
-    if existing is not None:
-        origin = getattr(existing, "__file__", None)
-        if origin is not None and not _is_vendored_path(
-            origin, runtime.source_root, runtime.site_packages
-        ):
-            raise RuntimeError(f"non-vendored torch was imported before ZipML activation: {origin}")
+    if not runtime.active:
+        raise RuntimeError(
+            "ZipML refused to import system PyTorch; torch must resolve from the vendored "
+            f"runtime at {runtime.site_packages} or source tree at {runtime.source_root}."
+        )
+    return runtime
+
+
+def require_torch() -> Any:
+    runtime = activate_vendored_pytorch()
     import torch  # type: ignore
     origin = getattr(torch, "__file__", None)
     if origin is None or not _is_vendored_path(origin, runtime.source_root, runtime.site_packages):

@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SITE_PACKAGES = REPO_ROOT / ".zipml" / "pytorch-runtime" / "site-packages"
-if SITE_PACKAGES.exists():
-    sys.path.insert(0, str(SITE_PACKAGES))
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from torch_worker.common import require_torch  # noqa: E402
+from torch_worker.vendored_pytorch import activate_vendored_pytorch  # noqa: E402
+
+activate_vendored_pytorch()
+
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths  # noqa: E402
 
 

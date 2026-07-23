@@ -12,6 +12,10 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
+from torch_worker.vendored_pytorch import activate_vendored_pytorch  # noqa: E402
+
+activate_vendored_pytorch()
+
 from torch_worker.worker import TrainerWorkerRuntime, WorkerPaths  # noqa: E402
 
 
