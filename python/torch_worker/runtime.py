@@ -143,6 +143,7 @@ class TrainerWorkerRuntime:
             "supported_worker_kinds": [runtime_family],
             "supported_execution_targets": execution_targets,
             "supported_precisions": self._supported_precisions(runtime_family),
+            "supported_precision_recipes": self._supported_precision_recipes(runtime_family),
             "supported_dtypes": self._supported_precisions(runtime_family),
             "supported_model_families": self._supported_model_families(runtime_family),
             "supports_generation": runtime_family == "rollout",
@@ -161,6 +162,12 @@ class TrainerWorkerRuntime:
     def _supported_precisions(runtime_family: str) -> list[str]:
         if runtime_family in {"rollout", "sft", "rl"}:
             return ["float32", "float16", "bfloat16"]
+        return ["float32"]
+
+    @staticmethod
+    def _supported_precision_recipes(runtime_family: str) -> list[str]:
+        if runtime_family in {"rollout", "sft", "rl"}:
+            return ["float32", "fp16", "bf16"]
         return ["float32"]
 
     @staticmethod

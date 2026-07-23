@@ -663,6 +663,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 payload["capabilities"]["supported_dtypes"],
                 payload["capabilities"]["supported_precisions"],
             )
+            self.assertEqual(
+                payload["capabilities"]["supported_precision_recipes"],
+                ["float32", "fp16", "bf16"],
+            )
             self.assertTrue(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_training"])
             self.assertTrue(payload["capabilities"]["supports_hot_refit"])
@@ -687,6 +691,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 payload["capabilities"]["supported_precisions"],
                 ["float32", "float16", "bfloat16"],
             )
+            self.assertEqual(
+                payload["capabilities"]["supported_precision_recipes"],
+                ["float32", "fp16", "bf16"],
+            )
             self.assertTrue(payload["capabilities"]["supports_training"])
             self.assertFalse(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
@@ -710,6 +718,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 ["decoder_only_transformer_v1"],
             )
             self.assertEqual(payload["capabilities"]["supported_precisions"], ["float32"])
+            self.assertEqual(
+                payload["capabilities"]["supported_precision_recipes"],
+                ["float32"],
+            )
             self.assertTrue(payload["capabilities"]["supports_training"])
             self.assertFalse(payload["capabilities"]["supports_generation"])
             self.assertFalse(payload["capabilities"]["supports_hot_refit"])
@@ -732,6 +744,10 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(
                 payload["capabilities"]["supported_precisions"],
                 ["float32", "float16", "bfloat16"],
+            )
+            self.assertEqual(
+                payload["capabilities"]["supported_precision_recipes"],
+                ["float32", "fp16", "bf16"],
             )
             self.assertTrue(payload["capabilities"]["supports_training"])
             self.assertFalse(payload["capabilities"]["supports_generation"])
