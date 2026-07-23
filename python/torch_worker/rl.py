@@ -1011,9 +1011,47 @@ class RlBackend:
             if value <= 0:
                 raise ValueError("hf rl logprob_batch_size must be positive")
             return value
-        if loaded.device_kind == "rocm":
-            return 1
-        return 16
+        max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
+        configured_token_budget = loaded.config.get("logprob_token_budget")
+        if configured_token_budget is not None:
+            token_budget = int(configured_token_budget)
+            if token_budget <= 0:
+                raise ValueError("hf rl logprob_token_budget must be positive")
+            return max(1, token_budget // max(1, max_length))
+        if loaded.device_kind == "cpu":
+            return max(1, min(4, 1024 // max(1, max_length)))
+        torch_module = require_torch()
+        free_bytes = RlBackend._accelerator_free_memory_bytes(torch_module, loaded.device)
+        if free_bytes is None:
+            return 16
+        memory_fraction = float(loaded.config.get("logprob_memory_fraction", 0.12))
+        if not 0.0 < memory_fraction <= 1.0:
+            raise ValueError("hf rl logprob_memory_fraction must be greater than 0 and at most 1")
+        pair_bytes = RlBackend._estimate_hf_logprob_pair_bytes(loaded, max_length)
+        return max(1, min(64, int((free_bytes * memory_fraction) // pair_bytes)))
+
+    @staticmethod
+    def _accelerator_free_memory_bytes(torch_module: Any, device: Any) -> int | None:
+        cuda = getattr(torch_module, "cuda", None)
+        if cuda is None or not cuda.is_available():
+            return None
+        try:
+            free_bytes, _total_bytes = cuda.mem_get_info(device)
+        except TypeError:
+            free_bytes, _total_bytes = cuda.mem_get_info()
+        return int(free_bytes)
+
+    @staticmethod
+    def _estimate_hf_logprob_pair_bytes(loaded: _LoadedHfRlSession, max_length: int) -> int:
+        model_config = getattr(loaded.policy_model, "config", None)
+        hidden_size = int(getattr(model_config, "hidden_size", 4096))
+        layer_count = int(getattr(model_config, "num_hidden_layers", 32))
+        dtype_bytes = 2 if loaded.precision in {"bfloat16", "float16"} else 4
+        activation_multiplier = 8
+        logits_multiplier = 2
+        activation_bytes = max_length * hidden_size * layer_count * dtype_bytes * activation_multiplier
+        logits_bytes = max_length * int(getattr(model_config, "vocab_size", 32000)) * dtype_bytes * logits_multiplier
+        return max(1, activation_bytes + logits_bytes)
 
     def _write_hf_checkpoint(
         self,

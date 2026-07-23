@@ -18,6 +18,7 @@ except Exception:
 
 from torch_worker.asset_contracts import normalize_preference_assets, normalize_sft_assets
 from torch_worker.models import JsonDict
+from torch_worker.rl import RlBackend
 from torch_worker.rollout import RolloutBackend
 from torch_worker.sft import SftBackend
 from torch_worker.training_plan import (
@@ -2417,6 +2418,30 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 ],
                 "hf_lora_adapter_state_dict",
             )
+
+    def test_hf_rl_logprob_batch_planner_uses_accelerator_memory_budget(self) -> None:
+        class _Config:
+            hidden_size = 256
+            num_hidden_layers = 8
+            vocab_size = 4096
+
+        class _Model:
+            config = _Config()
+
+        class _Loaded:
+            assets = {"hf_model": {"max_sequence_length": 128}}
+            config = {"logprob_memory_fraction": 0.25}
+            device_kind = "rocm"
+            precision = "bfloat16"
+            policy_model = _Model()
+            device = "cuda:0"
+
+        with mock.patch.object(
+            RlBackend,
+            "_accelerator_free_memory_bytes",
+            return_value=16 * 1024 * 1024 * 1024,
+        ):
+            self.assertGreater(RlBackend._hf_logprob_batch_limit(cast(Any, _Loaded())), 1)
 
     def test_hf_causal_lm_adapter_rl_runs_local_qwen2_shape_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
