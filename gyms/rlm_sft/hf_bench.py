@@ -13,7 +13,6 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from torch_worker.common import require_torch  # noqa: E402
 from torch_worker.vendored_pytorch import activate_vendored_pytorch  # noqa: E402
 
 activate_vendored_pytorch()
@@ -30,20 +29,6 @@ DEFAULT_TARGET_MODULES = [
     "up_proj",
     "down_proj",
 ]
-
-TOOL_ARGUMENTS: dict[str, set[str]] = {
-    "read_file": {"path"},
-    "bash": {"command"},
-    "scratchpad": {"note"},
-    "repo_index": {"repo"},
-    "write_code": {"path", "content"},
-    "run_tests": {"command"},
-    "aegis_search": {"query"},
-    "memory_save": {"fact"},
-    "deploy_plan": {"service", "steps", "rollback"},
-    "approval_pause": {"risk", "reason"},
-}
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real HF causal-LM SFT benchmark")
@@ -69,6 +54,8 @@ def main() -> int:
     parser.add_argument("--max-sequence-length", type=int, default=384)
     parser.add_argument("--max-generation-tokens", type=int, default=96)
     parser.add_argument("--generation-prompt-tokens", type=int, default=384)
+    parser.add_argument("--eval-scoring-batch-size", type=int, default=8)
+    parser.add_argument("--eval-generation-batch-size", type=int, default=4)
     parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
     parser.add_argument("--execution-target", default="auto", choices=["auto", "cpu", "cuda", "rocm"])
     parser.add_argument("--adapter-rank", type=int, default=8)
@@ -137,6 +124,7 @@ def main() -> int:
         target_modules=args.target_module or DEFAULT_TARGET_MODULES,
         max_sequence_length=args.max_sequence_length,
         precision=args.precision,
+        execution_target=args.execution_target,
         learning_rate=args.learning_rate,
         adapter_rank=args.adapter_rank,
         adapter_alpha=args.adapter_alpha,
@@ -197,14 +185,14 @@ def main() -> int:
         )
     append_progress(progress_path, {"event": "baseline_eval_begin", "elapsed_ms": elapsed_ms(started_at)})
     baseline = evaluate(
-        loaded,
-        eval_samples,
-        args.max_sequence_length,
+        runtime,
+        session_id,
+        storage_uri=work_dir / "eval.jsonl",
+        max_sequence_length=args.max_sequence_length,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
-        progress_path=progress_path,
-        progress_phase="baseline",
-        started_at=started_at,
+        scoring_batch_size=args.eval_scoring_batch_size,
+        generation_batch_size=args.eval_generation_batch_size,
     )
     baseline_diagnostics_path = write_eval_diagnostics(
         eval_diagnostics_dir / "baseline.jsonl",
@@ -290,14 +278,14 @@ def main() -> int:
             )
         if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
             snapshot = evaluate(
-                loaded,
-                eval_samples,
-                args.max_sequence_length,
+                runtime,
+                session_id,
+                storage_uri=work_dir / "eval.jsonl",
+                max_sequence_length=args.max_sequence_length,
                 max_generation_tokens=args.max_generation_tokens,
                 generation_prompt_tokens=args.generation_prompt_tokens,
-                progress_path=progress_path,
-                progress_phase=f"eval_step_{optimizer_step}",
-                started_at=started_at,
+                scoring_batch_size=args.eval_scoring_batch_size,
+                generation_batch_size=args.eval_generation_batch_size,
             )
             diagnostics_path = write_eval_diagnostics(
                 eval_diagnostics_dir / f"step-{optimizer_step:06d}.jsonl",
@@ -347,14 +335,14 @@ def main() -> int:
             )
 
     trained = evaluate(
-        loaded,
-        eval_samples,
-        args.max_sequence_length,
+        runtime,
+        session_id,
+        storage_uri=work_dir / "eval.jsonl",
+        max_sequence_length=args.max_sequence_length,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
-        progress_path=progress_path,
-        progress_phase="final",
-        started_at=started_at,
+        scoring_batch_size=args.eval_scoring_batch_size,
+        generation_batch_size=args.eval_generation_batch_size,
     )
     final_diagnostics_path = write_eval_diagnostics(
         eval_diagnostics_dir / "final.jsonl",
@@ -434,6 +422,8 @@ def main() -> int:
         "micro_batch_size": args.micro_batch_size,
         "max_generation_tokens": args.max_generation_tokens,
         "generation_prompt_tokens": args.generation_prompt_tokens,
+        "eval_scoring_batch_size": args.eval_scoring_batch_size,
+        "eval_generation_batch_size": args.eval_generation_batch_size,
         "tool_json_prefix_generation": True,
         "optimizer_steps": optimizer_step,
         "learning_rate": args.learning_rate,
@@ -832,6 +822,7 @@ def start_session(
     target_modules: list[str],
     max_sequence_length: int,
     precision: str,
+    execution_target: str,
     learning_rate: float,
     adapter_rank: int,
     adapter_alpha: float,
@@ -895,93 +886,37 @@ def start_session(
 
 
 def evaluate(
-    loaded: Any,
-    samples: list[dict[str, str]],
-    max_sequence_length: int,
+    runtime: TrainerWorkerRuntime,
+    session_id: str,
     *,
+    storage_uri: Path,
+    max_sequence_length: int,
     max_generation_tokens: int,
     generation_prompt_tokens: int,
-    progress_path: Path | None = None,
-    progress_phase: str | None = None,
-    started_at: float | None = None,
+    scoring_batch_size: int,
+    generation_batch_size: int,
 ) -> dict[str, Any]:
-    torch = require_torch()
-
-    loaded.model.eval()
-    total_loss = 0.0
-    total_tokens = 0
-    correct_tokens = 0
-    generations: list[dict[str, Any]] = []
-    with torch.no_grad():
-        for index, sample in enumerate(samples, start=1):
-            packed = prepare_hf_sample(loaded, sample, max_sequence_length)
-            input_ids = torch.tensor(
-                [packed["input_ids"]],
-                dtype=torch.long,
-                device=loaded.device,
-            )
-            labels = torch.tensor(
-                [packed["labels"]],
-                dtype=torch.long,
-                device=loaded.device,
-            )
-            attention_mask = torch.ones_like(input_ids, device=loaded.device)
-            output = loaded.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-            )
-            supervised = labels.ne(-100)
-            supervised_tokens = int(supervised.sum().detach().cpu().item())
-            total_tokens += supervised_tokens
-            total_loss += float(output.loss.detach().cpu().item()) * supervised_tokens
-            logits = output.logits[:, :-1, :]
-            shifted_labels = labels[:, 1:]
-            shifted_mask = shifted_labels.ne(-100)
-            predictions = logits.argmax(dim=-1)
-            correct_tokens += int(
-                predictions.eq(shifted_labels).logical_and(shifted_mask).sum().detach().cpu().item()
-            )
-            forced_prefix = tool_json_generation_prefix(sample["response"])
-            generated = generate_response(
-                loaded,
-                sample["prompt"],
-                max_generation_tokens=max_generation_tokens,
-                generation_prompt_tokens=generation_prompt_tokens,
-                forced_prefix=forced_prefix,
-            )
-            generation_score = score_generation(sample["prompt"], sample["response"], generated)
-            generations.append(
-                {
-                    "prompt": sample["prompt"],
-                    "expected": sample["response"],
-                    "generated": generated,
-                    "forced_prefix": forced_prefix,
-                    "score": generation_score,
-                }
-            )
-            if progress_path is not None and progress_phase is not None and (
-                index == len(samples) or index % 32 == 0
-            ):
-                append_progress(
-                    progress_path,
-                    {
-                        "event": "eval_progress",
-                        "phase": progress_phase,
-                        "elapsed_ms": 0.0 if started_at is None else elapsed_ms(started_at),
-                        "samples_done": index,
-                        "samples_total": len(samples),
-                    },
-                )
-    loaded.model.train()
-    mean_loss = total_loss / max(total_tokens, 1)
-    return {
-        "mean_loss": mean_loss,
-        "perplexity": math.exp(min(mean_loss, 20.0)),
-        "token_accuracy": correct_tokens / max(total_tokens, 1),
-        "generation_metrics": summarize_generation_scores(generations),
-        "generations": generations,
-    }
+    return timed_request(
+        runtime,
+        {
+            "request_id": f"hf-eval-{storage_uri.stem}-{int(time.time() * 1000)}",
+            "session_id": session_id,
+            "method": "evaluate_sft_window",
+            "payload": {
+                "trainer_kind": "sft",
+                "evaluation": {
+                    "dataset_shard_id": "rlm-hf-eval",
+                    "storage_uri": str(storage_uri),
+                    "max_sequence_length": max_sequence_length,
+                    "max_generation_tokens": max_generation_tokens,
+                    "generation_prompt_tokens": generation_prompt_tokens,
+                    "scoring_batch_size": scoring_batch_size,
+                    "generation_batch_size": generation_batch_size,
+                },
+            },
+        },
+        None,
+    )
 
 
 def filter_to_sequence_budget(
@@ -1034,223 +969,6 @@ def sample_token_length(loaded: Any, sample: dict[str, str]) -> int:
     if eos_token_id is not None:
         response_ids = [*response_ids, int(eos_token_id)]
     return len(prompt_ids) + len(response_ids)
-
-
-def prepare_hf_sample(loaded: Any, sample: dict[str, str], max_sequence_length: int) -> dict[str, Any]:
-    prompt_ids = loaded.tokenizer.encode(str(sample["prompt"]), add_special_tokens=True)
-    response_ids = loaded.tokenizer.encode(str(sample["response"]), add_special_tokens=False)
-    eos_token_id = loaded.tokenizer.eos_token_id
-    if eos_token_id is not None:
-        response_ids = [*response_ids, int(eos_token_id)]
-    input_ids = [*prompt_ids, *response_ids]
-    if len(input_ids) > max_sequence_length:
-        input_ids = input_ids[:max_sequence_length]
-    labels = [-100] * len(prompt_ids) + response_ids
-    labels = labels[: len(input_ids)]
-    return {"input_ids": input_ids, "labels": labels}
-
-
-def score_generation(prompt: str, expected: str, generated: str) -> dict[str, Any]:
-    expected_norm = normalize_text(expected)
-    generated_norm = normalize_text(generated)
-    json_expected = parse_json_object(expected)
-    json_generated = parse_json_object(generated)
-    boundary = json_boundary_score(json_expected, generated)
-    tool_schema_expected = expected_tool_schema(json_expected)
-    tool_schema_generated = generated_tool_schema(json_generated)
-    tool_name_match = (
-        bool(tool_schema_expected)
-        and bool(tool_schema_generated)
-        and str(json_expected.get("tool")) == str(json_generated.get("tool"))
-    )
-    arguments_match = (
-        bool(tool_schema_expected)
-        and bool(tool_schema_generated)
-        and json_expected.get("arguments") == json_generated.get("arguments")
-    )
-    return {
-        "exact_match": generated_norm == expected_norm,
-        "token_f1": token_f1(expected_norm, generated_norm),
-        "json_expected": json_expected is not None,
-        "json_valid": (json_generated is not None) if json_expected is not None else True,
-        "strict_json_boundary": boundary["strict"],
-        "leading_json_boundary": boundary["leading"],
-        "embedded_json_like": boundary["embedded"],
-        "tool_schema_expected": tool_schema_expected,
-        "tool_schema_valid": (
-            tool_schema_generated if tool_schema_expected else True
-        ),
-        "tool_name_match": tool_name_match,
-        "arguments_match": arguments_match,
-        "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
-    }
-
-
-def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, float]:
-    if not generations:
-        return {
-            "exact_match_rate": 0.0,
-            "mean_token_f1": 0.0,
-            "json_expected_count": 0.0,
-            "json_valid_rate": 0.0,
-            "strict_json_boundary_rate": 0.0,
-            "leading_json_boundary_rate": 0.0,
-            "embedded_json_like_rate": 0.0,
-            "tool_schema_expected_count": 0.0,
-            "tool_schema_valid_rate": 0.0,
-            "tool_name_match_rate": 0.0,
-            "argument_match_rate": 0.0,
-            "mean_prompt_echo_overlap": 0.0,
-        }
-    scores = [dict(generation.get("score") or {}) for generation in generations]
-    json_scores = [score for score in scores if score.get("json_expected")]
-    tool_scores = [score for score in scores if score.get("tool_schema_expected")]
-    return {
-        "exact_match_rate": mean_bool(scores, "exact_match"),
-        "mean_token_f1": mean_float(scores, "token_f1"),
-        "json_expected_count": float(len(json_scores)),
-        "json_valid_rate": mean_bool(json_scores, "json_valid"),
-        "strict_json_boundary_rate": mean_bool(json_scores, "strict_json_boundary"),
-        "leading_json_boundary_rate": mean_bool(json_scores, "leading_json_boundary"),
-        "embedded_json_like_rate": mean_bool(json_scores, "embedded_json_like"),
-        "tool_schema_expected_count": float(len(tool_scores)),
-        "tool_schema_valid_rate": mean_bool(tool_scores, "tool_schema_valid"),
-        "tool_name_match_rate": mean_bool(tool_scores, "tool_name_match"),
-        "argument_match_rate": mean_bool(tool_scores, "arguments_match"),
-        "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
-    }
-
-
-def normalize_text(value: str) -> str:
-    return " ".join(str(value).strip().split())
-
-
-def parse_json_object(value: str) -> dict[str, Any] | None:
-    try:
-        payload = json.loads(value)
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def json_boundary_score(expected: dict[str, Any] | None, generated: str) -> dict[str, bool]:
-    if expected is None:
-        return {"strict": True, "leading": True, "embedded": False}
-    stripped = generated.strip()
-    leading = stripped.startswith("{")
-    strict = leading and stripped.endswith("}")
-    embedded = not leading and "{" in stripped and "}" in stripped
-    return {"strict": strict, "leading": leading, "embedded": embedded}
-
-
-def tool_json_generation_prefix(expected: str) -> str | None:
-    return '{"' if expected_tool_schema(parse_json_object(expected)) else None
-
-
-def expected_tool_schema(payload: dict[str, Any] | None) -> bool:
-    if not isinstance(payload, dict) or not isinstance(payload.get("tool"), str):
-        return False
-    arguments = payload.get("arguments")
-    required = TOOL_ARGUMENTS.get(str(payload["tool"]))
-    return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
-
-
-def generated_tool_schema(payload: dict[str, Any] | None) -> bool:
-    if payload is None:
-        return False
-    if not isinstance(payload.get("tool"), str):
-        return False
-    arguments = payload.get("arguments")
-    required = TOOL_ARGUMENTS.get(str(payload["tool"]))
-    return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
-
-
-def token_f1(expected: str, generated: str) -> float:
-    expected_tokens = expected.split()
-    generated_tokens = generated.split()
-    if not expected_tokens and not generated_tokens:
-        return 1.0
-    if not expected_tokens or not generated_tokens:
-        return 0.0
-    expected_counts = token_counts(expected_tokens)
-    generated_counts = token_counts(generated_tokens)
-    overlap = sum(
-        min(expected_counts[token], generated_counts.get(token, 0))
-        for token in expected_counts
-    )
-    if overlap == 0:
-        return 0.0
-    precision = overlap / len(generated_tokens)
-    recall = overlap / len(expected_tokens)
-    return (2.0 * precision * recall) / (precision + recall)
-
-
-def token_counts(tokens: list[str]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for token in tokens:
-        counts[token] = counts.get(token, 0) + 1
-    return counts
-
-
-def prompt_echo_overlap(prompt: str, generated: str) -> float:
-    generated_tokens = generated.split()
-    if not generated_tokens:
-        return 0.0
-    prompt_tokens = set(prompt.split())
-    if not prompt_tokens:
-        return 0.0
-    echoed = sum(1 for token in generated_tokens if token in prompt_tokens)
-    return echoed / len(generated_tokens)
-
-
-def mean_bool(scores: list[dict[str, Any]], key: str) -> float:
-    if not scores:
-        return 0.0
-    return sum(1.0 for score in scores if bool(score.get(key))) / len(scores)
-
-
-def mean_float(scores: list[dict[str, Any]], key: str) -> float:
-    if not scores:
-        return 0.0
-    return sum(float(score.get(key) or 0.0) for score in scores) / len(scores)
-
-
-def generate_response(
-    loaded: Any,
-    prompt: str,
-    *,
-    max_generation_tokens: int,
-    generation_prompt_tokens: int,
-    forced_prefix: str | None = None,
-) -> str:
-    torch = require_torch()
-
-    prefix_ids: list[int] = []
-    if forced_prefix is not None:
-        prefix_ids = list(loaded.tokenizer.encode(forced_prefix, add_special_tokens=False))
-    prompt_budget = max(1, generation_prompt_tokens - len(prefix_ids))
-    encoded = loaded.tokenizer(
-        prompt,
-        return_tensors="pt",
-        truncation=True,
-        max_length=prompt_budget,
-    ).to(loaded.device)
-    if prefix_ids:
-        prefix_tensor = torch.tensor([prefix_ids], dtype=torch.long, device=loaded.device)
-        encoded["input_ids"] = torch.cat([encoded["input_ids"], prefix_tensor], dim=1)
-        encoded["attention_mask"] = torch.ones_like(encoded["input_ids"], device=loaded.device)
-    max_new_tokens = max(1, max_generation_tokens - len(prefix_ids))
-    with torch.no_grad():
-        output = loaded.model.generate(
-            **encoded,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=loaded.tokenizer.pad_token_id,
-            eos_token_id=loaded.tokenizer.eos_token_id,
-        )
-    generated = output[0][encoded["input_ids"].shape[1] :]
-    decoded = str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
-    return f"{forced_prefix or ''}{decoded}".strip()
 
 
 def timed_request(

@@ -161,9 +161,10 @@ class PreferenceBackend:
         if not examples:
             raise ValueError("preference batch examples must not be empty")
 
+        torch_module = require_torch()
         pair_count = 0
-        chosen_wins = 0
-        total_margin = 0.0
+        chosen_wins_terms: list[Any] = []
+        total_margin_terms: list[Any] = []
         total_loss: Any | None = None
         total_weight = 0.0
         for example in examples:
@@ -197,11 +198,11 @@ class PreferenceBackend:
                 reference_chosen - reference_rejected
             )
             aligned_margin = reward_margin * target
-            loss = -require_torch().nn.functional.logsigmoid(loaded.beta * aligned_margin) * weight
+            loss = -torch_module.nn.functional.logsigmoid(loaded.beta * aligned_margin) * weight
             total_loss = loss if total_loss is None else total_loss + loss
             total_weight += weight
-            total_margin += float(reward_margin.detach().item())
-            chosen_wins += int(float(aligned_margin.detach().item()) >= 0.0)
+            total_margin_terms.append(reward_margin.detach())
+            chosen_wins_terms.append(aligned_margin.detach().ge(0.0))
             pair_count += 1
 
         if total_loss is None or total_weight <= 0.0:
@@ -216,7 +217,9 @@ class PreferenceBackend:
             self._finish_optimizer_step(loaded, state)
 
         mean_loss_micros = int(round((float(total_loss.detach().item()) / pair_count) * 1_000_000.0))
-        mean_margin_micros = int(round((total_margin / pair_count) * 1_000_000.0))
+        mean_margin = self._mean_tensor_terms(torch_module, total_margin_terms)
+        chosen_wins = int(self._sum_tensor_terms(torch_module, chosen_wins_terms))
+        mean_margin_micros = int(round(mean_margin * 1_000_000.0))
         backend_state_reference = (
             f"{state.session.session_id}:{window['window_id']}:"
             f"{loaded.optimizer_steps}:{self._policy_norm_hint(loaded):.6f}"
@@ -236,6 +239,18 @@ class PreferenceBackend:
             "backend_state_reference": backend_state_reference,
             "optimizer_steps_completed": loaded.optimizer_steps,
         }
+
+    @staticmethod
+    def _sum_tensor_terms(torch_module: Any, terms: list[Any]) -> float:
+        if not terms:
+            return 0.0
+        return float(torch_module.stack([term.float() for term in terms]).sum().detach().item())
+
+    @staticmethod
+    def _mean_tensor_terms(torch_module: Any, terms: list[Any]) -> float:
+        if not terms:
+            return 0.0
+        return float(torch_module.stack([term.float() for term in terms]).mean().detach().item())
 
     def write_checkpoint(
         self, session_id: str | None, payload: PreferenceWriteCheckpointPayload

@@ -220,6 +220,7 @@ class RlBackend:
         kl_coef = self._micros_to_float(int(state.config["kl_coef_micros"]))
         max_grad_norm = self._micros_to_float(int(state.config["max_grad_norm_micros"]))
         epsilon = self._micros_to_float(int(state.config["reward_normalization_epsilon_micros"]))
+        torch_module = require_torch()
 
         policy_loss_acc = 0.0
         kl_penalty_acc = 0.0
@@ -232,11 +233,11 @@ class RlBackend:
         for start in range(0, len(samples), minibatch_target_samples):
             minibatch = samples[start : start + minibatch_target_samples]
             batch_loss: Any | None = None
-            batch_policy_loss = 0.0
-            batch_kl_penalty = 0.0
+            batch_policy_loss_terms: list[Any] = []
+            batch_kl_penalty_terms: list[Any] = []
             batch_advantage = 0.0
-            batch_importance = 0.0
-            batch_off_policy_corrections = 0
+            batch_importance_terms: list[Any] = []
+            batch_off_policy_terms: list[Any] = []
             for sample in minibatch:
                 group_mean, group_std = reward_groups[sample["replay_trace_id"]]
                 advantage = (sample["reward"] - group_mean) / max(group_std, epsilon)
@@ -244,12 +245,12 @@ class RlBackend:
                     loaded, loaded.policy_model, sample["prompt_text"], sample["completion_text"]
                 )
                 old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = require_torch().exp(current_policy_logprob - old_policy_logprob)
-                clipped_ratio = require_torch().clamp(
+                importance_ratio = torch_module.exp(current_policy_logprob - old_policy_logprob)
+                clipped_ratio = torch_module.clamp(
                     importance_ratio, 1.0 - clip_range, 1.0 + clip_range
                 )
-                advantage_tensor = require_torch().tensor(
-                    float(advantage), dtype=require_torch().float32, device=loaded.device
+                advantage_tensor = torch_module.tensor(
+                    float(advantage), dtype=torch_module.float32, device=loaded.device
                 )
                 surrogate_unclipped = importance_ratio * advantage_tensor
                 surrogate_clipped = clipped_ratio * advantage_tensor
@@ -262,35 +263,36 @@ class RlBackend:
                         sample["completion_text"],
                     )
                 else:
-                    reference_logprob = require_torch().tensor(
+                    reference_logprob = torch_module.tensor(
                         float(sample["reference_logprob"]),
-                        dtype=require_torch().float32,
+                        dtype=torch_module.float32,
                         device=loaded.device,
                     )
                 logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = require_torch().exp(logprob_gap) - logprob_gap - 1.0
+                kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
                 sample_loss = -surrogate + (kl_coef * kl_estimate)
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
-                batch_policy_loss += float((-surrogate).detach().item())
-                batch_kl_penalty += float((kl_coef * kl_estimate).detach().item())
+                batch_policy_loss_terms.append((-surrogate).detach())
+                batch_kl_penalty_terms.append((kl_coef * kl_estimate).detach())
                 batch_advantage += float(advantage)
-                batch_importance += float(importance_ratio.detach().item())
-                if abs(float(importance_ratio.detach().item()) - float(clipped_ratio.detach().item())) > 1e-12:
-                    batch_off_policy_corrections += 1
+                batch_importance_terms.append(importance_ratio.detach())
+                batch_off_policy_terms.append(
+                    importance_ratio.detach().sub(clipped_ratio.detach()).abs().gt(1e-12)
+                )
             if batch_loss is None:
                 continue
             (batch_loss / len(minibatch)).backward()
             minibatch_counter += 1
-            policy_loss_acc += batch_policy_loss / len(minibatch)
-            kl_penalty_acc += batch_kl_penalty / len(minibatch)
+            policy_loss_acc += self._mean_tensor_terms(torch_module, batch_policy_loss_terms)
+            kl_penalty_acc += self._mean_tensor_terms(torch_module, batch_kl_penalty_terms)
             normalized_advantage_acc += batch_advantage / len(minibatch)
-            importance_weight_acc += batch_importance / len(minibatch)
-            off_policy_corrections += batch_off_policy_corrections
+            importance_weight_acc += self._mean_tensor_terms(torch_module, batch_importance_terms)
+            off_policy_corrections += int(self._sum_tensor_terms(torch_module, batch_off_policy_terms))
             if (
                 minibatch_counter % gradient_accumulation_steps == 0
                 or start + minibatch_target_samples >= len(samples)
             ):
-                require_torch().nn.utils.clip_grad_norm_(
+                torch_module.nn.utils.clip_grad_norm_(
                     list(loaded.policy_state.values()),
                     max_norm=max_grad_norm,
                 )
@@ -596,14 +598,14 @@ class RlBackend:
         for start in range(0, len(samples), minibatch_target_samples):
             minibatch = samples[start : start + minibatch_target_samples]
             batch_loss: Any | None = None
-            batch_policy_loss = 0.0
-            batch_kl_penalty = 0.0
-            batch_sft_anchor_loss = 0.0
+            batch_policy_loss_terms: list[Any] = []
+            batch_kl_penalty_terms: list[Any] = []
+            batch_sft_anchor_loss_terms: list[Any] = []
             batch_sft_anchor_count = 0
             batch_loss_weight = 0.0
             batch_advantage = 0.0
-            batch_importance = 0.0
-            batch_off_policy_corrections = 0
+            batch_importance_terms: list[Any] = []
+            batch_off_policy_terms: list[Any] = []
             current_policy_logprobs = self._hf_response_logprobs(
                 loaded,
                 loaded.policy_model,
@@ -674,31 +676,32 @@ class RlBackend:
                 if sft_anchor_coef > 0.0 and bool(sample.get("is_sft_anchor")):
                     sft_anchor_loss = -current_policy_logprob
                     sample_loss = sample_loss + (sft_anchor_coef * sft_anchor_loss)
-                    batch_sft_anchor_loss += float(sft_anchor_loss.detach().item())
+                    batch_sft_anchor_loss_terms.append(sft_anchor_loss.detach())
                     batch_sft_anchor_count += 1
                 loss_weight = max(0.0, float(sample.get("loss_weight", 1.0)))
                 sample_loss = sample_loss * loss_weight
                 batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
                 batch_loss_weight += loss_weight
-                batch_policy_loss += float((-surrogate).detach().item())
-                batch_kl_penalty += float((kl_coef * kl_estimate).detach().item())
+                batch_policy_loss_terms.append((-surrogate).detach())
+                batch_kl_penalty_terms.append((kl_coef * kl_estimate).detach())
                 batch_advantage += float(advantage)
-                batch_importance += float(importance_ratio.detach().item())
-                if abs(float(importance_ratio.detach().item()) - float(clipped_ratio.detach().item())) > 1e-12:
-                    batch_off_policy_corrections += 1
+                batch_importance_terms.append(importance_ratio.detach())
+                batch_off_policy_terms.append(
+                    importance_ratio.detach().sub(clipped_ratio.detach()).abs().gt(1e-12)
+                )
             if batch_loss is None:
                 continue
             (batch_loss / len(minibatch)).backward()
             minibatch_counter += 1
-            policy_loss_acc += batch_policy_loss / len(minibatch)
-            kl_penalty_acc += batch_kl_penalty / len(minibatch)
+            policy_loss_acc += self._mean_tensor_terms(torch_module, batch_policy_loss_terms)
+            kl_penalty_acc += self._mean_tensor_terms(torch_module, batch_kl_penalty_terms)
             if batch_sft_anchor_count:
-                sft_anchor_loss_acc += batch_sft_anchor_loss
+                sft_anchor_loss_acc += self._sum_tensor_terms(torch_module, batch_sft_anchor_loss_terms)
                 sft_anchor_count += batch_sft_anchor_count
             loss_weight_acc += batch_loss_weight / len(minibatch)
             normalized_advantage_acc += batch_advantage / len(minibatch)
-            importance_weight_acc += batch_importance / len(minibatch)
-            off_policy_corrections += batch_off_policy_corrections
+            importance_weight_acc += self._mean_tensor_terms(torch_module, batch_importance_terms)
+            off_policy_corrections += int(self._sum_tensor_terms(torch_module, batch_off_policy_terms))
             if (
                 minibatch_counter % gradient_accumulation_steps == 0
                 or start + minibatch_target_samples >= len(samples)
@@ -739,6 +742,18 @@ class RlBackend:
             max_grad_norm=max_grad_norm,
             off_policy_corrections=off_policy_corrections,
         )
+
+    @staticmethod
+    def _sum_tensor_terms(torch_module: Any, terms: list[Any]) -> float:
+        if not terms:
+            return 0.0
+        return float(torch_module.stack([term.float() for term in terms]).sum().detach().item())
+
+    @staticmethod
+    def _mean_tensor_terms(torch_module: Any, terms: list[Any]) -> float:
+        if not terms:
+            return 0.0
+        return float(torch_module.stack([term.float() for term in terms]).mean().detach().item())
 
     def _commit_update_summary(
         self,

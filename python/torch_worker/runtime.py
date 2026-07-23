@@ -30,6 +30,7 @@ from .models import (
     RolloutSessionState,
     RolloutStartSessionPayload,
     RolloutVerifyBatchPayload,
+    SftEvaluateWindowPayload,
     SftPublishExportPayload,
     SftRestoreCheckpointPayload,
     SftRunWindowPayload,
@@ -420,6 +421,7 @@ class TrainerWorkerRuntime:
             "resume_rollout_memory": self._resume_rollout_memory,
             "refresh_rollout_weights": self._refresh_rollout_weights,
             "run_sft_window": self._run_sft_window,
+            "evaluate_sft_window": self._evaluate_sft_window,
             "generate_rollout_batch": self._generate_rollout_batch,
             "score_rollout_rewards": self._score_rollout_rewards,
             "verify_rollout_batch": self._verify_rollout_batch,
@@ -581,6 +583,13 @@ class TrainerWorkerRuntime:
             session_id,
             SftRunWindowPayload.from_json(trainer_payload),
         )
+
+    def _evaluate_sft_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+        trainer_payload = self._require_trainer_payload(payload, "sft")
+        return self.sft.evaluate_window(
+            session_id, SftEvaluateWindowPayload.from_json(trainer_payload)
+        )
+
 
     def _run_preference_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._require_trainer_payload(payload, "preference")

@@ -317,6 +317,30 @@ class SftRunWindowPayload:
 
 
 @dataclass(slots=True)
+class SftEvaluateWindowPayload:
+    dataset_shard_id: str
+    storage_uri: str
+    max_sequence_length: int
+    max_generation_tokens: int
+    generation_prompt_tokens: int
+    scoring_batch_size: int
+    generation_batch_size: int
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> SftEvaluateWindowPayload:
+        evaluation = dict(payload["evaluation"])
+        return cls(
+            dataset_shard_id=str(evaluation["dataset_shard_id"]),
+            storage_uri=str(evaluation["storage_uri"]),
+            max_sequence_length=int(evaluation["max_sequence_length"]),
+            max_generation_tokens=int(evaluation["max_generation_tokens"]),
+            generation_prompt_tokens=int(evaluation["generation_prompt_tokens"]),
+            scoring_batch_size=int(evaluation.get("scoring_batch_size", 8)),
+            generation_batch_size=int(evaluation.get("generation_batch_size", 4)),
+        )
+
+
+@dataclass(slots=True)
 class SftWriteCheckpointPayload:
     checkpoint: JsonDict
 

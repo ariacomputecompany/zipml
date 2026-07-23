@@ -15,6 +15,7 @@ from .common import atomic_json_write, materialize_state_tensor, require_torch, 
 from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyTransformerLm
 from .models import (
     JsonDict,
+    SftEvaluateWindowPayload,
     SftPublishExportPayload,
     SftRestoreCheckpointPayload,
     SftRunWindowPayload,
@@ -26,6 +27,20 @@ from .sft_kernel import SftKernel
 
 if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
+
+
+TOOL_ARGUMENTS: dict[str, set[str]] = {
+    "read_file": {"path"},
+    "bash": {"command"},
+    "scratchpad": {"note"},
+    "repo_index": {"repo"},
+    "write_code": {"path", "content"},
+    "run_tests": {"command"},
+    "aegis_search": {"query"},
+    "memory_save": {"fact"},
+    "deploy_plan": {"service", "steps", "rollback"},
+    "approval_pause": {"risk", "reason"},
+}
 
 
 @dataclass(slots=True)
@@ -192,6 +207,21 @@ class SftBackend:
 
         raise self._unknown_session_error(session.session_id)
 
+    def evaluate_window(
+        self, session_id: str | None, payload: SftEvaluateWindowPayload
+    ) -> JsonDict:
+        session = self.runtime.require_session(session_id)
+        self._validate_evaluation(payload)
+        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
+        if loaded_hf is not None:
+            result = self._evaluate_hf_window(loaded_hf, payload)
+            return {"session_id": session.session_id, **result}
+        loaded = self.loaded_decoder_sessions.get(session.session_id)
+        if loaded is not None:
+            result = self._evaluate_decoder_window(loaded, payload)
+            return {"session_id": session.session_id, **result}
+        raise self._unknown_session_error(session.session_id)
+
     def _run_hf_window(
         self, loaded: _LoadedHfSftSession, payload: SftRunWindowPayload
     ) -> JsonDict:
@@ -266,6 +296,257 @@ class SftBackend:
                 "p95_optimizer_step": self._percentile(optimizer_timings, 0.95),
             },
         }
+
+    def _evaluate_hf_window(
+        self, loaded: _LoadedHfSftSession, payload: SftEvaluateWindowPayload
+    ) -> JsonDict:
+        torch_module = require_torch()
+        dataset = self._load_hf_dataset(loaded, payload.storage_uri)
+        if not dataset:
+            raise ValueError(f"sft eval dataset shard {payload.dataset_shard_id} is empty")
+        was_training = bool(getattr(loaded.model, "training", False))
+        loaded.model.eval()
+        scoring_started_at = time.perf_counter()
+        total_loss_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        total_tokens_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        correct_tokens_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        try:
+            with torch_module.inference_mode():
+                for batch_samples in self._chunked(dataset, payload.scoring_batch_size):
+                    encoded = [
+                        self._prepare_hf_sample(loaded, sample, payload.max_sequence_length)
+                        for sample in batch_samples
+                    ]
+                    batch = self._pad_hf_supervised_batch(loaded, encoded)
+                    output = loaded.model(**batch)
+                    supervised = batch["labels"].ne(-100)
+                    supervised_tokens = supervised.sum().to(dtype=torch_module.float64)
+                    logits = output.logits[:, :-1, :]
+                    shifted_labels = batch["labels"][:, 1:]
+                    shifted_mask = shifted_labels.ne(-100)
+                    predictions = logits.argmax(dim=-1)
+                    correct_tokens_tensor = correct_tokens_tensor + predictions.eq(
+                        shifted_labels
+                    ).logical_and(shifted_mask).sum().to(dtype=torch_module.float64)
+                    total_tokens_tensor = total_tokens_tensor + supervised_tokens
+                    total_loss_tensor = total_loss_tensor + (
+                        output.loss.detach().to(dtype=torch_module.float64) * supervised_tokens
+                    )
+            scoring_ms = self._elapsed_ms(scoring_started_at)
+            generation_started_at = time.perf_counter()
+            generations: list[JsonDict] = []
+            with torch_module.inference_mode():
+                for batch_samples in self._chunked(dataset, payload.generation_batch_size):
+                    generated_texts = self._generate_hf_batch(
+                        loaded,
+                        batch_samples,
+                        max_generation_tokens=payload.max_generation_tokens,
+                        generation_prompt_tokens=payload.generation_prompt_tokens,
+                    )
+                    for sample, generated in zip(batch_samples, generated_texts, strict=True):
+                        forced_prefix = self._tool_json_generation_prefix(sample["response"])
+                        generations.append(
+                            {
+                                "prompt": sample["prompt"],
+                                "expected": sample["response"],
+                                "generated": generated,
+                                "forced_prefix": forced_prefix,
+                                "score": self._score_generation(
+                                    sample["prompt"], sample["response"], generated
+                                ),
+                            }
+                        )
+            generation_ms = self._elapsed_ms(generation_started_at)
+        finally:
+            if was_training:
+                loaded.model.train()
+        total_tokens = float(total_tokens_tensor.detach().item())
+        mean_loss = float((total_loss_tensor / max(total_tokens, 1.0)).detach().item())
+        token_accuracy = float((correct_tokens_tensor / max(total_tokens, 1.0)).detach().item())
+        return {
+            "dataset_shard_id": payload.dataset_shard_id,
+            "samples_evaluated": len(dataset),
+            "mean_loss": mean_loss,
+            "perplexity": math.exp(min(mean_loss, 20.0)),
+            "token_accuracy": token_accuracy,
+            "generation_metrics": self._summarize_generation_scores(generations),
+            "generations": generations,
+            "timings_ms": {
+                "scoring": scoring_ms,
+                "generation": generation_ms,
+                "total": scoring_ms + generation_ms,
+            },
+        }
+
+    def _evaluate_decoder_window(
+        self, loaded: _LoadedDecoderOnlySftSession, payload: SftEvaluateWindowPayload
+    ) -> JsonDict:
+        torch_module = require_torch()
+        dataset = self._load_decoder_dataset(loaded, payload.storage_uri)
+        if not dataset:
+            raise ValueError(f"sft eval dataset shard {payload.dataset_shard_id} is empty")
+        started_at = time.perf_counter()
+        model = self._materialize_decoder_model(loaded)
+        total_loss_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        total_tokens_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        correct_tokens_tensor = torch_module.zeros((), dtype=torch_module.float64, device=loaded.device)
+        with torch_module.inference_mode():
+            for sample in dataset:
+                packed = self._prepare_decoder_sample(loaded, sample)
+                include_indices = [
+                    index
+                    for index, include in enumerate(cast(list[bool], packed["response_mask"]))
+                    if include
+                ]
+                if not include_indices:
+                    continue
+                hidden = model.hidden_states(cast(list[int], packed["input_token_ids"]), loaded.device)
+                logits = hidden.matmul(model.lm_head_weight.transpose(0, 1))
+                if model.lm_head_bias is not None:
+                    logits = logits + model.lm_head_bias
+                include_index_tensor = torch_module.tensor(
+                    include_indices, dtype=torch_module.int64, device=loaded.device
+                )
+                selected_logits = logits.index_select(0, include_index_tensor)
+                selected_labels = torch_module.tensor(
+                    [cast(list[int], packed["label_token_ids"])[index] for index in include_indices],
+                    dtype=torch_module.int64,
+                    device=loaded.device,
+                )
+                loss = torch_module.nn.functional.cross_entropy(
+                    selected_logits, selected_labels, reduction="sum"
+                )
+                total_loss_tensor = total_loss_tensor + loss.to(dtype=torch_module.float64)
+                total_tokens_tensor = total_tokens_tensor + torch_module.tensor(
+                    len(include_indices), dtype=torch_module.float64, device=loaded.device
+                )
+                correct_tokens_tensor = correct_tokens_tensor + selected_logits.argmax(dim=-1).eq(
+                    selected_labels
+                ).sum().to(dtype=torch_module.float64)
+        scoring_ms = self._elapsed_ms(started_at)
+        total_tokens = float(total_tokens_tensor.detach().item())
+        mean_loss = float((total_loss_tensor / max(total_tokens, 1.0)).detach().item())
+        return {
+            "dataset_shard_id": payload.dataset_shard_id,
+            "samples_evaluated": len(dataset),
+            "mean_loss": mean_loss,
+            "perplexity": math.exp(min(mean_loss, 20.0)),
+            "token_accuracy": float((correct_tokens_tensor / max(total_tokens, 1.0)).detach().item()),
+            "generation_metrics": self._summarize_generation_scores([]),
+            "generations": [],
+            "timings_ms": {"scoring": scoring_ms, "generation": 0.0, "total": scoring_ms},
+        }
+
+    @staticmethod
+    def _validate_evaluation(payload: SftEvaluateWindowPayload) -> None:
+        if payload.max_sequence_length <= 0:
+            raise ValueError("sft evaluation max_sequence_length must be positive")
+        if payload.max_generation_tokens <= 0:
+            raise ValueError("sft evaluation max_generation_tokens must be positive")
+        if payload.generation_prompt_tokens <= 0:
+            raise ValueError("sft evaluation generation_prompt_tokens must be positive")
+        if payload.scoring_batch_size <= 0:
+            raise ValueError("sft evaluation scoring_batch_size must be positive")
+        if payload.generation_batch_size <= 0:
+            raise ValueError("sft evaluation generation_batch_size must be positive")
+
+    @staticmethod
+    def _chunked(samples: list[dict[str, str]], size: int) -> Any:
+        for start in range(0, len(samples), size):
+            yield samples[start : start + size]
+
+    def _pad_hf_supervised_batch(
+        self, loaded: _LoadedHfSftSession, encoded: list[JsonDict]
+    ) -> JsonDict:
+        torch_module = require_torch()
+        max_width = max(len(item["input_ids"]) for item in encoded)
+        pad_id = int(loaded.tokenizer.pad_token_id)
+        input_ids = []
+        attention_mask = []
+        labels = []
+        for item in encoded:
+            width = len(item["input_ids"])
+            pad = max_width - width
+            input_ids.append(item["input_ids"] + [pad_id] * pad)
+            attention_mask.append([1] * width + [0] * pad)
+            labels.append(item["labels"] + [-100] * pad)
+        return {
+            "input_ids": torch_module.tensor(input_ids, dtype=torch_module.long, device=loaded.device),
+            "attention_mask": torch_module.tensor(attention_mask, dtype=torch_module.long, device=loaded.device),
+            "labels": torch_module.tensor(labels, dtype=torch_module.long, device=loaded.device),
+        }
+
+    def _generate_hf_batch(
+        self,
+        loaded: _LoadedHfSftSession,
+        samples: list[dict[str, str]],
+        *,
+        max_generation_tokens: int,
+        generation_prompt_tokens: int,
+    ) -> list[str]:
+        generated_by_index: dict[int, str] = {}
+        grouped: dict[str | None, list[tuple[int, dict[str, str]]]] = {}
+        for index, sample in enumerate(samples):
+            grouped.setdefault(self._tool_json_generation_prefix(sample["response"]), []).append(
+                (index, sample)
+            )
+        for forced_prefix, indexed_samples in grouped.items():
+            generated_by_index.update(
+                self._generate_hf_prefix_group(
+                    loaded,
+                    indexed_samples,
+                    forced_prefix=forced_prefix,
+                    max_generation_tokens=max_generation_tokens,
+                    generation_prompt_tokens=generation_prompt_tokens,
+                )
+            )
+        return [generated_by_index[index] for index in range(len(samples))]
+
+    def _generate_hf_prefix_group(
+        self,
+        loaded: _LoadedHfSftSession,
+        indexed_samples: list[tuple[int, dict[str, str]]],
+        *,
+        forced_prefix: str | None,
+        max_generation_tokens: int,
+        generation_prompt_tokens: int,
+    ) -> dict[int, str]:
+        torch_module = require_torch()
+        prefix_ids = (
+            list(loaded.tokenizer.encode(forced_prefix, add_special_tokens=False))
+            if forced_prefix is not None
+            else []
+        )
+        prompt_budget = max(1, generation_prompt_tokens - len(prefix_ids))
+        encoded = loaded.tokenizer(
+            [sample["prompt"] for _index, sample in indexed_samples],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=prompt_budget,
+        ).to(loaded.device)
+        if prefix_ids:
+            prefix_tensor = torch_module.tensor(
+                [prefix_ids] * len(indexed_samples), dtype=torch_module.long, device=loaded.device
+            )
+            encoded["input_ids"] = torch_module.cat([encoded["input_ids"], prefix_tensor], dim=1)
+            encoded["attention_mask"] = torch_module.cat(
+                [encoded["attention_mask"], torch_module.ones_like(prefix_tensor)], dim=1
+            )
+        prompt_width = int(encoded["input_ids"].shape[1])
+        output = loaded.model.generate(
+            **encoded,
+            max_new_tokens=max(1, max_generation_tokens - len(prefix_ids)),
+            do_sample=False,
+            pad_token_id=loaded.tokenizer.pad_token_id,
+            eos_token_id=loaded.tokenizer.eos_token_id,
+        )
+        results: dict[int, str] = {}
+        for row, (index, _sample) in enumerate(indexed_samples):
+            generated = output[row][prompt_width:]
+            decoded = str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
+            results[index] = f"{forced_prefix or ''}{decoded}".strip()
+        return results
 
     @staticmethod
     def _validate_window(payload: SftRunWindowPayload) -> None:
@@ -547,6 +828,7 @@ class SftBackend:
         )
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
         model = transformers.AutoModelForCausalLM.from_pretrained(
             model_ref,
             **model_load_kwargs,
@@ -1156,6 +1438,167 @@ class SftBackend:
         warmup_scale = min(step / warmup_steps, 1.0)
         return base_learning_rate * warmup_scale
 
+    def _score_generation(self, prompt: str, expected: str, generated: str) -> JsonDict:
+        expected_norm = self._normalize_text(expected)
+        generated_norm = self._normalize_text(generated)
+        json_expected = self._parse_json_object(expected)
+        json_generated = self._parse_json_object(generated)
+        boundary = self._json_boundary_score(json_expected, generated)
+        tool_schema_expected = self._expected_tool_schema(json_expected)
+        tool_schema_generated = self._generated_tool_schema(json_generated)
+        tool_name_match = (
+            bool(tool_schema_expected)
+            and bool(tool_schema_generated)
+            and str(json_expected.get("tool")) == str(json_generated.get("tool"))
+        )
+        arguments_match = (
+            bool(tool_schema_expected)
+            and bool(tool_schema_generated)
+            and json_expected.get("arguments") == json_generated.get("arguments")
+        )
+        return {
+            "exact_match": generated_norm == expected_norm,
+            "token_f1": self._token_f1(expected_norm, generated_norm),
+            "json_expected": json_expected is not None,
+            "json_valid": (json_generated is not None) if json_expected is not None else True,
+            "strict_json_boundary": boundary["strict"],
+            "leading_json_boundary": boundary["leading"],
+            "embedded_json_like": boundary["embedded"],
+            "tool_schema_expected": tool_schema_expected,
+            "tool_schema_valid": tool_schema_generated if tool_schema_expected else True,
+            "tool_name_match": tool_name_match,
+            "arguments_match": arguments_match,
+            "prompt_echo_overlap": self._prompt_echo_overlap(prompt, generated_norm),
+        }
+
+    @staticmethod
+    def _summarize_generation_scores(generations: list[JsonDict]) -> dict[str, float]:
+        if not generations:
+            return {
+                "exact_match_rate": 0.0,
+                "mean_token_f1": 0.0,
+                "json_expected_count": 0.0,
+                "json_valid_rate": 0.0,
+                "strict_json_boundary_rate": 0.0,
+                "leading_json_boundary_rate": 0.0,
+                "embedded_json_like_rate": 0.0,
+                "tool_schema_expected_count": 0.0,
+                "tool_schema_valid_rate": 0.0,
+                "tool_name_match_rate": 0.0,
+                "argument_match_rate": 0.0,
+                "mean_prompt_echo_overlap": 0.0,
+            }
+        scores = [dict(generation.get("score") or {}) for generation in generations]
+        json_scores = [score for score in scores if score.get("json_expected")]
+        tool_scores = [score for score in scores if score.get("tool_schema_expected")]
+        return {
+            "exact_match_rate": SftBackend._mean_bool(scores, "exact_match"),
+            "mean_token_f1": SftBackend._mean_float(scores, "token_f1"),
+            "json_expected_count": float(len(json_scores)),
+            "json_valid_rate": SftBackend._mean_bool(json_scores, "json_valid"),
+            "strict_json_boundary_rate": SftBackend._mean_bool(json_scores, "strict_json_boundary"),
+            "leading_json_boundary_rate": SftBackend._mean_bool(json_scores, "leading_json_boundary"),
+            "embedded_json_like_rate": SftBackend._mean_bool(json_scores, "embedded_json_like"),
+            "tool_schema_expected_count": float(len(tool_scores)),
+            "tool_schema_valid_rate": SftBackend._mean_bool(tool_scores, "tool_schema_valid"),
+            "tool_name_match_rate": SftBackend._mean_bool(tool_scores, "tool_name_match"),
+            "argument_match_rate": SftBackend._mean_bool(tool_scores, "arguments_match"),
+            "mean_prompt_echo_overlap": SftBackend._mean_float(scores, "prompt_echo_overlap"),
+        }
+
+    @staticmethod
+    def _normalize_text(value: str) -> str:
+        return " ".join(str(value).strip().split())
+
+    @staticmethod
+    def _parse_json_object(value: str) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
+    def _json_boundary_score(expected: dict[str, Any] | None, generated: str) -> dict[str, bool]:
+        if expected is None:
+            return {"strict": True, "leading": True, "embedded": False}
+        stripped = generated.strip()
+        leading = stripped.startswith("{")
+        strict = leading and stripped.endswith("}")
+        embedded = not leading and "{" in stripped and "}" in stripped
+        return {"strict": strict, "leading": leading, "embedded": embedded}
+
+    def _tool_json_generation_prefix(self, expected: str) -> str | None:
+        return '{"' if self._expected_tool_schema(self._parse_json_object(expected)) else None
+
+    @staticmethod
+    def _expected_tool_schema(payload: dict[str, Any] | None) -> bool:
+        if not isinstance(payload, dict) or not isinstance(payload.get("tool"), str):
+            return False
+        arguments = payload.get("arguments")
+        required = TOOL_ARGUMENTS.get(str(payload["tool"]))
+        return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
+
+    @staticmethod
+    def _generated_tool_schema(payload: dict[str, Any] | None) -> bool:
+        if payload is None:
+            return False
+        if not isinstance(payload.get("tool"), str):
+            return False
+        arguments = payload.get("arguments")
+        required = TOOL_ARGUMENTS.get(str(payload["tool"]))
+        return isinstance(arguments, dict) and required is not None and required.issubset(arguments)
+
+    @staticmethod
+    def _token_f1(expected: str, generated: str) -> float:
+        expected_tokens = expected.split()
+        generated_tokens = generated.split()
+        if not expected_tokens and not generated_tokens:
+            return 1.0
+        if not expected_tokens or not generated_tokens:
+            return 0.0
+        expected_counts = SftBackend._token_counts(expected_tokens)
+        generated_counts = SftBackend._token_counts(generated_tokens)
+        overlap = sum(
+            min(expected_counts[token], generated_counts.get(token, 0))
+            for token in expected_counts
+        )
+        if overlap == 0:
+            return 0.0
+        precision = overlap / len(generated_tokens)
+        recall = overlap / len(expected_tokens)
+        return (2.0 * precision * recall) / (precision + recall)
+
+    @staticmethod
+    def _token_counts(tokens: list[str]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for token in tokens:
+            counts[token] = counts.get(token, 0) + 1
+        return counts
+
+    @staticmethod
+    def _prompt_echo_overlap(prompt: str, generated: str) -> float:
+        generated_tokens = generated.split()
+        if not generated_tokens:
+            return 0.0
+        prompt_tokens = set(prompt.split())
+        if not prompt_tokens:
+            return 0.0
+        echoed = sum(1 for token in generated_tokens if token in prompt_tokens)
+        return echoed / len(generated_tokens)
+
+    @staticmethod
+    def _mean_bool(scores: list[dict[str, Any]], key: str) -> float:
+        if not scores:
+            return 0.0
+        return sum(1.0 for score in scores if bool(score.get(key))) / len(scores)
+
+    @staticmethod
+    def _mean_float(scores: list[dict[str, Any]], key: str) -> float:
+        if not scores:
+            return 0.0
+        return sum(float(score.get(key) or 0.0) for score in scores) / len(scores)
+
     @staticmethod
     def _select_device_and_dtype(
         torch_module: Any, requested_precision: str, requested_target: str
@@ -1285,6 +1728,8 @@ def _hf_model_load_kwargs(
         "local_files_only": local_files_only,
         "trust_remote_code": trust_remote_code,
     }
+    if device_kind == "rocm":
+        kwargs["attn_implementation"] = "eager"
     if quantization is None:
         kwargs["dtype"] = dtype
         return kwargs
@@ -1460,6 +1905,11 @@ class _LoraLinear:
                 self.rank = rank
                 self.alpha = float(alpha)
                 self.scale = float(alpha) / max(1, rank)
+                self.register_buffer(
+                    "scale_tensor",
+                    torch_module.tensor(self.scale, dtype=torch_module.float32, device=device),
+                    persistent=False,
+                )
                 self.lora_a = torch_module.nn.Parameter(
                     torch_module.randn(
                         (rank, int(base.in_features)),
@@ -1479,11 +1929,12 @@ class _LoraLinear:
             def forward(self, input_tensor: Any) -> Any:
                 base_output = self.base(input_tensor)
                 adapter_input = input_tensor.to(dtype=self.lora_a.dtype)
-                delta = torch_module.nn.functional.linear(
-                    adapter_input,
-                    self.lora_b @ self.lora_a,
-                    None,
-                )
-                return base_output + (delta * self.scale).to(dtype=base_output.dtype)
+                original_shape = tuple(adapter_input.shape[:-1])
+                flat_input = adapter_input.reshape(-1, int(adapter_input.shape[-1]))
+                low_rank = flat_input.matmul(self.lora_a.transpose(0, 1))
+                flat_delta = low_rank.matmul(self.lora_b.transpose(0, 1))
+                delta = flat_delta.reshape(*original_shape, int(base_output.shape[-1])).contiguous()
+                scaled_delta = delta.mul(self.scale_tensor.to(dtype=delta.dtype, device=delta.device))
+                return base_output + scaled_delta.to(dtype=base_output.dtype)
 
         return LoraLinear()
