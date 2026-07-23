@@ -16,6 +16,39 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+
+### 2026-07-23 - Runtime Throughput Refactor Status
+
+Status: production runtime refactor verified through targeted HF RL worker tests.
+This is a runtime update, not a promoted model-quality checkpoint.
+
+Changes now active in source:
+
+- HF RL current-policy and reference-policy logprob scoring are batched through
+  the worker instead of scored one prompt/completion at a time by the bench.
+- PPO/GRPO minibatch objective tensors are vectorized across the minibatch for
+  ratio clipping, KL penalty, SFT-anchor loss, loss weighting, and telemetry.
+- Optimizer parameter lists are materialized once at session startup/restore and
+  reused for clipping/step paths.
+- The old ROCm logprob batch limit of `1` was removed. Default HF RL logprob
+  batching is now planned from max sequence length, model shape, precision, and
+  available accelerator memory, while explicit `logprob_batch_size` remains the
+  caller-controlled override.
+
+Verification:
+
+- `test_hf_rl_logprob_batch_planner_uses_accelerator_memory_budget`
+- `test_hf_causal_lm_adapter_rl_runs_local_qwen2_shape_end_to_end`
+- `test_rl_session_runs_real_grpo_update_and_publishes_policy`
+
+Interpretation:
+
+- The RL learner path is no longer architecturally CPU/host serialized around
+  logprob scoring on ROCm. Future RL benches should pick up the larger batch
+  plan automatically unless they intentionally set a smaller explicit batch.
+- This should materially reduce wall-clock for long RL passes, but it needs a
+  fresh long RL benchmark to quantify the realized latency delta on the GMK.
+
 ### 2026-07-22 - HF Qwen Hard-v14 Canonical Distractor RL Smoke
 
 Status: not promoted. This 3-update smoke starts from the hard-v14 shorthand

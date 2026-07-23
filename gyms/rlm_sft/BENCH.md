@@ -59,6 +59,51 @@ Environment:
 
 ## Recent HF Runs
 
+
+### 2026-07-23 - Hard-v15 Canonical 80k Continuation Runtime Status
+
+Status: live continuation in progress on the GMK ROCm worker. The run resumed
+from the hard-v15 30k checkpoint and is targeting 80k total optimizer steps
+through the production vendored PyTorch HF SFT worker path.
+
+Runtime changes verified during this pass:
+
+- HF SFT uses packed supervised rows so short examples share physical batches
+  while preserving logical sample accounting.
+- HF SFT forward, eval, and generation paths use the configured precision
+  contract through the accelerator autocast surface.
+- Training-window cadence is centralized in ZipML runtime planning instead of
+  duplicated in bench code.
+- SFT export now publishes the exact requested checkpoint state, not the live
+  in-memory model state. Regression tests intentionally mutate live weights
+  after restore and verify exported tensors still match checkpoint tensors.
+
+Latest live checkpoint observed: `hf-ckpt-step-052000`.
+
+| Metric | Step 52,000 |
+| --- | ---: |
+| Eval loss | `0.57936` |
+| Perplexity | `1.78489` |
+| Token accuracy | `95.56%` |
+| Generation token-F1 | `94.87%` |
+| Exact generation match | `92.19%` |
+| JSON valid rate | `91.67%` |
+| Strict JSON boundary | `100.00%` |
+| Tool schema valid rate | `83.33%` |
+| Tool name match rate | `83.33%` |
+| Exact argument match rate | `8.33%` |
+| Mean worker accumulation | `59.29ms` |
+| Mean worker optimizer step | `1658.57ms` |
+
+Interpretation:
+
+- The long run remains stable after the runtime refactor and continues to emit
+  checkpoint/export artifacts every 1k steps.
+- The model has retained a strong strict-JSON/tool-call shape. The remaining
+  qualitative weakness is exact argument fidelity on some memory/tool prompts,
+  which should be handled by corpus/RL objective work rather than by weakening
+  the runtime.
+
 ### 2026-07-22 - Hard-v14 Shorthand Canonical Confusion Probe From Hard-v11 Checkpoint
 
 Status: not promoted. This run added shorthand training examples for the exact
