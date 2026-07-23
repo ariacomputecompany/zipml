@@ -79,6 +79,7 @@ class _LoadedHfSftSession:
     adapter_config: JsonDict
     scheduler_step: int = 0
     dataset_cache: dict[Path, list[dict[str, str]]] = field(default_factory=dict)
+    prepared_dataset_cache: dict[tuple[Path, int], list[JsonDict]] = field(default_factory=dict)
 
 
 class SftBackend:
@@ -225,7 +226,8 @@ class SftBackend:
     def _run_hf_window(
         self, loaded: _LoadedHfSftSession, payload: SftRunWindowPayload
     ) -> JsonDict:
-        dataset = self._load_hf_dataset(loaded, payload.storage_uri)
+        max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
+        dataset = self._load_hf_prepared_dataset(loaded, payload.storage_uri, max_length)
         return self._run_training_window(
             dataset=dataset,
             payload=payload,
@@ -251,7 +253,7 @@ class SftBackend:
     def _run_training_window(
         self,
         *,
-        dataset: list[dict[str, str]],
+        dataset: list[JsonDict],
         payload: SftRunWindowPayload,
         accumulate: Any,
         finish: Any,
@@ -301,7 +303,9 @@ class SftBackend:
         self, loaded: _LoadedHfSftSession, payload: SftEvaluateWindowPayload
     ) -> JsonDict:
         torch_module = require_torch()
-        dataset = self._load_hf_dataset(loaded, payload.storage_uri)
+        dataset = self._load_hf_prepared_dataset(
+            loaded, payload.storage_uri, payload.max_sequence_length
+        )
         if not dataset:
             raise ValueError(f"sft eval dataset shard {payload.dataset_shard_id} is empty")
         was_training = bool(getattr(loaded.model, "training", False))
@@ -313,11 +317,7 @@ class SftBackend:
         try:
             with torch_module.inference_mode():
                 for batch_samples in self._chunked(dataset, payload.scoring_batch_size):
-                    encoded = [
-                        self._prepare_hf_sample(loaded, sample, payload.max_sequence_length)
-                        for sample in batch_samples
-                    ]
-                    batch = self._pad_hf_supervised_batch(loaded, encoded)
+                    batch = self._pad_hf_supervised_batch(loaded, batch_samples)
                     output = loaded.model(**batch)
                     supervised = batch["labels"].ne(-100)
                     supervised_tokens = supervised.sum().to(dtype=torch_module.float64)
@@ -884,38 +884,27 @@ class SftBackend:
             loaded.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
         return loaded.dataset_cache[path]
 
+    def _load_hf_prepared_dataset(
+        self, loaded: _LoadedHfSftSession, storage_uri: str, max_length: int
+    ) -> list[JsonDict]:
+        path = self.resolve_storage_path(storage_uri)
+        key = (path, max_length)
+        if key not in loaded.prepared_dataset_cache:
+            loaded.prepared_dataset_cache[key] = [
+                self._prepare_hf_sample(loaded, sample, max_length)
+                for sample in self._load_hf_dataset(loaded, storage_uri)
+            ]
+        return loaded.prepared_dataset_cache[key]
+
     def _accumulate_hf_batch(
         self,
         loaded: _LoadedHfSftSession,
-        samples: list[dict[str, str]],
+        samples: list[JsonDict],
     ) -> None:
-        torch_module = require_torch()
-        max_length = int(cast(JsonDict, loaded.assets["hf_model"])["max_sequence_length"])
-        encoded = [
-            self._prepare_hf_sample(loaded, sample, max_length)
-            for sample in samples
-        ]
+        batch = self._pad_hf_supervised_batch(loaded, samples)
         supervised_tokens = sum(
-            1 for item in encoded for label in item["labels"] if int(label) != -100
+            1 for item in samples for label in item["labels"] if int(label) != -100
         )
-        max_width = max(len(item["input_ids"]) for item in encoded)
-        pad_id = int(loaded.tokenizer.pad_token_id)
-        input_ids = []
-        attention_mask = []
-        labels = []
-        for item in encoded:
-            width = len(item["input_ids"])
-            pad = max_width - width
-            input_ids.append(item["input_ids"] + [pad_id] * pad)
-            attention_mask.append([1] * width + [0] * pad)
-            labels.append(item["labels"] + [-100] * pad)
-        batch = {
-            "input_ids": torch_module.tensor(input_ids, dtype=torch_module.long, device=loaded.device),
-            "attention_mask": torch_module.tensor(
-                attention_mask, dtype=torch_module.long, device=loaded.device
-            ),
-            "labels": torch_module.tensor(labels, dtype=torch_module.long, device=loaded.device),
-        }
         output = loaded.model(**batch)
         loss = output.loss
         loss.backward()
@@ -937,6 +926,8 @@ class SftBackend:
             raise ValueError("hf sft sample exceeds max_sequence_length")
         labels = [-100] * len(prompt_ids) + response_ids
         return {
+            "prompt": str(sample["prompt"]),
+            "response": str(sample["response"]),
             "input_ids": input_ids,
             "labels": labels,
         }
