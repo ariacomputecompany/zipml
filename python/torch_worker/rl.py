@@ -23,7 +23,12 @@ from .models import (
     WorkerSession,
 )
 from .sft_kernel import SftKernel
-from .sft import _hf_model_load_kwargs, _inject_lora_modules, _require_transformers
+from .sft import (
+    _hf_autocast_context,
+    _hf_model_load_kwargs,
+    _inject_lora_modules,
+    _require_transformers,
+)
 
 if TYPE_CHECKING:
     from .runtime import TrainerWorkerRuntime
@@ -981,7 +986,8 @@ class RlBackend:
             dtype=torch_module.long,
             device=loaded.device,
         )
-        output = model(input_ids=input_tensor, attention_mask=attention_mask)
+        with _hf_autocast_context(torch_module, loaded.device_kind, loaded.precision):
+            output = model(input_ids=input_tensor, attention_mask=attention_mask)
         include_mask = label_tensor.ne(-100)
         selected_logits = output.logits[include_mask]
         selected_labels = label_tensor[include_mask]

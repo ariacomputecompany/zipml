@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+from contextlib import nullcontext
 import json
 import math
 import time
@@ -318,7 +319,10 @@ class SftBackend:
             with torch_module.inference_mode():
                 for batch_samples in self._chunked(dataset, payload.scoring_batch_size):
                     batch = self._pad_hf_supervised_batch(loaded, batch_samples)
-                    output = loaded.model(**batch)
+                    with _hf_autocast_context(
+                        torch_module, loaded.device_kind, loaded.precision
+                    ):
+                        output = loaded.model(**batch)
                     supervised = batch["labels"].ne(-100)
                     supervised_tokens = supervised.sum().to(dtype=torch_module.float64)
                     logits = output.logits[:, :-1, :]
@@ -534,13 +538,14 @@ class SftBackend:
                 [encoded["attention_mask"], torch_module.ones_like(prefix_tensor)], dim=1
             )
         prompt_width = int(encoded["input_ids"].shape[1])
-        output = loaded.model.generate(
-            **encoded,
-            max_new_tokens=max(1, max_generation_tokens - len(prefix_ids)),
-            do_sample=False,
-            pad_token_id=loaded.tokenizer.pad_token_id,
-            eos_token_id=loaded.tokenizer.eos_token_id,
-        )
+        with _hf_autocast_context(torch_module, loaded.device_kind, loaded.precision):
+            output = loaded.model.generate(
+                **encoded,
+                max_new_tokens=max(1, max_generation_tokens - len(prefix_ids)),
+                do_sample=False,
+                pad_token_id=loaded.tokenizer.pad_token_id,
+                eos_token_id=loaded.tokenizer.eos_token_id,
+            )
         results: dict[int, str] = {}
         for row, (index, _sample) in enumerate(indexed_samples):
             generated = output[row][prompt_width:]
@@ -962,9 +967,11 @@ class SftBackend:
         loaded: _LoadedHfSftSession,
         samples: list[JsonDict],
     ) -> int:
+        torch_module = require_torch()
         batch = self._pad_hf_supervised_batch(loaded, samples)
         supervised_tokens = self._supervised_token_count(samples)
-        output = loaded.model(**batch)
+        with _hf_autocast_context(torch_module, loaded.device_kind, loaded.precision):
+            output = loaded.model(**batch)
         loss = output.loss
         loss.backward()
         return supervised_tokens
@@ -2004,3 +2011,10 @@ class _LoraLinear:
                 return base_output + scaled_delta.to(dtype=base_output.dtype)
 
         return LoraLinear()
+
+
+def _hf_autocast_context(torch_module: Any, device_kind: str, precision: str) -> Any:
+    if device_kind == "cpu" or precision == "float32":
+        return nullcontext()
+    dtype = SftBackend._precision_dtype(torch_module, precision, device_kind)
+    return torch_module.autocast(device_type="cuda", dtype=dtype)
