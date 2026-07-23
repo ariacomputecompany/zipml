@@ -70,6 +70,7 @@ def main() -> int:
     parser.add_argument("--max-generation-tokens", type=int, default=96)
     parser.add_argument("--generation-prompt-tokens", type=int, default=384)
     parser.add_argument("--precision", default="float32", choices=["float32", "bf16", "fp16"])
+    parser.add_argument("--execution-target", default="auto", choices=["auto", "cpu", "cuda", "rocm"])
     parser.add_argument("--adapter-rank", type=int, default=8)
     parser.add_argument("--adapter-alpha", type=float, default=16.0)
     parser.add_argument("--target-module", action="append")
@@ -121,8 +122,9 @@ def main() -> int:
     )
     runtime = make_runtime(work_dir)
     timings: dict[str, Any] = {
-        "micro_batches_ms": [],
-        "optimizer_steps_ms": [],
+        "training_windows_ms": [],
+        "worker_accumulation_ms": [],
+        "worker_optimizer_steps_ms": [],
         "checkpoints_ms": [],
         "exports_ms": [],
     }
@@ -230,117 +232,119 @@ def main() -> int:
         start_optimizer_step=optimizer_step,
     )
     snapshots: list[dict[str, Any]] = []
+    next_start_sample = 0
     while optimizer_step < target_optimizer_steps:
-        epoch = optimizer_step // steps_per_epoch(len(train_samples), args.micro_batch_size)
-        for start in range(0, len(train_samples), args.micro_batch_size):
-            if optimizer_step >= target_optimizer_steps:
-                break
-            optimizer_step += 1
-            batch_size = min(args.micro_batch_size, len(train_samples) - start)
-            timed_request(
-                runtime,
-                {
-                    "request_id": f"hf-run-{epoch}-{start}",
-                    "session_id": session_id,
-                    "method": "run_micro_batch",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "slice": {
-                            "window_id": f"hf-epoch-{epoch}",
-                            "dataset_shard_id": "rlm-hf-train",
-                            "storage_uri": str(work_dir / "train.jsonl"),
-                            "start_sample": start,
-                            "sample_count": batch_size,
-                            "micro_batch_index": start // args.micro_batch_size,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": optimizer_step,
-                        },
+        window_steps = next_training_window_steps(
+            optimizer_step,
+            target_optimizer_steps,
+            intervals=[
+                args.progress_every_steps,
+                args.eval_every_steps,
+                args.checkpoint_every_steps,
+                args.export_every_steps,
+            ],
+        )
+        window = timed_request(
+            runtime,
+            {
+                "request_id": f"hf-window-{optimizer_step + 1}-{optimizer_step + window_steps}",
+                "session_id": session_id,
+                "method": "run_sft_window",
+                "payload": {
+                    "trainer_kind": "sft",
+                    "window": {
+                        "window_id": f"hf-window-{optimizer_step + 1}-{optimizer_step + window_steps}",
+                        "dataset_shard_id": "rlm-hf-train",
+                        "storage_uri": str(work_dir / "train.jsonl"),
+                        "start_sample": next_start_sample,
+                        "optimizer_steps": window_steps,
+                        "micro_batch_size": args.micro_batch_size,
+                        "gradient_accumulation_steps": 1,
                     },
                 },
-                timings["micro_batches_ms"],
-            )
-            timed_request(
-                runtime,
+            },
+            timings["training_windows_ms"],
+        )
+        optimizer_step = int(window["optimizer_step"])
+        next_start_sample = int(window["next_start_sample"])
+        worker_timings = dict(window.get("timings_ms") or {})
+        timings["worker_accumulation_ms"].append(float(worker_timings.get("mean_accumulation", 0.0)))
+        timings["worker_optimizer_steps_ms"].append(float(worker_timings.get("mean_optimizer_step", 0.0)))
+        if should_snapshot(optimizer_step, args.progress_every_steps, target_optimizer_steps):
+            append_progress(
+                progress_path,
                 {
-                    "request_id": f"hf-finish-{epoch}-{start}",
-                    "session_id": session_id,
-                    "method": "finish_optimizer_step",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "window_id": f"hf-epoch-{epoch}",
-                        "optimizer_step": optimizer_step,
-                    },
-                },
-                timings["optimizer_steps_ms"],
-            )
-            if should_snapshot(optimizer_step, args.progress_every_steps, target_optimizer_steps):
-                append_progress(
-                    progress_path,
-                    {
-                        "event": "train_progress",
-                        "optimizer_step": optimizer_step,
-                        "elapsed_ms": elapsed_ms(started_at),
-                        "mean_micro_batch_ms": mean_tail(timings["micro_batches_ms"], 100),
-                        "mean_optimizer_step_ms": mean_tail(timings["optimizer_steps_ms"], 100),
-                    },
-                )
-            if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
-                snapshot = evaluate(
-                    loaded,
-                    eval_samples,
-                    args.max_sequence_length,
-                    max_generation_tokens=args.max_generation_tokens,
-                    generation_prompt_tokens=args.generation_prompt_tokens,
-                    progress_path=progress_path,
-                    progress_phase=f"eval_step_{optimizer_step}",
-                    started_at=started_at,
-                )
-                diagnostics_path = write_eval_diagnostics(
-                    eval_diagnostics_dir / f"step-{optimizer_step:06d}.jsonl",
-                    snapshot,
-                )
-                snapshot_record = {
-                    "event": "eval",
+                    "event": "train_progress",
                     "optimizer_step": optimizer_step,
                     "elapsed_ms": elapsed_ms(started_at),
-                    "metrics": summarize_eval(snapshot),
-                    "diagnostics_path": str(diagnostics_path),
-                }
-                snapshots.append({**snapshot_record, "evaluation": snapshot})
-                append_progress(progress_path, snapshot_record)
-            if should_snapshot(optimizer_step, args.checkpoint_every_steps, target_optimizer_steps):
-                checkpoint = write_checkpoint(
-                    runtime,
-                    session_id,
-                    timings,
-                    checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
-                )
-                append_progress(
-                    progress_path,
-                    {
-                        "event": "checkpoint",
-                        "optimizer_step": optimizer_step,
-                        "elapsed_ms": elapsed_ms(started_at),
-                        "checkpoint_path": checkpoint["checkpoint_path"],
+                    "mean_training_window_ms": mean_tail(timings["training_windows_ms"], 20),
+                    "mean_worker_accumulation_ms": mean_tail(timings["worker_accumulation_ms"], 20),
+                    "mean_worker_optimizer_step_ms": mean_tail(timings["worker_optimizer_steps_ms"], 20),
+                    "last_window": {
+                        "optimizer_steps_completed": window["optimizer_steps_completed"],
+                        "samples_processed": window["samples_processed"],
+                        "tokens_processed": window["tokens_processed"],
+                        "next_start_sample": next_start_sample,
                     },
-                )
-            if should_snapshot(optimizer_step, args.export_every_steps, target_optimizer_steps):
-                export = publish_export(
-                    runtime,
-                    session_id,
-                    timings,
-                    checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
-                    artifact_id=f"hf-adapter-export-step-{optimizer_step:06d}",
-                )
-                append_progress(
-                    progress_path,
-                    {
-                        "event": "export",
-                        "optimizer_step": optimizer_step,
-                        "elapsed_ms": elapsed_ms(started_at),
-                        "artifact_id": export["artifact_id"],
-                    },
-                )
+                },
+            )
+        if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
+            snapshot = evaluate(
+                loaded,
+                eval_samples,
+                args.max_sequence_length,
+                max_generation_tokens=args.max_generation_tokens,
+                generation_prompt_tokens=args.generation_prompt_tokens,
+                progress_path=progress_path,
+                progress_phase=f"eval_step_{optimizer_step}",
+                started_at=started_at,
+            )
+            diagnostics_path = write_eval_diagnostics(
+                eval_diagnostics_dir / f"step-{optimizer_step:06d}.jsonl",
+                snapshot,
+            )
+            snapshot_record = {
+                "event": "eval",
+                "optimizer_step": optimizer_step,
+                "elapsed_ms": elapsed_ms(started_at),
+                "metrics": summarize_eval(snapshot),
+                "diagnostics_path": str(diagnostics_path),
+            }
+            snapshots.append({**snapshot_record, "evaluation": snapshot})
+            append_progress(progress_path, snapshot_record)
+        if should_snapshot(optimizer_step, args.checkpoint_every_steps, target_optimizer_steps):
+            checkpoint = write_checkpoint(
+                runtime,
+                session_id,
+                timings,
+                checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+            )
+            append_progress(
+                progress_path,
+                {
+                    "event": "checkpoint",
+                    "optimizer_step": optimizer_step,
+                    "elapsed_ms": elapsed_ms(started_at),
+                    "checkpoint_path": checkpoint["checkpoint_path"],
+                },
+            )
+        if should_snapshot(optimizer_step, args.export_every_steps, target_optimizer_steps):
+            export = publish_export(
+                runtime,
+                session_id,
+                timings,
+                checkpoint_id=f"hf-ckpt-step-{optimizer_step:06d}",
+                artifact_id=f"hf-adapter-export-step-{optimizer_step:06d}",
+            )
+            append_progress(
+                progress_path,
+                {
+                    "event": "export",
+                    "optimizer_step": optimizer_step,
+                    "elapsed_ms": elapsed_ms(started_at),
+                    "artifact_id": export["artifact_id"],
+                },
+            )
 
     trained = evaluate(
         loaded,
@@ -486,10 +490,12 @@ def main() -> int:
         "timings_ms": {
             "download": download_ms,
             "start_session": timings["start_session_ms"],
-            "mean_micro_batch": mean(timings["micro_batches_ms"]),
-            "p95_micro_batch": percentile(timings["micro_batches_ms"], 0.95),
-            "mean_optimizer_step": mean(timings["optimizer_steps_ms"]),
-            "p95_optimizer_step": percentile(timings["optimizer_steps_ms"], 0.95),
+            "mean_training_window": mean(timings["training_windows_ms"]),
+            "p95_training_window": percentile(timings["training_windows_ms"], 0.95),
+            "mean_worker_accumulation": mean(timings["worker_accumulation_ms"]),
+            "p95_worker_accumulation": percentile(timings["worker_accumulation_ms"], 0.95),
+            "mean_worker_optimizer_step": mean(timings["worker_optimizer_steps_ms"]),
+            "p95_worker_optimizer_step": percentile(timings["worker_optimizer_steps_ms"], 0.95),
             "mean_checkpoint": mean(timings["checkpoints_ms"]),
             "p95_checkpoint": percentile(timings["checkpoints_ms"], 0.95),
             "final_checkpoint": timings["checkpoints_ms"][-1] if timings["checkpoints_ms"] else 0.0,
@@ -553,6 +559,19 @@ def should_snapshot(step: int, interval: int, target_optimizer_steps: int) -> bo
     if step == target_optimizer_steps:
         return False
     return interval > 0 and step % interval == 0
+
+
+def next_training_window_steps(
+    current_step: int, target_optimizer_steps: int, *, intervals: list[int]
+) -> int:
+    next_step = target_optimizer_steps
+    for interval in intervals:
+        if interval <= 0:
+            continue
+        candidate = ((current_step // interval) + 1) * interval
+        if current_step < candidate < next_step:
+            next_step = candidate
+    return max(1, next_step - current_step)
 
 
 def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
@@ -864,6 +883,7 @@ def start_session(
                     "max_grad_norm": 1.0,
                     "warmup_steps": 1,
                     "precision": precision,
+                    "execution_target": execution_target,
                     "artifact_root": str(work_dir / "artifacts"),
                 },
             },
@@ -1424,7 +1444,7 @@ def render_summary(result: dict[str, Any]) -> str:
             f"  argument_match: {baseline_generation['argument_match_rate']:.3f} -> {trained_generation['argument_match_rate']:.3f}",
             f"  prompt_echo_overlap: {baseline_generation['mean_prompt_echo_overlap']:.3f} -> {trained_generation['mean_prompt_echo_overlap']:.3f}",
             f"  total_ms: {result['timings_ms']['total']:.2f}",
-            f"  mean_micro_batch_ms: {result['timings_ms']['mean_micro_batch']:.2f}",
+            f"  mean_worker_accumulation_ms: {result['timings_ms']['mean_worker_accumulation']:.2f}",
             f"  final_checkpoint_ms: {result['timings_ms']['final_checkpoint']:.2f}",
             f"  final_export_ms: {result['timings_ms']['final_export']:.2f}",
         ]

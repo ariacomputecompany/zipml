@@ -336,6 +336,10 @@ def load_jsonl_samples(path: Path) -> list[dict[str, str]]:
     return samples
 
 
+def steps_per_epoch(sample_count: int, micro_batch_size: int) -> int:
+    return math.ceil(sample_count / micro_batch_size)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ZipML RLM-style SFT gym benchmark")
     parser.add_argument("--work-dir", type=Path, default=Path("gyms/rlm_sft/run"))
@@ -376,47 +380,42 @@ def main() -> int:
     assets = write_decoder_assets(work_dir / "assets", profile, vocab)
 
     runtime = make_runtime(work_dir)
-    timings: dict[str, Any] = {"micro_batches_ms": [], "optimizer_steps_ms": []}
+    timings: dict[str, Any] = {
+        "training_windows_ms": [],
+        "worker_accumulation_ms": [],
+        "worker_optimizer_steps_ms": [],
+    }
     started_at = time.perf_counter()
     session_id = start_session(runtime, assets, work_dir, learning_rate, timings)
     loaded = runtime.sft.loaded_decoder_sessions[session_id]
     baseline = evaluate(runtime, loaded, profile.eval_samples, profile.max_generation_tokens)
 
-    optimizer_step = 0
-    for epoch in range(epochs):
-        for start in range(0, len(profile.train_samples), micro_batch_size):
-            optimizer_step += 1
-            batch_size = min(micro_batch_size, len(profile.train_samples) - start)
-            request = {
-                "request_id": f"run-{epoch}-{start}",
-                "session_id": session_id,
-                "method": "run_micro_batch",
-                "payload": {
-                    "trainer_kind": "sft",
-                    "slice": {
-                        "window_id": f"epoch-{epoch}",
-                        "dataset_shard_id": "rlm-gym-train",
-                        "storage_uri": str(work_dir / "train.jsonl"),
-                        "start_sample": start,
-                        "sample_count": batch_size,
-                        "micro_batch_index": start // micro_batch_size,
-                        "gradient_accumulation_step": 1,
-                        "optimizer_step": optimizer_step,
-                    },
+    optimizer_steps = epochs * steps_per_epoch(len(profile.train_samples), micro_batch_size)
+    window = timed_request(
+        runtime,
+        {
+            "request_id": "run-sft-window",
+            "session_id": session_id,
+            "method": "run_sft_window",
+            "payload": {
+                "trainer_kind": "sft",
+                "window": {
+                    "window_id": "rlm-gym-window",
+                    "dataset_shard_id": "rlm-gym-train",
+                    "storage_uri": str(work_dir / "train.jsonl"),
+                    "start_sample": 0,
+                    "optimizer_steps": optimizer_steps,
+                    "micro_batch_size": micro_batch_size,
+                    "gradient_accumulation_steps": 1,
                 },
-            }
-            timed_request(runtime, request, timings["micro_batches_ms"])
-            finish = {
-                "request_id": f"finish-{epoch}-{start}",
-                "session_id": session_id,
-                "method": "finish_optimizer_step",
-                "payload": {
-                    "trainer_kind": "sft",
-                    "window_id": f"epoch-{epoch}",
-                    "optimizer_step": optimizer_step,
-                },
-            }
-            timed_request(runtime, finish, timings["optimizer_steps_ms"])
+            },
+        },
+        timings["training_windows_ms"],
+    )
+    optimizer_step = int(window["optimizer_step"])
+    worker_timings = dict(window.get("timings_ms") or {})
+    timings["worker_accumulation_ms"].append(float(worker_timings.get("mean_accumulation", 0.0)))
+    timings["worker_optimizer_steps_ms"].append(float(worker_timings.get("mean_optimizer_step", 0.0)))
 
     trained = evaluate(runtime, loaded, profile.eval_samples, profile.max_generation_tokens)
     checkpoint_result = write_checkpoint(runtime, session_id, timings)
@@ -457,10 +456,12 @@ def main() -> int:
         "timings_ms": {
             "total": total_ms,
             "start_session": timings["start_session_ms"],
-            "mean_micro_batch": mean(timings["micro_batches_ms"]),
-            "p95_micro_batch": percentile(timings["micro_batches_ms"], 0.95),
-            "mean_optimizer_step": mean(timings["optimizer_steps_ms"]),
-            "p95_optimizer_step": percentile(timings["optimizer_steps_ms"], 0.95),
+            "mean_training_window": mean(timings["training_windows_ms"]),
+            "p95_training_window": percentile(timings["training_windows_ms"], 0.95),
+            "mean_worker_accumulation": mean(timings["worker_accumulation_ms"]),
+            "p95_worker_accumulation": percentile(timings["worker_accumulation_ms"], 0.95),
+            "mean_worker_optimizer_step": mean(timings["worker_optimizer_steps_ms"]),
+            "p95_worker_optimizer_step": percentile(timings["worker_optimizer_steps_ms"], 0.95),
             "checkpoint": timings["checkpoint_ms"],
             "export": timings["export_ms"],
         },
@@ -841,8 +842,8 @@ def render_summary(result: dict[str, Any]) -> str:
             f"  token_accuracy: {result['baseline']['token_accuracy']:.3f} -> {result['trained']['token_accuracy']:.3f}",
             f"  exact_match: {result['baseline']['exact_match_rate']:.3f} -> {result['trained']['exact_match_rate']:.3f}",
             f"  total_ms: {timings['total']:.2f}",
-            f"  mean_micro_batch_ms: {timings['mean_micro_batch']:.2f}",
-            f"  mean_optimizer_step_ms: {timings['mean_optimizer_step']:.2f}",
+            f"  mean_worker_accumulation_ms: {timings['mean_worker_accumulation']:.2f}",
+            f"  mean_worker_optimizer_step_ms: {timings['mean_worker_optimizer_step']:.2f}",
             f"  checkpoint_ms: {timings['checkpoint']:.2f}",
             f"  export_ms: {timings['export']:.2f}",
         ]

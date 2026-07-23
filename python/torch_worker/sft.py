@@ -4,6 +4,8 @@ import copy
 import importlib.util
 import io
 import json
+import math
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -13,10 +15,9 @@ from .common import atomic_json_write, materialize_state_tensor, require_torch, 
 from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyTransformerLm
 from .models import (
     JsonDict,
-    SftFinishOptimizerStepPayload,
     SftPublishExportPayload,
     SftRestoreCheckpointPayload,
-    SftRunMicroBatchPayload,
+    SftRunWindowPayload,
     SftStartSessionPayload,
     SftWriteCheckpointPayload,
     WorkerSession,
@@ -40,6 +41,7 @@ class _LoadedDecoderOnlySftSession:
     trainable_state: dict[str, Any]
     model: DecoderOnlyTransformerLm
     optimizer: Any
+    optimizer_parameters: list[Any]
     device: Any
     device_kind: str
     precision: str
@@ -55,6 +57,7 @@ class _LoadedHfSftSession:
     tokenizer: Any
     model: Any
     optimizer: Any
+    optimizer_parameters: list[Any]
     device: Any
     device_kind: str
     precision: str
@@ -171,71 +174,129 @@ class SftBackend:
 
         raise self._unknown_session_error(session.session_id)
 
-    def run_micro_batch(
-        self, session_id: str | None, payload: SftRunMicroBatchPayload
-    ) -> JsonDict:
+    def run_window(self, session_id: str | None, payload: SftRunWindowPayload) -> JsonDict:
         session = self.runtime.require_session(session_id)
+        self._validate_window(payload)
         loaded_hf = self.loaded_hf_sessions.get(session.session_id)
         if loaded_hf is not None:
-            slice_payload = payload.batch_slice
-            start = int(slice_payload["start_sample"])
-            count = int(slice_payload["sample_count"])
-            end = start + count
-            dataset = self._load_hf_dataset(loaded_hf, str(slice_payload["storage_uri"]))
-            samples = dataset[start:end]
-            if len(samples) != count:
-                raise ValueError(
-                    f"dataset slice {start}..{end} is out of range for {slice_payload['storage_uri']}"
-                )
-            self._accumulate_hf_micro_batch(loaded_hf, samples)
-            session.processed_items += count
-            return {"samples_processed": count}
-        loaded = self.loaded_decoder_sessions.get(session.session_id)
-        if loaded is not None:
-            slice_payload = payload.batch_slice
-            start = int(slice_payload["start_sample"])
-            count = int(slice_payload["sample_count"])
-            end = start + count
-            dataset = self._load_decoder_dataset(loaded, str(slice_payload["storage_uri"]))
-            samples = dataset[start:end]
-            if len(samples) != count:
-                raise ValueError(
-                    f"dataset slice {start}..{end} is out of range for {slice_payload['storage_uri']}"
-                )
-            self._accumulate_decoder_only_micro_batch(loaded, samples)
-            session.processed_items += count
-            return {"samples_processed": count}
-
-        raise self._unknown_session_error(session.session_id)
-
-    def finish_optimizer_step(
-        self, session_id: str | None, payload: SftFinishOptimizerStepPayload
-    ) -> JsonDict:
-        session = self.runtime.require_session(session_id)
-        loaded_hf = self.loaded_hf_sessions.get(session.session_id)
-        if loaded_hf is not None:
-            self._finish_hf_optimizer_step(loaded_hf)
+            result = self._run_hf_window(loaded_hf, payload)
             session.optimizer_step = loaded_hf.scheduler_step
-            return {
-                "optimizer_step_completed": int(payload.optimizer_step),
-                "backend_state_reference": (
-                    f"{payload.window_id}:optimizer_step:{payload.optimizer_step}"
-                ),
-                "durable_state_size_bytes": self._hf_durable_state_size_bytes(loaded_hf),
-            }
+            session.processed_items += int(result["samples_processed"])
+            return {"session_id": session.session_id, **result}
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
-            self._finish_decoder_only_optimizer_step(loaded)
+            result = self._run_decoder_window(loaded, payload)
             session.optimizer_step = loaded.scheduler_step
-            return {
-                "optimizer_step_completed": int(payload.optimizer_step),
-                "backend_state_reference": (
-                    f"{payload.window_id}:optimizer_step:{payload.optimizer_step}"
-                ),
-                "durable_state_size_bytes": self._decoder_durable_state_size_bytes(loaded),
-            }
+            session.processed_items += int(result["samples_processed"])
+            return {"session_id": session.session_id, **result}
 
         raise self._unknown_session_error(session.session_id)
+
+    def _run_hf_window(
+        self, loaded: _LoadedHfSftSession, payload: SftRunWindowPayload
+    ) -> JsonDict:
+        dataset = self._load_hf_dataset(loaded, payload.storage_uri)
+        return self._run_training_window(
+            dataset=dataset,
+            payload=payload,
+            accumulate=lambda samples: self._accumulate_hf_batch(loaded, samples),
+            finish=lambda: self._finish_hf_optimizer_step(loaded),
+            durable_state_size=lambda: self._hf_durable_state_size_bytes(loaded),
+            current_optimizer_step=lambda: loaded.scheduler_step,
+        )
+
+    def _run_decoder_window(
+        self, loaded: _LoadedDecoderOnlySftSession, payload: SftRunWindowPayload
+    ) -> JsonDict:
+        dataset = self._load_decoder_dataset(loaded, payload.storage_uri)
+        return self._run_training_window(
+            dataset=dataset,
+            payload=payload,
+            accumulate=lambda samples: self._accumulate_decoder_only_batch(loaded, samples),
+            finish=lambda: self._finish_decoder_only_optimizer_step(loaded),
+            durable_state_size=lambda: self._decoder_durable_state_size_bytes(loaded),
+            current_optimizer_step=lambda: loaded.scheduler_step,
+        )
+
+    def _run_training_window(
+        self,
+        *,
+        dataset: list[dict[str, str]],
+        payload: SftRunWindowPayload,
+        accumulate: Any,
+        finish: Any,
+        durable_state_size: Any,
+        current_optimizer_step: Any,
+    ) -> JsonDict:
+        if not dataset:
+            raise ValueError(f"dataset shard {payload.dataset_shard_id} is empty")
+        cursor = payload.start_sample % len(dataset)
+        samples_processed = 0
+        tokens_processed = 0
+        accumulation_timings: list[float] = []
+        optimizer_timings: list[float] = []
+        total_started_at = time.perf_counter()
+        for _step_index in range(payload.optimizer_steps):
+            for _accumulation_index in range(payload.gradient_accumulation_steps):
+                samples = self._cyclic_samples(dataset, cursor, payload.micro_batch_size)
+                cursor = (cursor + payload.micro_batch_size) % len(dataset)
+                started_at = time.perf_counter()
+                tokens_processed += int(accumulate(samples) or 0)
+                accumulation_timings.append(self._elapsed_ms(started_at))
+                samples_processed += len(samples)
+            started_at = time.perf_counter()
+            finish()
+            optimizer_timings.append(self._elapsed_ms(started_at))
+        return {
+            "window_id": payload.window_id,
+            "dataset_shard_id": payload.dataset_shard_id,
+            "optimizer_steps_completed": payload.optimizer_steps,
+            "optimizer_step": int(current_optimizer_step()),
+            "samples_processed": samples_processed,
+            "tokens_processed": tokens_processed,
+            "next_start_sample": cursor,
+            "physical_micro_batch_size": payload.micro_batch_size,
+            "gradient_accumulation_steps": payload.gradient_accumulation_steps,
+            "durable_state_size_bytes": int(durable_state_size()),
+            "timings_ms": {
+                "total": self._elapsed_ms(total_started_at),
+                "mean_accumulation": self._mean(accumulation_timings),
+                "p95_accumulation": self._percentile(accumulation_timings, 0.95),
+                "mean_optimizer_step": self._mean(optimizer_timings),
+                "p95_optimizer_step": self._percentile(optimizer_timings, 0.95),
+            },
+        }
+
+    @staticmethod
+    def _validate_window(payload: SftRunWindowPayload) -> None:
+        if payload.optimizer_steps <= 0:
+            raise ValueError("sft window optimizer_steps must be positive")
+        if payload.micro_batch_size <= 0:
+            raise ValueError("sft window micro_batch_size must be positive")
+        if payload.gradient_accumulation_steps <= 0:
+            raise ValueError("sft window gradient_accumulation_steps must be positive")
+
+    @staticmethod
+    def _cyclic_samples(
+        dataset: list[dict[str, str]], start_sample: int, count: int
+    ) -> list[dict[str, str]]:
+        return [dataset[(start_sample + offset) % len(dataset)] for offset in range(count)]
+
+    @staticmethod
+    def _elapsed_ms(started_at: float) -> float:
+        return (time.perf_counter() - started_at) * 1000.0
+
+    @staticmethod
+    def _mean(values: list[float]) -> float:
+        return sum(values) / max(len(values), 1)
+
+    @staticmethod
+    def _percentile(values: list[float], quantile: float) -> float:
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        index = min(len(ordered) - 1, max(0, math.ceil(len(ordered) * quantile) - 1))
+        return ordered[index]
 
     def write_checkpoint(
         self, session_id: str | None, payload: SftWriteCheckpointPayload
@@ -455,8 +516,9 @@ class SftBackend:
         torch_module = require_torch()
         transformers = _require_transformers()
         requested_precision = str(config.get("precision") or "float32")
+        requested_target = str(config.get("execution_target") or "auto")
         device, device_kind, precision, dtype = self._select_device_and_dtype(
-            torch_module, requested_precision
+            torch_module, requested_precision, requested_target
         )
         hf_model = cast(JsonDict, assets["hf_model"])
         adapter = cast(JsonDict, assets["adapter"])
@@ -506,8 +568,11 @@ class SftBackend:
         )
         if injected == 0:
             raise ValueError("hf LoRA adapter did not inject into any target module")
+        optimizer_parameters = [
+            parameter for parameter in model.parameters() if parameter.requires_grad
+        ]
         optimizer = torch_module.optim.AdamW(
-            [parameter for parameter in model.parameters() if parameter.requires_grad],
+            optimizer_parameters,
             lr=float(config["learning_rate"]),
             weight_decay=float(config["weight_decay"]),
         )
@@ -518,6 +583,7 @@ class SftBackend:
             tokenizer=tokenizer,
             model=model,
             optimizer=optimizer,
+            optimizer_parameters=optimizer_parameters,
             device=device,
             device_kind=device_kind,
             precision=precision,
@@ -536,7 +602,7 @@ class SftBackend:
             loaded.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
         return loaded.dataset_cache[path]
 
-    def _accumulate_hf_micro_batch(
+    def _accumulate_hf_batch(
         self,
         loaded: _LoadedHfSftSession,
         samples: list[dict[str, str]],
@@ -547,6 +613,9 @@ class SftBackend:
             self._prepare_hf_sample(loaded, sample, max_length)
             for sample in samples
         ]
+        supervised_tokens = sum(
+            1 for item in encoded for label in item["labels"] if int(label) != -100
+        )
         max_width = max(len(item["input_ids"]) for item in encoded)
         pad_id = int(loaded.tokenizer.pad_token_id)
         input_ids = []
@@ -568,6 +637,7 @@ class SftBackend:
         output = loaded.model(**batch)
         loss = output.loss
         loss.backward()
+        return supervised_tokens
 
     def _prepare_hf_sample(
         self,
@@ -600,7 +670,7 @@ class SftBackend:
         for group in loaded.optimizer.param_groups:
             group["lr"] = learning_rate
         torch_module.nn.utils.clip_grad_norm_(
-            [parameter for parameter in loaded.model.parameters() if parameter.requires_grad],
+            loaded.optimizer_parameters,
             max_norm=float(loaded.config["max_grad_norm"]),
         )
         loaded.optimizer.step()
@@ -678,8 +748,9 @@ class SftBackend:
             raise ValueError(f"unsupported decoder-only pytorch sft update_mode {update_mode!r}")
         torch_module = require_torch()
         requested_precision = str(config.get("precision") or "float32")
+        requested_target = str(config.get("execution_target") or "auto")
         device, device_kind, precision, dtype = self._select_device_and_dtype(
-            torch_module, requested_precision
+            torch_module, requested_precision, requested_target
         )
         tokenizer = cast(JsonDict, assets["tokenizer"])
         model_config_asset = cast(JsonDict, assets["model_config"])
@@ -714,8 +785,9 @@ class SftBackend:
             config=model_config,
             state=merged_state,
         )
+        optimizer_parameters = self._optimizer_tensors(trainable_state)
         optimizer = torch_module.optim.AdamW(
-            self._optimizer_tensors(trainable_state),
+            optimizer_parameters,
             lr=float(config["learning_rate"]),
             weight_decay=float(config["weight_decay"]),
         )
@@ -731,6 +803,7 @@ class SftBackend:
             trainable_state=trainable_state,
             model=model,
             optimizer=optimizer,
+            optimizer_parameters=optimizer_parameters,
             device=device,
             device_kind=device_kind,
             precision=precision,
@@ -745,7 +818,7 @@ class SftBackend:
             loaded.dataset_cache[path] = [json.loads(line) for line in lines if line.strip()]
         return loaded.dataset_cache[path]
 
-    def _accumulate_decoder_only_micro_batch(
+    def _accumulate_decoder_only_batch(
         self,
         loaded: _LoadedDecoderOnlySftSession,
         samples: list[dict[str, str]],
@@ -787,8 +860,9 @@ class SftBackend:
             total_loss = loss if total_loss is None else total_loss + loss
             total_supervised_tokens += len(include_indices)
         if total_loss is None or total_supervised_tokens == 0:
-            return
+            return 0
         (total_loss / total_supervised_tokens).backward()
+        return total_supervised_tokens
 
     def _finish_decoder_only_optimizer_step(
         self, loaded: _LoadedDecoderOnlySftSession
@@ -803,7 +877,7 @@ class SftBackend:
         for group in loaded.optimizer.param_groups:
             group["lr"] = learning_rate
         torch_module.nn.utils.clip_grad_norm_(
-            self._optimizer_tensors(loaded.trainable_state),
+            loaded.optimizer_parameters,
             max_norm=float(loaded.config["max_grad_norm"]),
         )
         loaded.optimizer.step()
@@ -1084,17 +1158,34 @@ class SftBackend:
 
     @staticmethod
     def _select_device_and_dtype(
-        torch_module: Any, requested_precision: str
+        torch_module: Any, requested_precision: str, requested_target: str
     ) -> tuple[Any, str, str, Any]:
+        target = requested_target.strip().lower()
+        if target not in {"auto", "cpu", "cuda", "rocm"}:
+            raise ValueError(f"unsupported sft execution_target {requested_target!r}")
+        if target == "cpu":
+            device = torch_module.device("cpu")
+            return (
+                device,
+                "cpu",
+                "float32",
+                SftBackend._precision_dtype(torch_module, "float32", "cpu"),
+            )
         if torch_module.cuda.is_available():
             device = torch_module.device("cuda")
-            device_kind = "cuda"
+            device_kind = "rocm" if getattr(torch_module.version, "hip", None) else "cuda"
+            if target == "cuda" and device_kind != "cuda":
+                raise ValueError("sft execution_target='cuda' requires a CUDA backend, found ROCm")
+            if target == "rocm" and device_kind != "rocm":
+                raise ValueError("sft execution_target='rocm' requires a ROCm backend")
             precision = requested_precision
             if precision in {"bf16", "bfloat16"}:
                 return device, device_kind, "bf16", torch_module.bfloat16
             if precision in {"fp16", "float16"}:
                 return device, device_kind, "fp16", torch_module.float16
             return device, device_kind, "float32", torch_module.float32
+        if target in {"cuda", "rocm"}:
+            raise ValueError(f"sft execution_target={requested_target!r} is not available")
         device = torch_module.device("cpu")
         return (
             device,

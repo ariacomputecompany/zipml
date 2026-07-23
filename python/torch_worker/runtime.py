@@ -30,10 +30,9 @@ from .models import (
     RolloutSessionState,
     RolloutStartSessionPayload,
     RolloutVerifyBatchPayload,
-    SftFinishOptimizerStepPayload,
     SftPublishExportPayload,
     SftRestoreCheckpointPayload,
-    SftRunMicroBatchPayload,
+    SftRunWindowPayload,
     SftSessionState,
     SftStartSessionPayload,
     SftWriteCheckpointPayload,
@@ -420,14 +419,13 @@ class TrainerWorkerRuntime:
             "restore_checkpoint": self._restore_checkpoint,
             "resume_rollout_memory": self._resume_rollout_memory,
             "refresh_rollout_weights": self._refresh_rollout_weights,
-            "run_micro_batch": self._run_micro_batch,
+            "run_sft_window": self._run_sft_window,
             "generate_rollout_batch": self._generate_rollout_batch,
             "score_rollout_rewards": self._score_rollout_rewards,
             "verify_rollout_batch": self._verify_rollout_batch,
             "build_rollout_handoff": self._build_rollout_handoff,
             "run_preference_window": self._run_preference_window,
             "run_rl_update": self._run_rl_update,
-            "finish_optimizer_step": self._finish_optimizer_step,
             "write_checkpoint": self._write_checkpoint,
             "publish_export": self._publish_export,
             "publish_metrics": self._publish_metrics,
@@ -577,11 +575,11 @@ class TrainerWorkerRuntime:
             RolloutBuildLearnerHandoffPayload.from_json(trainer_payload),
         )
 
-    def _run_micro_batch(self, session_id: str | None, payload: JsonDict) -> JsonDict:
+    def _run_sft_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._require_trainer_payload(payload, "sft")
-        return self.sft.run_micro_batch(
+        return self.sft.run_window(
             session_id,
-            SftRunMicroBatchPayload.from_json(trainer_payload),
+            SftRunWindowPayload.from_json(trainer_payload),
         )
 
     def _run_preference_window(self, session_id: str | None, payload: JsonDict) -> JsonDict:
@@ -597,27 +595,6 @@ class TrainerWorkerRuntime:
             session_id,
             RlRunUpdatePayload.from_json(trainer_payload),
         )
-
-    def _finish_optimizer_step(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_payload = self._trainer_payload(payload)
-        if trainer_payload is not None:
-            if trainer_payload.trainer_kind != "sft":
-                raise ValueError("finish_optimizer_step currently requires trainer_kind=sft")
-            return self.sft.finish_optimizer_step(
-                session_id,
-                SftFinishOptimizerStepPayload.from_json(trainer_payload.body),
-            )
-
-        session = self.require_session(session_id)
-        increment = int(payload.get("steps", 1))
-        if increment <= 0:
-            raise ValueError("steps must be positive")
-        session.optimizer_step += increment
-        session.processed_items = max(session.processed_items, session.optimizer_step)
-        return {
-            "session_id": session.session_id,
-            "optimizer_step": session.optimizer_step,
-        }
 
     def _write_checkpoint(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._trainer_payload(payload)

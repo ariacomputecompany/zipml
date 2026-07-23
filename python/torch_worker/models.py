@@ -293,24 +293,26 @@ class SftRestoreCheckpointPayload:
 
 
 @dataclass(slots=True)
-class SftRunMicroBatchPayload:
-    batch_slice: JsonDict
-
-    @classmethod
-    def from_json(cls, payload: JsonDict) -> SftRunMicroBatchPayload:
-        return cls(batch_slice=dict(payload["slice"]))
-
-
-@dataclass(slots=True)
-class SftFinishOptimizerStepPayload:
+class SftRunWindowPayload:
     window_id: str
-    optimizer_step: int
+    dataset_shard_id: str
+    storage_uri: str
+    start_sample: int
+    optimizer_steps: int
+    micro_batch_size: int
+    gradient_accumulation_steps: int
 
     @classmethod
-    def from_json(cls, payload: JsonDict) -> SftFinishOptimizerStepPayload:
+    def from_json(cls, payload: JsonDict) -> SftRunWindowPayload:
+        window = dict(payload["window"])
         return cls(
-            window_id=str(payload["window_id"]),
-            optimizer_step=int(payload["optimizer_step"]),
+            window_id=str(window["window_id"]),
+            dataset_shard_id=str(window["dataset_shard_id"]),
+            storage_uri=str(window["storage_uri"]),
+            start_sample=int(window.get("start_sample", 0)),
+            optimizer_steps=int(window["optimizer_steps"]),
+            micro_batch_size=int(window["micro_batch_size"]),
+            gradient_accumulation_steps=int(window.get("gradient_accumulation_steps", 1)),
         )
 
 

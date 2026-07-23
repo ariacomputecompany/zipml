@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+try:
+    import tokenizers as _optional_tokenizers  # type: ignore  # noqa: F401
+    import transformers as _optional_transformers  # type: ignore  # noqa: F401
+except Exception:
+    _optional_tokenizers = None
+    _optional_transformers = None
+
 from torch_worker.asset_contracts import normalize_preference_assets, normalize_sft_assets
 from torch_worker.rollout import RolloutBackend
 from torch_worker.vendored_pytorch import (
@@ -35,9 +42,9 @@ def vendored_hf_sft_is_available() -> bool:
     if not vendored_torch_is_available():
         return False
     try:
-        require_torch()
         import tokenizers  # type: ignore  # noqa: F401, PLC0415
         import transformers  # type: ignore  # noqa: F401, PLC0415
+        require_torch()
     except Exception:
         return False
     return True
@@ -70,10 +77,11 @@ def make_runtime(root: Path, *, worker_id: str, runtime_family: str) -> TrainerW
 
 
 def write_tiny_hf_causal_lm(root: Path) -> tuple[Path, int]:
-    torch = require_torch()
-    torch.manual_seed(7)
     from tokenizers import Tokenizer, models, pre_tokenizers  # type: ignore  # noqa: PLC0415
     import transformers  # type: ignore  # noqa: PLC0415
+
+    torch = require_torch()
+    torch.manual_seed(7)
 
     model_dir = root / "tiny-qwen2"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -479,6 +487,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                                     "max_grad_norm": 1.0,
                                     "warmup_steps": 1,
                                     "precision": "bf16",
+                                    "execution_target": "rocm",
                                     "artifact_root": str(root / "artifacts")
                                 }
                             }
@@ -502,18 +511,17 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {
                     "request_id": "req-batch",
                     "session_id": session_id,
-                    "method": "run_micro_batch",
+                    "method": "run_sft_window",
                     "payload": {
                         "trainer_kind": "sft",
-                        "slice": {
+                        "window": {
                             "window_id": "window-1",
                             "dataset_shard_id": "dataset-a",
                             "storage_uri": str(dataset_path),
                             "start_sample": 0,
-                            "sample_count": 2,
-                            "micro_batch_index": 0,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": 1,
+                            "optimizer_steps": 1,
+                            "micro_batch_size": 2,
+                            "gradient_accumulation_steps": 1,
                         },
                     },
                 }
@@ -539,15 +547,6 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertTrue(response["success"])
 
-            response = runtime.handle_request(
-                {
-                    "request_id": "req-2",
-                    "session_id": "session-1",
-                    "method": "finish_optimizer_step",
-                    "payload": {"steps": 2},
-                }
-            )
-            self.assertEqual(response["payload"]["optimizer_step"], 2)
 
             response = runtime.handle_request(
                 {
@@ -1845,6 +1844,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "max_grad_norm": 1.0,
                             "warmup_steps": 1,
                             "precision": "bf16",
+                            "execution_target": "rocm",
                             "artifact_root": str(root / "artifacts"),
                         },
                     },
@@ -1859,37 +1859,25 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {
                     "request_id": "req-batch",
                     "session_id": session_id,
-                    "method": "run_micro_batch",
+                    "method": "run_sft_window",
                     "payload": {
                         "trainer_kind": "sft",
-                        "slice": {
+                        "window": {
                             "window_id": "window-1",
                             "dataset_shard_id": "dataset-a",
                             "storage_uri": str(dataset_path),
                             "start_sample": 0,
-                            "sample_count": 2,
-                            "micro_batch_index": 0,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": 1,
+                            "optimizer_steps": 1,
+                            "micro_batch_size": 2,
+                            "gradient_accumulation_steps": 1,
                         },
                     },
                 }
             )
             self.assertEqual(micro_batch["payload"]["samples_processed"], 2)
+            self.assertEqual(micro_batch["payload"]["optimizer_steps_completed"], 1)
+            self.assertEqual(micro_batch["payload"]["optimizer_step"], 1)
 
-            finish = runtime.handle_request(
-                {
-                    "request_id": "req-finish",
-                    "session_id": session_id,
-                    "method": "finish_optimizer_step",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "window_id": "window-1",
-                        "optimizer_step": 1,
-                    },
-                }
-            )
-            self.assertEqual(finish["payload"]["optimizer_step_completed"], 1)
 
             checkpoint = runtime.handle_request(
                 {
@@ -1993,6 +1981,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "max_grad_norm": 1.0,
                             "warmup_steps": 1,
                             "precision": "float32",
+                            "execution_target": "rocm",
                             "artifact_root": str(root / "artifacts"),
                         },
                     },
@@ -2009,39 +1998,26 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {
                     "request_id": "req-batch",
                     "session_id": session_id,
-                    "method": "run_micro_batch",
+                    "method": "run_sft_window",
                     "payload": {
                         "trainer_kind": "sft",
-                        "slice": {
+                        "window": {
                             "window_id": "window-1",
                             "dataset_shard_id": "dataset-a",
                             "storage_uri": str(dataset_path),
                             "start_sample": 0,
-                            "sample_count": 2,
-                            "micro_batch_index": 0,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": 1,
+                            "optimizer_steps": 1,
+                            "micro_batch_size": 2,
+                            "gradient_accumulation_steps": 1,
                         },
                     },
                 }
             )
             self.assertTrue(micro_batch["success"])
             self.assertEqual(micro_batch["payload"]["samples_processed"], 2)
+            self.assertEqual(micro_batch["payload"]["optimizer_steps_completed"], 1)
+            self.assertEqual(micro_batch["payload"]["optimizer_step"], 1)
 
-            finish = runtime.handle_request(
-                {
-                    "request_id": "req-finish",
-                    "session_id": session_id,
-                    "method": "finish_optimizer_step",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "window_id": "window-1",
-                        "optimizer_step": 1,
-                    },
-                }
-            )
-            self.assertTrue(finish["success"])
-            self.assertEqual(finish["payload"]["optimizer_step_completed"], 1)
 
             checkpoint = runtime.handle_request(
                 {
@@ -2175,6 +2151,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "max_grad_norm": 1.0,
                             "warmup_steps": 1,
                             "precision": "float32",
+                            "execution_target": "rocm",
                             "artifact_root": str(root / "artifacts"),
                         },
                     },
@@ -2186,56 +2163,39 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertEqual(session.metadata["execution_mode"], "hf_causal_lm_adapter")
             self.assertEqual(session.metadata["adapter_kind"], "lora")
             loaded = runtime.sft.loaded_hf_sessions[session_id]
-            torch = require_torch()
-            adapter_before = {
-                name: tensor.detach().cpu().clone()
-                for name, tensor in loaded.model.state_dict().items()
-                if "lora_b" in name
-            }
-            self.assertGreater(len(adapter_before), 0)
 
             micro_batch = runtime.handle_request(
                 {
                     "request_id": "req-batch-hf-sft",
                     "session_id": session_id,
-                    "method": "run_micro_batch",
+                    "method": "run_sft_window",
                     "payload": {
                         "trainer_kind": "sft",
-                        "slice": {
+                        "window": {
                             "window_id": "window-1",
                             "dataset_shard_id": "dataset-a",
                             "storage_uri": str(dataset_path),
                             "start_sample": 0,
-                            "sample_count": 2,
-                            "micro_batch_index": 0,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": 1,
+                            "optimizer_steps": 1,
+                            "micro_batch_size": 2,
+                            "gradient_accumulation_steps": 1,
                         },
                     },
                 }
             )
             self.assertTrue(micro_batch["success"], micro_batch)
-            finish = runtime.handle_request(
-                {
-                    "request_id": "req-finish-hf-sft",
-                    "session_id": session_id,
-                    "method": "finish_optimizer_step",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "window_id": "window-1",
-                        "optimizer_step": 1,
-                    },
-                }
-            )
-            self.assertTrue(finish["success"], finish)
-            self.assertGreater(finish["payload"]["durable_state_size_bytes"], 0)
+            self.assertGreater(micro_batch["payload"]["durable_state_size_bytes"], 0)
+            adapter_lora_b_norms = [
+                float(module.lora_b.detach().abs().sum().cpu().item())
+                for module in loaded.model.modules()
+                if hasattr(module, "lora_b")
+            ]
+            self.assertGreater(len(adapter_lora_b_norms), 0)
             self.assertTrue(
-                any(
-                    not torch.equal(before, loaded.model.state_dict()[name].detach().cpu())
-                    for name, before in adapter_before.items()
-                ),
-                "at least one HF LoRA B tensor should change after optimizer step",
+                any(value > 0.0 for value in adapter_lora_b_norms),
+                "at least one HF LoRA B tensor should leave zero initialization after optimizer step",
             )
+            torch = require_torch()
 
             checkpoint = runtime.handle_request(
                 {
@@ -2716,6 +2676,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "max_grad_norm": 1.0,
                             "warmup_steps": 1,
                             "precision": "float32",
+                            "execution_target": "rocm",
                             "artifact_root": str(root / "artifacts"),
                         },
                     },
@@ -2740,36 +2701,23 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 {
                     "request_id": "req-batch-adapter",
                     "session_id": session_id,
-                    "method": "run_micro_batch",
+                    "method": "run_sft_window",
                     "payload": {
                         "trainer_kind": "sft",
-                        "slice": {
+                        "window": {
                             "window_id": "window-1",
                             "dataset_shard_id": "dataset-a",
                             "storage_uri": str(dataset_path),
                             "start_sample": 0,
-                            "sample_count": 2,
-                            "micro_batch_index": 0,
-                            "gradient_accumulation_step": 1,
-                            "optimizer_step": 1,
+                            "optimizer_steps": 1,
+                            "micro_batch_size": 2,
+                            "gradient_accumulation_steps": 1,
                         },
                     },
                 }
             )
             self.assertTrue(micro_batch["success"], micro_batch)
-            finish = runtime.handle_request(
-                {
-                    "request_id": "req-finish-adapter",
-                    "session_id": session_id,
-                    "method": "finish_optimizer_step",
-                    "payload": {
-                        "trainer_kind": "sft",
-                        "window_id": "window-1",
-                        "optimizer_step": 1,
-                    },
-                }
-            )
-            self.assertTrue(finish["success"], finish)
+            self.assertGreater(micro_batch["payload"]["durable_state_size_bytes"], 0)
 
             torch = vendored_torch_is_available and __import__("torch")
             for name, before in base_before.items():
@@ -2903,6 +2851,7 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                             "max_grad_norm": 1.0,
                             "warmup_steps": 1,
                             "precision": "bf16",
+                            "execution_target": "rocm",
                             "artifact_root": str(root / "artifacts"),
                         },
                     },
