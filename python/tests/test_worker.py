@@ -2096,6 +2096,20 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 restore["payload"]["checkpoint_path"],
                 str(checkpoint_dir / "training_state.pt"),
             )
+            torch = require_torch()
+            checkpoint_payload = torch.load(
+                checkpoint_dir / "training_state.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            checkpoint_state = {
+                name: tensor.clone()
+                for name, tensor in checkpoint_payload["state"].items()
+            }
+            live_loaded = runtime.sft.loaded_decoder_sessions[session_id]
+            for tensor in live_loaded.trainable_state.values():
+                tensor.data.add_(1.0)
+                break
 
             export = runtime.handle_request(
                 {
@@ -2121,6 +2135,9 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((export_dir / "model_config.json").exists())
             self.assertTrue((export_dir / "tokenizer.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())
+            export_payload = torch.load(export_dir / "model.pt", map_location="cpu", weights_only=False)
+            for name, expected in checkpoint_state.items():
+                self.assertTrue(torch.equal(export_payload["state"][name], expected), name)
 
     def test_training_plan_resolves_targets_and_window_boundaries(self) -> None:
         self.assertEqual(
@@ -2354,6 +2371,15 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
                 }
             )
             self.assertTrue(restore["success"], restore)
+            checkpoint_adapter_state = {
+                name: tensor.clone()
+                for name, tensor in checkpoint_payload["adapter_state"].items()
+            }
+            with torch.no_grad():
+                for module in loaded.model.modules():
+                    if hasattr(module, "lora_b"):
+                        module.lora_b.add_(1.0)
+                        break
 
             export = runtime.handle_request(
                 {
@@ -2383,6 +2409,8 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(export_payload["update_mode"], "adapter")
             self.assertEqual(export_payload["adapter_config"]["adapter_version_id"], "adapter-v1")
+            for name, expected in checkpoint_adapter_state.items():
+                self.assertTrue(torch.equal(export_payload["state"][name], expected), name)
             self.assertEqual(
                 json.loads((export_dir / "export.json").read_text(encoding="utf-8"))[
                     "model_format"

@@ -628,15 +628,32 @@ class SftBackend:
         loaded_hf = self.loaded_hf_sessions.get(session.session_id)
         if loaded_hf is not None:
             export = payload.export
-            directory = Path(loaded_hf.config["artifact_root"]) / "exports" / export["artifact_id"]
+            artifact_root = Path(loaded_hf.config["artifact_root"])
+            directory = artifact_root / "exports" / export["artifact_id"]
             directory.mkdir(parents=True, exist_ok=True)
             torch_module = require_torch()
+            checkpoint_path = self._resolve_checkpoint_state_path_for_id(
+                artifact_root=artifact_root,
+                checkpoint_id=str(export["checkpoint_id"]),
+            )
+            self._verify_checkpoint_asset_manifest(
+                loaded_hf.assets,
+                checkpoint_path.parent / "asset_manifest.json",
+            )
+            checkpoint_payload = cast(
+                JsonDict,
+                torch_module.load(checkpoint_path, map_location="cpu", weights_only=False),
+            )
+            if str(checkpoint_payload.get("update_mode") or "") != "adapter":
+                raise ValueError("hf sft export checkpoint must have update_mode adapter")
+            adapter_config = cast(JsonDict, checkpoint_payload["adapter_config"])
+            precision = str(checkpoint_payload["precision"])
             torch_module.save(
                 {
-                    "state": self._cpu_state_dict(self._hf_adapter_state(loaded_hf.model)),
-                    "adapter_config": loaded_hf.adapter_config,
+                    "state": cast(dict[str, Any], checkpoint_payload["adapter_state"]),
+                    "adapter_config": adapter_config,
                     "update_mode": "adapter",
-                    "precision": loaded_hf.precision,
+                    "precision": precision,
                     "checkpoint_id": export["checkpoint_id"],
                 },
                 directory / "model.pt",
@@ -650,13 +667,13 @@ class SftBackend:
                     "model_version_id": export["model_version_id"],
                     "adapter_version_id": export.get("adapter_version_id"),
                     "checkpoint_id": export["checkpoint_id"],
-                    "precision": loaded_hf.precision,
+                    "precision": precision,
                     "model_format": "hf_lora_adapter_state_dict",
                 },
             )
             persist_asset_contract(directory, loaded_hf.assets)
             loaded_hf.tokenizer.save_pretrained(directory / "tokenizer")
-            atomic_json_write(directory / "adapter.json", loaded_hf.adapter_config)
+            atomic_json_write(directory / "adapter.json", adapter_config)
             atomic_json_write(directory / "publication_assets.json", export["publication_assets"])
             return {
                 "artifact_id": export["artifact_id"],
@@ -665,25 +682,51 @@ class SftBackend:
         loaded = self.loaded_decoder_sessions.get(session.session_id)
         if loaded is not None:
             export = payload.export
-            directory = Path(loaded.config["artifact_root"]) / "exports" / export["artifact_id"]
+            artifact_root = Path(loaded.config["artifact_root"])
+            directory = artifact_root / "exports" / export["artifact_id"]
             directory.mkdir(parents=True, exist_ok=True)
             torch_module = require_torch()
-            export_state = (
-                self._merged_decoder_state(
-                    loaded.base_state,
-                    loaded.trainable_state,
-                    loaded.update_mode,
-                )
-                if export["artifact_kind"] == "merged_model"
-                else loaded.trainable_state
+            checkpoint_path = self._resolve_checkpoint_state_path_for_id(
+                artifact_root=artifact_root,
+                checkpoint_id=str(export["checkpoint_id"]),
             )
+            self._verify_checkpoint_asset_manifest(
+                loaded.assets,
+                checkpoint_path.parent / "asset_manifest.json",
+            )
+            checkpoint_payload = cast(
+                JsonDict,
+                torch_module.load(checkpoint_path, map_location="cpu", weights_only=False),
+            )
+            checkpoint_update_mode = str(checkpoint_payload["update_mode"])
+            if checkpoint_update_mode != loaded.update_mode:
+                raise ValueError(
+                    f"sft export checkpoint update_mode {checkpoint_update_mode!r} does not match "
+                    f"active session update_mode {loaded.update_mode!r}"
+                )
+            if checkpoint_update_mode == "adapter":
+                checkpoint_state = cast(dict[str, Any], checkpoint_payload["adapter_state"])
+                export_state = (
+                    self._merged_decoder_state(
+                        self._cpu_state_dict(loaded.base_state),
+                        checkpoint_state,
+                        checkpoint_update_mode,
+                    )
+                    if export["artifact_kind"] == "merged_model"
+                    else checkpoint_state
+                )
+                adapter_config = cast(JsonDict, checkpoint_payload["adapter_config"])
+            else:
+                export_state = cast(dict[str, Any], checkpoint_payload["state"])
+                adapter_config = None
+            precision = str(checkpoint_payload["precision"])
             torch_module.save(
                 {
                     "model_config": self._decoder_config_to_json(loaded.model_config),
                     "state": self._cpu_state_dict(export_state),
-                    "update_mode": loaded.update_mode,
-                    "adapter_config": loaded.assets.get("adapter"),
-                    "precision": loaded.precision,
+                    "update_mode": checkpoint_update_mode,
+                    "adapter_config": adapter_config,
+                    "precision": precision,
                     "checkpoint_id": export["checkpoint_id"],
                 },
                 directory / "model.pt",
@@ -697,7 +740,7 @@ class SftBackend:
                     "model_version_id": export["model_version_id"],
                     "adapter_version_id": export.get("adapter_version_id"),
                     "checkpoint_id": export["checkpoint_id"],
-                    "precision": loaded.precision,
+                    "precision": precision,
                     "model_format": (
                         "torch_state_dict"
                         if export["artifact_kind"] == "merged_model"
@@ -747,7 +790,23 @@ class SftBackend:
             path = Path(str(explicit_path)).expanduser()
         else:
             checkpoint_id = str(checkpoint["record"]["checkpoint_id"])
-            path = artifact_root / "checkpoints" / checkpoint_id / "training_state.pt"
+            path = SftBackend._resolve_checkpoint_state_path_for_id(
+                artifact_root=artifact_root,
+                checkpoint_id=checkpoint_id,
+            )
+        if not path.exists():
+            raise FileNotFoundError(f"sft checkpoint training_state.pt does not exist: {path}")
+        if not path.is_file():
+            raise ValueError(f"sft checkpoint path is not a file: {path}")
+        return path
+
+    @staticmethod
+    def _resolve_checkpoint_state_path_for_id(
+        *,
+        artifact_root: Path,
+        checkpoint_id: str,
+    ) -> Path:
+        path = artifact_root / "checkpoints" / checkpoint_id / "training_state.pt"
         if not path.exists():
             raise FileNotFoundError(f"sft checkpoint training_state.pt does not exist: {path}")
         if not path.is_file():
