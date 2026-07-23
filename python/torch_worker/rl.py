@@ -607,15 +607,6 @@ class RlBackend:
         optimizer_steps_applied = 0
         for start in range(0, len(samples), minibatch_target_samples):
             minibatch = samples[start : start + minibatch_target_samples]
-            batch_loss: Any | None = None
-            batch_policy_loss_terms: list[Any] = []
-            batch_kl_penalty_terms: list[Any] = []
-            batch_sft_anchor_loss_terms: list[Any] = []
-            batch_sft_anchor_count = 0
-            batch_loss_weight = 0.0
-            batch_advantage = 0.0
-            batch_importance_terms: list[Any] = []
-            batch_off_policy_terms: list[Any] = []
             current_policy_logprobs = self._hf_response_logprobs(
                 loaded,
                 loaded.policy_model,
@@ -654,64 +645,78 @@ class RlBackend:
                     strict=True,
                 ):
                     reference_model_logprobs[index] = reference_logprob
+            reference_logprobs: list[Any] = []
+            advantages: list[float] = []
+            old_policy_logprobs: list[float] = []
+            loss_weights: list[float] = []
+            sft_anchor_mask: list[float] = []
             for sample_index, sample in enumerate(minibatch):
                 group_mean, group_std = reward_groups[sample["replay_trace_id"]]
-                advantage = (sample["reward"] - group_mean) / max(group_std, epsilon)
-                current_policy_logprob = current_policy_logprobs[sample_index]
-                old_policy_logprob = float(sample["old_policy_logprob"])
-                importance_ratio = torch_module.exp(current_policy_logprob - old_policy_logprob)
-                clipped_ratio = torch_module.clamp(
-                    importance_ratio, 1.0 - clip_range, 1.0 + clip_range
-                )
-                advantage_tensor = torch_module.tensor(
-                    float(advantage), dtype=torch_module.float32, device=loaded.device
-                )
-                surrogate = torch_module.minimum(
-                    importance_ratio * advantage_tensor,
-                    clipped_ratio * advantage_tensor,
-                )
+                advantages.append((sample["reward"] - group_mean) / max(group_std, epsilon))
+                old_policy_logprobs.append(float(sample["old_policy_logprob"]))
+                loss_weights.append(max(0.0, float(sample.get("loss_weight", 1.0))))
+                sft_anchor_mask.append(1.0 if bool(sample.get("is_sft_anchor")) else 0.0)
                 if sample["reference_logprob"] is None:
                     reference_logprob = reference_model_logprobs[sample_index]
                     if reference_logprob is None:
                         raise ValueError("hf rl reference logprob batch was not materialized")
+                    reference_logprobs.append(reference_logprob)
                 else:
-                    reference_logprob = torch_module.tensor(
-                        float(sample["reference_logprob"]),
-                        dtype=torch_module.float32,
-                        device=loaded.device,
+                    reference_logprobs.append(
+                        torch_module.tensor(
+                            float(sample["reference_logprob"]),
+                            dtype=torch_module.float32,
+                            device=loaded.device,
+                        )
                     )
-                logprob_gap = reference_logprob - current_policy_logprob
-                kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
-                sample_loss = -surrogate + (kl_coef * kl_estimate)
-                if sft_anchor_coef > 0.0 and bool(sample.get("is_sft_anchor")):
-                    sft_anchor_loss = -current_policy_logprob
-                    sample_loss = sample_loss + (sft_anchor_coef * sft_anchor_loss)
-                    batch_sft_anchor_loss_terms.append(sft_anchor_loss.detach())
-                    batch_sft_anchor_count += 1
-                loss_weight = max(0.0, float(sample.get("loss_weight", 1.0)))
-                sample_loss = sample_loss * loss_weight
-                batch_loss = sample_loss if batch_loss is None else batch_loss + sample_loss
-                batch_loss_weight += loss_weight
-                batch_policy_loss_terms.append((-surrogate).detach())
-                batch_kl_penalty_terms.append((kl_coef * kl_estimate).detach())
-                batch_advantage += float(advantage)
-                batch_importance_terms.append(importance_ratio.detach())
-                batch_off_policy_terms.append(
-                    importance_ratio.detach().sub(clipped_ratio.detach()).abs().gt(1e-12)
-                )
-            if batch_loss is None:
-                continue
+            current_tensor = torch_module.stack(current_policy_logprobs)
+            reference_tensor = torch_module.stack(reference_logprobs).to(dtype=current_tensor.dtype)
+            old_tensor = torch_module.tensor(
+                old_policy_logprobs, dtype=current_tensor.dtype, device=loaded.device
+            )
+            advantage_tensor = torch_module.tensor(
+                advantages, dtype=current_tensor.dtype, device=loaded.device
+            )
+            loss_weight_tensor = torch_module.tensor(
+                loss_weights, dtype=current_tensor.dtype, device=loaded.device
+            )
+            sft_anchor_tensor = torch_module.tensor(
+                sft_anchor_mask, dtype=current_tensor.dtype, device=loaded.device
+            )
+            importance_ratio = torch_module.exp(current_tensor - old_tensor)
+            clipped_ratio = torch_module.clamp(
+                importance_ratio, 1.0 - clip_range, 1.0 + clip_range
+            )
+            surrogate = torch_module.minimum(
+                importance_ratio * advantage_tensor,
+                clipped_ratio * advantage_tensor,
+            )
+            logprob_gap = reference_tensor - current_tensor
+            kl_estimate = torch_module.exp(logprob_gap) - logprob_gap - 1.0
+            sample_losses = -surrogate + (kl_coef * kl_estimate)
+            sft_anchor_losses = -current_tensor * sft_anchor_tensor
+            if sft_anchor_coef > 0.0:
+                sample_losses = sample_losses + (sft_anchor_coef * sft_anchor_losses)
+            batch_loss = (sample_losses * loss_weight_tensor).sum()
             (batch_loss / len(minibatch)).backward()
+            batch_sft_anchor_count = int(sft_anchor_tensor.detach().sum().item())
             minibatch_counter += 1
-            policy_loss_acc += self._mean_tensor_terms(torch_module, batch_policy_loss_terms)
-            kl_penalty_acc += self._mean_tensor_terms(torch_module, batch_kl_penalty_terms)
+            policy_loss_acc += float((-surrogate).detach().float().mean().item())
+            kl_penalty_acc += float((kl_coef * kl_estimate).detach().float().mean().item())
             if batch_sft_anchor_count:
-                sft_anchor_loss_acc += self._sum_tensor_terms(torch_module, batch_sft_anchor_loss_terms)
+                sft_anchor_loss_acc += float(sft_anchor_losses.detach().float().sum().item())
                 sft_anchor_count += batch_sft_anchor_count
-            loss_weight_acc += batch_loss_weight / len(minibatch)
-            normalized_advantage_acc += batch_advantage / len(minibatch)
-            importance_weight_acc += self._mean_tensor_terms(torch_module, batch_importance_terms)
-            off_policy_corrections += int(self._sum_tensor_terms(torch_module, batch_off_policy_terms))
+            loss_weight_acc += float(loss_weight_tensor.detach().float().mean().item())
+            normalized_advantage_acc += float(advantage_tensor.detach().float().mean().item())
+            importance_weight_acc += float(importance_ratio.detach().float().mean().item())
+            off_policy_corrections += int(
+                importance_ratio.detach()
+                .sub(clipped_ratio.detach())
+                .abs()
+                .gt(1e-12)
+                .sum()
+                .item()
+            )
             if (
                 minibatch_counter % gradient_accumulation_steps == 0
                 or start + minibatch_target_samples >= len(samples)
