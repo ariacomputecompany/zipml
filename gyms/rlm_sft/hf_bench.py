@@ -79,6 +79,7 @@ def main() -> int:
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     progress_path = work_dir / "results" / "progress.jsonl"
+    eval_diagnostics_dir = work_dir / "results" / "eval_diagnostics"
     started_at = time.perf_counter()
     append_progress(
         progress_path,
@@ -201,6 +202,10 @@ def main() -> int:
         progress_phase="baseline",
         started_at=started_at,
     )
+    baseline_diagnostics_path = write_eval_diagnostics(
+        eval_diagnostics_dir / "baseline.jsonl",
+        baseline,
+    )
     append_progress(
         progress_path,
         {
@@ -208,6 +213,7 @@ def main() -> int:
             "optimizer_step": int(resume["optimizer_step"]) if resume is not None else 0,
             "elapsed_ms": elapsed_ms(started_at),
             "metrics": summarize_eval(baseline),
+            "diagnostics_path": str(baseline_diagnostics_path),
             "resume": resume,
         },
     )
@@ -287,11 +293,16 @@ def main() -> int:
                     progress_phase=f"eval_step_{optimizer_step}",
                     started_at=started_at,
                 )
+                diagnostics_path = write_eval_diagnostics(
+                    eval_diagnostics_dir / f"step-{optimizer_step:06d}.jsonl",
+                    snapshot,
+                )
                 snapshot_record = {
                     "event": "eval",
                     "optimizer_step": optimizer_step,
                     "elapsed_ms": elapsed_ms(started_at),
                     "metrics": summarize_eval(snapshot),
+                    "diagnostics_path": str(diagnostics_path),
                 }
                 snapshots.append({**snapshot_record, "evaluation": snapshot})
                 append_progress(progress_path, snapshot_record)
@@ -339,6 +350,10 @@ def main() -> int:
         progress_phase="final",
         started_at=started_at,
     )
+    final_diagnostics_path = write_eval_diagnostics(
+        eval_diagnostics_dir / "final.jsonl",
+        trained,
+    )
     checkpoint = write_checkpoint(
         runtime,
         session_id,
@@ -360,6 +375,7 @@ def main() -> int:
             "optimizer_step": optimizer_step,
             "elapsed_ms": total_ms,
             "metrics": summarize_eval(trained),
+            "diagnostics_path": str(final_diagnostics_path),
             "checkpoint_path": checkpoint["checkpoint_path"],
             "artifact_id": export["artifact_id"],
         },
@@ -557,6 +573,48 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
         ):
             metrics[key] = float(generation_metrics.get(key, 0.0))
     return metrics
+
+
+def write_eval_diagnostics(
+    path: Path,
+    evaluation: dict[str, Any],
+    *,
+    max_records: int = 64,
+) -> Path:
+    """Persist bounded generation diagnostics for strict eval debugging."""
+    records: list[dict[str, Any]] = []
+    generations = evaluation.get("generations")
+    if not isinstance(generations, list):
+        generations = []
+    for index, generation in enumerate(generations):
+        if not isinstance(generation, dict):
+            continue
+        score = dict(generation.get("score") or {})
+        keep = (
+            bool(score.get("json_expected"))
+            or bool(score.get("tool_schema_expected"))
+            or not bool(score.get("exact_match"))
+        )
+        if not keep:
+            continue
+        records.append(
+            {
+                "index": index,
+                "prompt": generation.get("prompt"),
+                "expected": generation.get("expected"),
+                "generated": generation.get("generated"),
+                "forced_prefix": generation.get("forced_prefix"),
+                "score": score,
+            }
+        )
+        if len(records) >= max_records:
+            break
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    return path
 
 
 def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
