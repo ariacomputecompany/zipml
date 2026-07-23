@@ -197,6 +197,9 @@ def main() -> int:
         args.max_sequence_length,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
+        progress_path=progress_path,
+        progress_phase="baseline",
+        started_at=started_at,
     )
     append_progress(
         progress_path,
@@ -280,6 +283,9 @@ def main() -> int:
                     args.max_sequence_length,
                     max_generation_tokens=args.max_generation_tokens,
                     generation_prompt_tokens=args.generation_prompt_tokens,
+                    progress_path=progress_path,
+                    progress_phase=f"eval_step_{optimizer_step}",
+                    started_at=started_at,
                 )
                 snapshot_record = {
                     "event": "eval",
@@ -329,6 +335,9 @@ def main() -> int:
         args.max_sequence_length,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
+        progress_path=progress_path,
+        progress_phase="final",
+        started_at=started_at,
     )
     checkpoint = write_checkpoint(
         runtime,
@@ -812,6 +821,9 @@ def evaluate(
     *,
     max_generation_tokens: int,
     generation_prompt_tokens: int,
+    progress_path: Path | None = None,
+    progress_phase: str | None = None,
+    started_at: float | None = None,
 ) -> dict[str, Any]:
     import torch
 
@@ -821,7 +833,7 @@ def evaluate(
     correct_tokens = 0
     generations: list[dict[str, Any]] = []
     with torch.no_grad():
-        for sample in samples:
+        for index, sample in enumerate(samples, start=1):
             packed = prepare_hf_sample(loaded, sample, max_sequence_length)
             input_ids = torch.tensor(
                 [packed["input_ids"]],
@@ -868,6 +880,19 @@ def evaluate(
                     "score": generation_score,
                 }
             )
+            if progress_path is not None and progress_phase is not None and (
+                index == len(samples) or index % 32 == 0
+            ):
+                append_progress(
+                    progress_path,
+                    {
+                        "event": "eval_progress",
+                        "phase": progress_phase,
+                        "elapsed_ms": 0.0 if started_at is None else elapsed_ms(started_at),
+                        "samples_done": index,
+                        "samples_total": len(samples),
+                    },
+                )
     loaded.model.train()
     mean_loss = total_loss / max(total_tokens, 1)
     return {
