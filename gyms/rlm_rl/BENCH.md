@@ -27,6 +27,48 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 1.5B v22 SFT20 Field-Structured Full Eval
+
+Status: directionally positive; production execution gate still fails; no
+checkpoint promoted.
+
+This pass evaluates the 20-step 1.5B SFT adapter from
+`gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-020b` with the production
+field-structured decoder over the full v22 held-out eval set.
+
+Results:
+
+| Metric | 1.5B base | 1.5B SFT20 |
+| --- | ---: | ---: |
+| JSON valid rate | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` |
+| Raw tool-name match | `60.00%` | `73.33%` |
+| Tool schema valid rate | `93.33%` | `93.33%` |
+| Strict tool-name match | `53.33%` | `66.67%` |
+| Exact argument match | `6.67%` | `13.33%` |
+| Execution valid rate | `53.33%` | `66.67%` |
+| Mean execution score | `0.613` | `0.757` |
+| Generation token-F1 | `12.92%` | `16.86%` |
+| Mean prompt echo overlap | `16.57%` | `8.69%` |
+| Tool-router accuracy | `60.00%` | `73.33%` |
+| Tool-router mean margin | `-0.3291` | `4.1767` |
+
+Production gates:
+
+- `production_execution_gate`: still fails on tool schema, tool-name match,
+  execution validity, and mean execution score.
+- strict imitation `production_gate`: still fails as expected.
+
+Interpretation:
+
+- The 20-step SFT adapter moved every production-shaped metric that matters in
+  the right direction, especially router margin, execution validity, and prompt
+  echo reduction.
+- It is not close to the 0.5B post-trained checkpoint yet. The next 1.5B step
+  should continue SFT from step 20 rather than start RL from this adapter.
+  Target the next continuation at enough steps to push field-structured
+  execution above `90%`, then hand off to RL.
+
 ### 2026-07-26 - HF Qwen 1.5B v22 Field-Structured Base Full Eval
 
 Status: baseline only; not production-ready; no checkpoint promoted.

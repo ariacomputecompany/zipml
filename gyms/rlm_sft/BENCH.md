@@ -59,6 +59,62 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-26 - Qwen 1.5B v22 Tool-First SFT 20-Step Probe
+
+Status: adapter artifact created; checkpoint not promoted. This is the first
+1.5B adapter run on the v22 tool-first corpus, after clearing a stale SOCK/vLLM
+server that was occupying about `61.5 GB` of VRAM.
+
+Run:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-020b \
+  --max-train-samples 48 \
+  --max-eval-samples 8 \
+  --max-optimizer-steps 20 \
+  --eval-every-steps 10 \
+  --checkpoint-every-steps 10 \
+  --export-every-steps 20 \
+  --eval-scoring-batch-size 1 \
+  --eval-generation-batch-size 1 \
+  --precision float32
+```
+
+Results:
+
+| Metric | Baseline | Step 20 | Change |
+| --- | ---: | ---: | ---: |
+| Token accuracy | `30.32%` | `35.64%` | `+17.54%` |
+| Mean token-F1 | `2.88%` | `4.82%` | `+67.25%` |
+| Strict JSON boundary | `66.67%` | `100.00%` | `+50.00%` |
+| JSON valid rate | `66.67%` | `66.67%` | `0.00%` |
+| Tool schema valid rate | `0.00%` | `0.00%` | `0.00%` |
+| Tool-name match | `0.00%` | `0.00%` | `0.00%` |
+| Mean loss | `4.8867` | `4.8973` | `-0.22%` |
+| Prompt echo overlap | `21.70%` | `29.06%` | worse |
+
+Artifacts:
+
+```text
+checkpoint: gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-020b/artifacts/checkpoints/hf-ckpt-step-000020/training_state.pt
+export: gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-020b/artifacts/exports/hf-adapter-export-step-000020
+```
+
+Interpretation:
+
+- The adapter is learning token-level behavior, but 20 steps is not enough to
+  make free SFT generation production-safe.
+- The production field-structured gate is the better promotion signal. The
+  matching RL gate moved from the 1.5B base model baseline of `53.33%`
+  execution-valid to `66.67%`, so this adapter is directionally useful but
+  needs a longer continuation before RL.
+
 ### 2026-07-26 - v22 Tool-First Corpus And SFT Format-Repair Probe
 
 Status: source/corpus format improvement accepted; trained checkpoint not
