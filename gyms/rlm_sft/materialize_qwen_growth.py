@@ -15,6 +15,12 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--shard-size-gb", type=float, default=1.0)
+    parser.add_argument(
+        "--new-capacity-init",
+        choices=["zero", "normal"],
+        default="zero",
+        help="initialize dimensions outside the seed overlap; zero preserves the seed subspace",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
@@ -61,7 +67,12 @@ def main() -> int:
                 if source_name not in source_keys:
                     raise KeyError(f"source tensor missing: {source_name}")
                 source_tensor = source.get_tensor(source_name)
-                target_tensor = grow_tensor(torch, row, source_tensor)
+                target_tensor = grow_tensor(
+                    torch,
+                    row,
+                    source_tensor,
+                    new_capacity_init=args.new_capacity_init,
+                )
                 tensors[target_name] = target_tensor
                 weight_map[target_name] = shard_name
                 total_bytes += int(target_tensor.numel() * target_tensor.element_size())
@@ -89,6 +100,7 @@ def main() -> int:
         "shards": len(plan["shards"]),
         "tensors": written_tensors,
         "total_size": total_bytes,
+        "new_capacity_init": args.new_capacity_init,
         "index": str(out_dir / "model.safetensors.index.json"),
     }
     (out_dir / "materialization_report.json").write_text(
@@ -139,24 +151,57 @@ def tensor_nbytes(shape: list[int], *, dtype_bytes: int = 2) -> int:
     return math.prod(int(dim) for dim in shape) * dtype_bytes
 
 
-def grow_tensor(torch: Any, row: dict[str, Any], source: Any) -> Any:
+def grow_tensor(
+    torch: Any,
+    row: dict[str, Any],
+    source: Any,
+    *,
+    new_capacity_init: str = "zero",
+) -> Any:
     target_shape = tuple(int(dim) for dim in row["target_shape"])
-    target = initial_tensor(torch, row["target"], target_shape, source.dtype)
+    target = initial_tensor(
+        torch,
+        row["target"],
+        target_shape,
+        source.dtype,
+        new_capacity_init=new_capacity_init,
+    )
     slices = tuple(slice(0, int(dim)) for dim in row["overlap_copy_shape"])
     target[slices] = source[slices].to(dtype=target.dtype)
+    if is_extra_transformer_layer(row):
+        target.zero_()
+        if row["target"].endswith("norm.weight") or "layernorm.weight" in row["target"]:
+            target.fill_(1)
     return target.contiguous()
 
 
-def initial_tensor(torch: Any, name: str, shape: tuple[int, ...], dtype: Any) -> Any:
+def initial_tensor(
+    torch: Any,
+    name: str,
+    shape: tuple[int, ...],
+    dtype: Any,
+    *,
+    new_capacity_init: str = "zero",
+) -> Any:
     if name.endswith("norm.weight") or "layernorm.weight" in name:
         return torch.ones(shape, dtype=dtype)
-    if name.endswith(".bias"):
+    if name.endswith(".bias") or new_capacity_init == "zero":
         return torch.zeros(shape, dtype=dtype)
+    if new_capacity_init != "normal":
+        raise ValueError(f"unsupported new capacity initializer: {new_capacity_init}")
     generator = torch.Generator(device="cpu")
     generator.manual_seed(stable_seed(name))
     tensor = torch.empty(shape, dtype=torch.float32)
     tensor.normal_(mean=0.0, std=0.02, generator=generator)
     return tensor.to(dtype=dtype)
+
+
+def is_extra_transformer_layer(row: dict[str, Any]) -> bool:
+    target = str(row["target"])
+    source = str(row["source"])
+    target_prefix = ".".join(target.split(".")[:3])
+    source_prefix = ".".join(source.split(".")[:3])
+    return target.startswith("model.layers.") and source.startswith("model.layers.") and target_prefix != source_prefix
 
 
 def stable_seed(name: str) -> int:

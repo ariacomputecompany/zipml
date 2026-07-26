@@ -38,6 +38,21 @@ def test_stable_seed_is_deterministic_per_tensor_name() -> None:
     )
 
 
+def test_extra_layer_detection_uses_source_layer_mismatch() -> None:
+    assert materialize.is_extra_transformer_layer(
+        {
+            "target": "model.layers.31.self_attn.q_proj.weight",
+            "source": "model.layers.3.self_attn.q_proj.weight",
+        }
+    )
+    assert not materialize.is_extra_transformer_layer(
+        {
+            "target": "model.layers.3.self_attn.q_proj.weight",
+            "source": "model.layers.3.self_attn.q_proj.weight",
+        }
+    )
+
+
 def test_copy_hf_sidecars_preserves_snapshot_names() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)

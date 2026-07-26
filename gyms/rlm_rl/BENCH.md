@@ -27,6 +27,91 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B Growth Baselines And RL10
+
+Status: grown 5B path established; no 5B checkpoint promoted yet. The safe
+`1.5B` SFT40 repaired checkpoint remains the promoted model until a grown
+candidate passes the same execution and non-regression gates.
+
+Implementation notes:
+
+- Added `accelerate` to the ZipML vendored trainer dependencies.
+- Changed non-quantized HF accelerator loads to use direct Transformers
+  `device_map` placement. This avoids the slow `model.to(cuda)` path that
+  blocked the first 5B benchmark startup.
+- Added function-preserving materialization support: zero new width and make
+  extra transformer layers pass-through.
+
+Comparison on the full v22 field-structured eval:
+
+| Metric | 0.5B SFT+RL | 1.5B base | 1.5B safe SFT40 | 5B v1 raw | 5B v2 raw | 5B v3 raw | 5B v3 RL10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preference accuracy | `39.47%` | `44.74%` | `44.74%` | `47.37%` | `44.74%` | `57.89%` | `55.26%` |
+| Mean preference margin | `-15.8980` | `-7.7651` | `-14.5609` | `-3.4211` | `-5.1316` | `1.8618` | `3.0000` |
+| Raw tool-name match | `100.00%` | `60.00%` | `100.00%` | `20.00%` | `20.00%` | `66.67%` | `66.67%` |
+| Tool schema valid rate | `100.00%` | `93.33%` | `100.00%` | `100.00%` | `93.33%` | `100.00%` | `100.00%` |
+| Strict tool-name match | `100.00%` | `53.33%` | `100.00%` | `20.00%` | `20.00%` | `66.67%` | `66.67%` |
+| Exact argument match | `13.33%` | `6.67%` | `26.67%` | `0.00%` | `0.00%` | `13.33%` | `13.33%` |
+| Execution valid rate | `100.00%` | `53.33%` | `100.00%` | `20.00%` | `20.00%` | `60.00%` | `66.67%` |
+| Mean execution score | `1.000` | `0.613` | `1.000` | `0.387` | `0.347` | `0.710` | `0.733` |
+| Generation token-F1 | `31.89%` | `12.92%` | `22.67%` | `5.94%` | `6.20%` | `13.84%` | `14.30%` |
+| Mean prompt echo overlap | `8.66%` | `16.57%` | `7.73%` | `0.00%` | `0.00%` | `15.09%` | `14.44%` |
+| Tool-router accuracy | `93.33%` | `60.00%` | `93.33%` | `6.67%` | `6.67%` | `53.33%` | `53.33%` |
+| Tool-router mean margin | `7.0290` | `-0.3291` | `6.0885` | `-16.8333` | `-16.5000` | `-0.4917` | `0.2750` |
+| Production execution gate | pass | fail | pass | fail | fail | fail | fail |
+
+Interpretation:
+
+- v1 and v2 show why growth initialization matters. A shape-valid 5B artifact
+  can still destroy the seed behavior if hidden/head geometry changes too much.
+- v3 is the first useful grown base: it preserves seed attention geometry and
+  beats raw 1.5B on preference accuracy, exact arguments, execution validity,
+  execution score, and token-F1.
+- RL10 moved the right operational metrics but did not promote: execution and
+  score improved, margin improved, and echo improved, but preference accuracy
+  dipped and the execution gate still failed.
+
+Commands:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-field-structured-base-full-eval-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision bf16 \
+  --device-kind rocm
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-field-structured-rl010-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --replay-strategy quality \
+  --updates 10 \
+  --max-train-samples 48 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --learning-rate 0.000003 \
+  --kl-coef 0.05 \
+  --negative-sample-weight 0.65 \
+  --execution-reward-coef 0.25 \
+  --sft-anchor-coef 0.25 \
+  --precision bf16 \
+  --device-kind rocm
+```
+
 ### 2026-07-26 - HF Qwen 1.5B v23 SFT10 Field-Structured Full Eval
 
 Status: production execution gate passed, but checkpoint not promoted because

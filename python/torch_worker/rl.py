@@ -497,7 +497,7 @@ class RlBackend:
                 reference_model_ref,
                 **model_load_kwargs,
             )
-        if quantization is None:
+        if quantization is None and "device_map" not in model_load_kwargs:
             policy_model.to(device)
             if reference_model is not None:
                 reference_model.to(device)

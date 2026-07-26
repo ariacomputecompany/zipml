@@ -12,6 +12,7 @@ from typing import Any
 
 
 TRAINER_REQUIREMENTS = [
+    "accelerate>=1.11,<2",
     "certifi>=2024.6",
     "charset-normalizer>=3.3",
     "filelock>=3.15",
@@ -20,6 +21,7 @@ TRAINER_REQUIREMENTS = [
     "idna>=3.7",
     "numpy>=1.26",
     "packaging>=24.0",
+    "psutil>=5.9",
     "pyyaml>=6.0",
     "regex>=2024.5",
     "requests>=2.32",
@@ -36,6 +38,7 @@ TRAINER_QUANTIZED_REQUIREMENTS = [
 ]
 
 MANAGED_PACKAGE_ROOTS = [
+    "accelerate",
     "bitsandbytes",
     "certifi",
     "charset_normalizer",

@@ -897,7 +897,7 @@ class SftBackend:
             model_ref,
             **model_load_kwargs,
         )
-        if quantization is None:
+        if quantization is None and "device_map" not in model_load_kwargs:
             model.to(device)
         model.train()
         for parameter in model.parameters():
@@ -1918,6 +1918,8 @@ def _hf_model_load_kwargs(
         kwargs["attn_implementation"] = "eager"
     if quantization is None:
         kwargs["dtype"] = dtype
+        if device_kind in {"cuda", "rocm"}:
+            kwargs["device_map"] = {"": _hf_device_map_target(torch_module, device)}
         return kwargs
     kwargs.update(
         _hf_quantized_model_load_kwargs(
@@ -2007,6 +2009,13 @@ def _hf_quantized_device_index(torch_module: Any, device: Any) -> int:
     if index is not None:
         return int(index)
     return int(torch_module.cuda.current_device())
+
+
+def _hf_device_map_target(torch_module: Any, device: Any) -> str:
+    index = getattr(device, "index", None)
+    if index is None:
+        index = int(torch_module.cuda.current_device())
+    return f"cuda:{int(index)}"
 
 
 def _inject_lora_modules(

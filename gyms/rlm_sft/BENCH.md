@@ -77,7 +77,8 @@ Implementation:
   grow a larger student from the `1.5B` seed, then transfer capability with the
   curated SFT/RL/teacher/verifier data.
 - Added `gyms/rlm_sft/plan_qwen_growth.py`, a manifest-producing Qwen growth
-  planner for the first `5B`-class student shape.
+  planner for the first `5B`-class student shape. The default target is now the
+  attention-preserving v3 shape after v1/v2 proved too disruptive.
 
 Generated growth plan:
 
@@ -146,6 +147,53 @@ for path in [
     print(path, 'ran', len(tests), 'tests')
 PY
 ```
+
+### 2026-07-26 - Qwen 5B v3 Warm-Start SFT20
+
+Status: not promoted. This was the first conservative SFT warm-start against
+the attention-preserving grown v3 checkpoint. The run proved that the 5B LoRA
+SFT path loads and trains on ROCm after direct device-map loading was added, but
+the selected checkpoint remains the baseline because generation quality did not
+improve monotonically.
+
+Run:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-qwen5b-grown-v3-warmstart-sft020-lr1e5 \
+  --max-train-samples 48 \
+  --max-eval-samples 8 \
+  --max-optimizer-steps 20 \
+  --eval-every-steps 5 \
+  --checkpoint-every-steps 5 \
+  --export-every-steps 20 \
+  --learning-rate 0.00001 \
+  --precision bf16 \
+  --execution-target rocm
+```
+
+Results on the narrow SFT eval slice:
+
+| Metric | Baseline | Step 20 |
+| --- | ---: | ---: |
+| Eval loss | `4.8425` | `4.8063` |
+| Token accuracy | `30.85%` | `29.79%` |
+| Mean token-F1 | `2.38%` | `2.36%` |
+| JSON valid rate | `33.33%` | `33.33%` |
+| Tool schema valid rate | `0.00%` | `0.00%` |
+| Exact argument match | `0.00%` | `0.00%` |
+| Prompt echo overlap | `22.20%` | `22.53%` |
+
+Interpretation:
+
+- Low-rate LoRA SFT is technically healthy on the grown 5B base but too weak to
+  move the tool surface from this narrow slice.
+- The monotonic selector correctly refused to promote the trained checkpoint.
 
 ### 2026-07-26 - Qwen 1.5B v23 Argument/Action Fidelity SFT20
 

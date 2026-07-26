@@ -1,0 +1,36 @@
+{
+  "architectures": [
+    "Qwen2ForCausalLM"
+  ],
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "eos_token_id": 151643,
+  "hidden_act": "silu",
+  "hidden_size": 1536,
+  "initializer_range": 0.02,
+  "intermediate_size": 24576,
+  "max_position_embeddings": 32768,
+  "max_window_layers": 40,
+  "model_type": "qwen2",
+  "num_attention_heads": 12,
+  "num_hidden_layers": 40,
+  "num_key_value_heads": 2,
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 1000000.0,
+  "sliding_window": 32768,
+  "tie_word_embeddings": true,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.43.1",
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 151936,
+  "zipml_growth": {
+    "seed_hidden_size": 1536,
+    "seed_intermediate_size": 8960,
+    "seed_num_attention_heads": 12,
+    "seed_num_hidden_layers": 28,
+    "seed_num_key_value_heads": 2,
+    "strategy": "overlap_copy_plus_deterministic_new_capacity",
+    "target_name": "zipml-qwen2.5-coder-5b-preserve-attn-grown-from-1.5b"
+  }
+}

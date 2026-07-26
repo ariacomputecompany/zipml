@@ -26,7 +26,7 @@ SEED = {
 }
 
 
-def test_default_growth_shape_is_5b_class_and_monotonic() -> None:
+def test_growth_shape_can_expand_width_and_depth() -> None:
     target = growth.make_target_config(
         SEED,
         hidden_size=2816,
@@ -42,6 +42,27 @@ def test_default_growth_shape_is_5b_class_and_monotonic() -> None:
     assert params["target_total"]["total_parameters"] > 5_000_000_000
     assert params["growth_multiple"] > 3.0
     assert target["hidden_size"] > SEED["hidden_size"]
+    assert target["num_hidden_layers"] > SEED["num_hidden_layers"]
+
+
+def test_default_growth_shape_preserves_attention_geometry() -> None:
+    target = growth.make_target_config(
+        SEED,
+        hidden_size=1536,
+        intermediate_size=24576,
+        layers=40,
+        attention_heads=12,
+        kv_heads=2,
+        target_name="test-5b-preserve-attn",
+    )
+    manifest = growth.build_manifest(SEED, target)
+    params = manifest["parameter_estimate"]
+
+    assert params["target_total"]["total_parameters"] > 4_900_000_000
+    assert target["hidden_size"] == SEED["hidden_size"]
+    assert target["num_attention_heads"] == SEED["num_attention_heads"]
+    assert target["num_key_value_heads"] == SEED["num_key_value_heads"]
+    assert target["intermediate_size"] > SEED["intermediate_size"]
     assert target["num_hidden_layers"] > SEED["num_hidden_layers"]
 
 

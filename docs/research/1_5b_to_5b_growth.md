@@ -50,14 +50,14 @@ Minimum non-regression checks:
 
 ## Initial Target Shape
 
-The first planned student keeps the Qwen2 family contract and grows the seed in
-place:
+The current planned student keeps the Qwen2 family contract and preserves the
+seed attention geometry while growing MLP width and pass-through depth:
 
-- hidden size: `1536 -> 2816`
-- layers: `28 -> 32`
-- attention heads: `12 -> 22`
-- KV heads: `2 -> 11`
-- intermediate size: `8960 -> 15360`
+- hidden size: `1536 -> 1536`
+- layers: `28 -> 40`
+- attention heads: `12 -> 12`
+- KV heads: `2 -> 2`
+- intermediate size: `8960 -> 24576`
 - head dimension: remains `128`
 - vocab, token IDs, RoPE, and context length: inherited from the seed
 
@@ -66,7 +66,7 @@ The planning tool is:
 ```bash
 python3 gyms/rlm_sft/plan_qwen_growth.py \
   --seed-config gyms/rlm_sft/hf-cache/models--Qwen--Qwen2.5-Coder-1.5B/snapshots/df3ce67c0e24480f20468b6ef2894622d69eb73b/config.json \
-  --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v1 \
+  --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v3-preserve-attn \
   --format json
 ```
 
@@ -103,8 +103,53 @@ Current materialized artifact:
 - CPU `AutoModelForCausalLM.from_pretrained` load: passes
 - CPU forward smoke: logits shape `(1, 2, 151936)`, dtype `bfloat16`
 - CPU one-token generate smoke: generated shape `(1, 3)`
-- sampled overlap-copy verification: seed slices are equal in the grown tensors
-  and new capacity has nonzero deterministic initialization
+- v1 sampled overlap-copy verification: seed slices are equal in the grown
+  tensors and new capacity has nonzero deterministic initialization
+
+The v1 random-capacity materialization is structurally valid but behaviorally
+too disrupted for immediate LoRA SFT. The production initializer should preserve
+the seed function more aggressively: zero new width outside the copied overlap
+and make extra layers pass-through by zeroing their attention/MLP projections.
+
+## Baseline Findings
+
+The first two grown shapes proved that structural validity is not enough:
+
+- v1 grew width, KV heads, and depth with normal-initialized new capacity. It
+  loaded and generated, but raw execution was only `20.00%` and exact arguments
+  were `0.00%`.
+- v2 kept the same wide shape but zeroed new capacity and pass-through extra
+  layers. It remained too geometry-shifted: execution stayed `20.00%` and exact
+  arguments stayed `0.00%`.
+
+The useful grown base is v3, which preserves the seed attention geometry and
+grows capacity through MLP width plus pass-through depth:
+
+- hidden size: `1536 -> 1536`
+- layers: `28 -> 40`
+- attention heads: `12 -> 12`
+- KV heads: `2 -> 2`
+- intermediate size: `8960 -> 24576`
+- parameter estimate: `4,983,629,312`
+- tensor count: `482`
+- materialized shards: `10`
+
+Raw v3 is not production-ready, but it is the first grown baseline that behaves
+like an expanded seed instead of a scrambled new model. On the full v22
+field-structured eval, raw v3 reached preference accuracy `57.89%`, raw tool
+match `66.67%`, exact arguments `13.33%`, execution validity `60.00%`, and
+token-F1 `13.84%`.
+
+The first v3 SFT20 warm-start was intentionally conservative and was not
+promoted. It improved loss but did not improve tool exactness and worsened echo
+on the narrow SFT eval, so the selector kept the baseline.
+
+The first v3 RL10 pass was also not promotable, but it moved in the right
+operational direction: execution validity improved `60.00% -> 66.67%`, mean
+execution score improved `0.710 -> 0.733`, token-F1 improved `13.84% -> 14.30%`,
+prompt echo improved `15.09% -> 14.44%`, and preference margin improved
+`1.8618 -> 3.0000`. Preference accuracy dipped `57.89% -> 55.26%`, exact
+arguments stayed `13.33%`, and the execution gate still failed.
 
 ## Current Checkpoint
 
