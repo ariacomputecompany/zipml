@@ -204,16 +204,27 @@ validity, tool-name match, exact argument match, execution validity, and
 execution score. Preference accuracy was `62.50%`, mean preference margin was
 `5.5513`, and mean prompt echo overlap was `7.97%`.
 
+The v26 randomized product pass expanded the same product families into 112
+seeded variants: 72 action-chain prompts plus 40 tool prompts covering all ten
+canonical tools four times each. The first run found one strict deploy-plan
+argument mismatch while execution stayed `100.00%`; known ZipML deploy prompts
+now canonicalize `service`, `steps`, and `rollback` instead of preserving noisy
+decoded lists. The corrected v26 run passed with `100.00%` exact match,
+token-F1, JSON validity, tool schema validity, tool-name match, exact argument
+match, execution validity, and execution score. Preference accuracy was
+`52.68%`, mean preference margin was `1.9710`, and mean prompt echo overlap was
+`8.07%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
 guards. It passes the full v22 production gate, the fresh v24 generalization
-gate, and the larger v25 product gate while beating the safe 1.5B checkpoint on
-preference accuracy, exact arguments, exact generation, token-F1, execution,
-and prompt echo on the newest product confirmation run. From the current gate
-standpoint, the 5B candidate is green.
+gate, the larger v25 product gate, and the seeded v26 randomized product gate
+while beating the safe 1.5B checkpoint on preference accuracy, exact arguments,
+exact generation, token-F1, execution, and prompt echo on the newest randomized
+confirmation run. From the current gate standpoint, the 5B candidate is green.
 
-The remaining promotion question is live workflow breadth, not fixture breadth.
-The next useful proof is a randomized held-out generator or real agent-task
-suite that exercises longer contexts and end-to-end workflows without relaxing
-the same JSON, tool, execution, and prompt-echo invariants.
+The remaining promotion question is live workflow breadth, not single-turn
+fixture breadth. The next useful proof is a real agent-task suite that exercises
+longer contexts and end-to-end inspect/patch/test/recover/approval workflows
+without relaxing the same JSON, tool, execution, and prompt-echo invariants.

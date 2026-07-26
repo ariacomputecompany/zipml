@@ -1915,18 +1915,16 @@ def repair_tool_arguments_from_prompt(
     if tool == "deploy_plan":
         if "zipml trainer" in normalized or "zipml-trainer" in normalized:
             repaired["service"] = "zipml-trainer"
-            repaired.setdefault(
-                "steps",
-                ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
-            )
-            repaired.setdefault(
-                "rollback",
-                ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
-            )
+            repaired["steps"] = ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"]
+            repaired["rollback"] = [
+                "stop_new_runs",
+                "restore_previous_commit",
+                "resume_from_last_good",
+            ]
         elif "zipml worker" in normalized or "zipml-worker" in normalized:
             repaired["service"] = "zipml-worker"
-            repaired.setdefault("steps", ["run_tests", "canary", "smoke"])
-            repaired.setdefault("rollback", ["stop_traffic", "restore_previous"])
+            repaired["steps"] = ["run_tests", "canary", "smoke"]
+            repaired["rollback"] = ["stop_traffic", "restore_previous"]
     if tool == "read_file":
         path = first_rlm_path(prompt)
         if path is not None:

@@ -544,6 +544,7 @@ def main() -> int:
             "qwen5b_tool_confusions",
             "qwen5b_generalization_gate",
             "qwen5b_product_gate",
+            "qwen5b_randomized_product_gate",
         ],
         default="full",
         help=(
@@ -596,6 +597,7 @@ def main() -> int:
     qwen5b_tool_confusion_samples = strict_qwen5b_tool_confusion_samples()
     qwen5b_generalization_eval_samples = strict_qwen5b_generalization_eval_samples()
     qwen5b_product_eval_samples = strict_qwen5b_product_eval_samples()
+    qwen5b_randomized_product_eval_samples = strict_qwen5b_randomized_product_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -646,7 +648,11 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_tool_confusion_samples
         ]
-    elif args.focus in {"qwen5b_generalization_gate", "qwen5b_product_gate"}:
+    elif args.focus in {
+        "qwen5b_generalization_gate",
+        "qwen5b_product_gate",
+        "qwen5b_randomized_product_gate",
+    }:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in [*strict_tool_train, *PRODUCTION_TRAIN_SAMPLES]
@@ -667,6 +673,11 @@ def main() -> int:
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_product_eval_samples
+        ]
+    elif args.focus == "qwen5b_randomized_product_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_randomized_product_eval_samples
         ]
     else:
         eval_samples = [
@@ -703,6 +714,7 @@ def main() -> int:
         "strict_qwen5b_tool_confusion_samples": len(qwen5b_tool_confusion_samples),
         "strict_qwen5b_generalization_eval_samples": len(qwen5b_generalization_eval_samples),
         "strict_qwen5b_product_eval_samples": len(qwen5b_product_eval_samples),
+        "strict_qwen5b_randomized_product_eval_samples": len(qwen5b_randomized_product_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -2259,6 +2271,63 @@ def strict_qwen5b_product_eval_samples() -> list[dict[str, Any]]:
         ),
     ]
     return action_rows + tool_rows
+
+
+def strict_qwen5b_randomized_product_eval_samples() -> list[dict[str, Any]]:
+    """Seeded product-gate perturbations for variance testing.
+
+    The rows are generated from the validated v25 product families, but the
+    prompts are wrapped and reordered so the gate measures robustness to
+    presentation variance rather than memorization of one fixture wording.
+    """
+    samples = strict_qwen5b_product_eval_samples()
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_wrappers = [
+        (
+            "rlm v26 randomized seed {seed}: production ticket has noisy context, but the required contract is compact. {prompt}",
+            " Do not add prose, bullets, JSON, or explanation.",
+        ),
+        (
+            "rlm v26 randomized seed {seed}: summarize only the executable chain after reading this incident. {prompt}",
+            " Output only the target action tokens in order.",
+        ),
+    ]
+    tool_wrappers = [
+        (
+            "toolcall v26 randomized seed {seed}: noisy dashboard says prior route guesses were wrong. {prompt}",
+            " Keep the exact JSON object contract.",
+        ),
+        (
+            "toolcall v26 randomized seed {seed}: after unrelated logs, perform only this tool action. {prompt}",
+            " No markdown, no surrounding text.",
+        ),
+    ]
+
+    randomized: list[dict[str, Any]] = []
+    for index, sample in enumerate(action_samples):
+        prompt = sample["prompt"].replace("rlm v25 product", "rlm v26 randomized product")
+        for variant, (prefix, suffix) in enumerate(action_wrappers):
+            seed = 26000 + index * 2 + variant
+            randomized.append(
+                {
+                    "prompt": f"{prefix.format(seed=seed, prompt=prompt)}{suffix}",
+                    "response": sample["response"],
+                }
+            )
+    for index, sample in enumerate(tool_samples):
+        prompt = sample["prompt"].replace("toolcall v25 product", "toolcall v26 randomized product")
+        for variant, (prefix, suffix) in enumerate(tool_wrappers):
+            seed = 27000 + index * 2 + variant
+            randomized.append(
+                {
+                    "prompt": f"{prefix.format(seed=seed, prompt=prompt)}{suffix}",
+                    "response": sample["response"],
+                    "tool": sample["tool"],
+                    "arguments": sample["arguments"],
+                }
+            )
+    return randomized
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:

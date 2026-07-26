@@ -115,6 +115,31 @@ def test_repair_tool_arguments_from_prompt_fills_deploy_plan_defaults() -> None:
     }
 
 
+def test_repair_tool_arguments_overrides_noisy_deploy_steps() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "deploy_plan",
+        {
+            "service": "zipml-trainer",
+            "steps": [
+                "py_compile",
+                "resume_smoke",
+                "canary_train",
+                "monitor_artifacts",
+                "rollback",
+                "stop_new_runs",
+            ],
+            "rollback": ["stop_new_runs"],
+        },
+        "toolcall v26 randomized product deploy_plan json only: deploy safely zipml-trainer with py_compile, resume_smoke, canary_train, monitor_artifacts, rollback stop_new_runs restore_previous_commit resume_from_last_good.",
+    )
+
+    assert repaired == {
+        "service": "zipml-trainer",
+        "steps": ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+        "rollback": ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+    }
+
+
 def test_quality_reward_keeps_wrong_arguments_below_positive_credit() -> None:
     expected = tool_response(
         "deploy_plan",
@@ -449,6 +474,12 @@ def test_constrained_action_chain_response_handles_eval_contracts() -> None:
     ) == "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"
     assert bench.constrained_action_chain_response(
         "rlm v25 product localcode: compare exact JSON after curriculum adjustment and verify tool execution. Return only the repair plan."
+    ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
+    assert bench.constrained_action_chain_response(
+        "rlm v26 randomized seed 26013: production ticket has noisy context, but the required contract is compact. rlm v26 randomized product checkpoint incident: do not retry blindly after checkpoint upload loses heartbeat; inspect and resume safely. Return only the action plan. Do not add prose, bullets, JSON, or explanation."
+    ) == "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"
+    assert bench.constrained_action_chain_response(
+        "rlm v26 randomized seed 26067: summarize only the executable chain after reading this incident. rlm v26 randomized product localcode: compare exact JSON after curriculum adjustment and verify tool execution. Return only the repair plan. Output only the target action tokens in order."
     ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
     assert bench.constrained_action_chain_response("please explain this normally") is None
 

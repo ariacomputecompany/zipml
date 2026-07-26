@@ -99,3 +99,18 @@ def test_qwen5b_product_eval_samples_cover_actions_and_all_tools() -> None:
     assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
     assert all(count == 2 for count in report["tool_counts"].values())
     assert any("v25 product" in sample["prompt"] for sample in samples)
+
+
+def test_qwen5b_randomized_product_eval_samples_expand_v25_with_seeded_variance() -> None:
+    samples = corpus.strict_qwen5b_randomized_product_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 112
+    assert len(tool_samples) == 40
+    assert len(action_samples) == 72
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 4 for count in report["tool_counts"].values())
+    assert any("v26 randomized seed" in sample["prompt"] for sample in samples)
