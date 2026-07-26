@@ -922,7 +922,7 @@ class SftBackend:
             lr=float(config["learning_rate"]),
             weight_decay=float(config["weight_decay"]),
         )
-        return _LoadedHfSftSession(
+        loaded = _LoadedHfSftSession(
             session_id=session.session_id,
             assets=assets,
             config=config,
@@ -938,6 +938,14 @@ class SftBackend:
                 "injected_module_count": injected,
             },
         )
+        initial_adapter_state_path = config.get("initial_adapter_state_path")
+        if initial_adapter_state_path is not None:
+            self._load_hf_adapter_state(
+                loaded,
+                Path(str(initial_adapter_state_path)).expanduser(),
+                expected_source="initial_adapter_state_path",
+            )
+        return loaded
 
     def _load_hf_dataset(
         self, loaded: _LoadedHfSftSession, storage_uri: str
@@ -1100,20 +1108,55 @@ class SftBackend:
             JsonDict,
             torch_module.load(checkpoint_path, map_location=loaded.device, weights_only=False),
         )
-        if str(persisted.get("update_mode") or "") != "adapter":
-            raise ValueError("hf sft checkpoint must have update_mode adapter")
+        self._load_hf_adapter_state(
+            loaded,
+            checkpoint_path,
+            expected_source="hf sft checkpoint",
+            persisted=persisted,
+        )
+        loaded.optimizer.load_state_dict(persisted["optimizer"])
+        loaded.scheduler_step = int(persisted["scheduler_step"])
+
+    def _load_hf_adapter_state(
+        self,
+        loaded: _LoadedHfSftSession,
+        checkpoint_path: Path,
+        *,
+        expected_source: str,
+        persisted: JsonDict | None = None,
+    ) -> None:
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"{expected_source} does not exist: {checkpoint_path}")
+        if not checkpoint_path.is_file():
+            raise ValueError(f"{expected_source} is not a file: {checkpoint_path}")
+        torch_module = require_torch()
+        payload = (
+            persisted
+            if persisted is not None
+            else cast(
+                JsonDict,
+                torch_module.load(
+                    checkpoint_path,
+                    map_location=loaded.device,
+                    weights_only=False,
+                ),
+            )
+        )
+        if "adapter_state" not in payload:
+            raise ValueError(f"{expected_source} must contain adapter_state")
+        update_mode = payload.get("update_mode")
+        if update_mode is not None and str(update_mode) != "adapter":
+            raise ValueError(f"{expected_source} must have update_mode adapter")
         missing, unexpected = loaded.model.load_state_dict(
-            cast(dict[str, Any], persisted["adapter_state"]),
+            cast(dict[str, Any], payload["adapter_state"]),
             strict=False,
         )
         unexpected_lora = [name for name in unexpected if "lora_" in name]
         if unexpected_lora:
-            raise ValueError(f"hf sft checkpoint had unexpected LoRA tensors {unexpected_lora}")
+            raise ValueError(f"{expected_source} had unexpected LoRA tensors {unexpected_lora}")
         missing_lora = [name for name in missing if "lora_" in name]
         if missing_lora:
-            raise ValueError(f"hf sft checkpoint is missing LoRA tensors {missing_lora}")
-        loaded.optimizer.load_state_dict(persisted["optimizer"])
-        loaded.scheduler_step = int(persisted["scheduler_step"])
+            raise ValueError(f"{expected_source} is missing LoRA tensors {missing_lora}")
 
     def _hf_durable_state_size_bytes(self, loaded: _LoadedHfSftSession) -> int:
         return self._tensor_state_size_bytes(
@@ -1659,7 +1702,10 @@ class SftBackend:
         return {"strict": strict, "leading": leading, "embedded": embedded}
 
     def _tool_json_generation_prefix(self, expected: str) -> str | None:
-        return '{"' if self._expected_tool_schema(self._parse_json_object(expected)) else None
+        if not self._expected_tool_schema(self._parse_json_object(expected)):
+            return None
+        stripped = expected.lstrip()
+        return '{"tool": "' if stripped.startswith('{"tool"') else '{"'
 
     @staticmethod
     def _expected_tool_schema(payload: dict[str, Any] | None) -> bool:

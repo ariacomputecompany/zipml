@@ -238,6 +238,7 @@ def main() -> int:
         for sample in generation_eval_samples
         if expected_tool_schema(parse_json_object(sample["response"]))
     ]
+    generation_eval_profile = generation_sample_profile(generation_eval_samples)
     append_progress(
         progress_path,
         {
@@ -247,6 +248,7 @@ def main() -> int:
             "generation_eval_tool_samples": len(generation_eval_tool_samples),
             "generation_eval_non_tool_samples": len(generation_eval_samples)
             - len(generation_eval_tool_samples),
+            "generation_eval_profile": generation_eval_profile,
         },
     )
     append_progress(
@@ -297,6 +299,7 @@ def main() -> int:
             policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
             rollout_generation_tokens=args.rollout_generation_tokens,
             generation_prompt_tokens=args.generation_prompt_tokens,
+            seed=args.seed + update_index,
         )
         update = run_update(runtime, session_id, update_index, replays, timings)
         update_event = {
@@ -404,6 +407,11 @@ def main() -> int:
         "restored_optimizer_step": None if restored is None else restored["optimizer_step"],
         "download_ms": download_ms,
         "tool_json_prefix_generation": True,
+        "production_gate": production_gate(
+            generation_baseline["generation_metrics"],
+            generation_trained["generation_metrics"],
+        ),
+        "generation_eval_profile": generation_eval_profile,
         "baseline": baseline,
         "trained": trained,
         "generation_baseline": generation_baseline,
@@ -872,7 +880,7 @@ def tool_contrast_distractors(response: str) -> list[str]:
 
 
 def tool_response(tool: str, arguments: dict[str, Any]) -> str:
-    return json.dumps({"tool": tool, "arguments": arguments}, sort_keys=True)
+    return json.dumps({"tool": tool, "arguments": arguments}, separators=(",", ": "))
 
 
 def repo_name_from_rlm_path(path: str) -> str:
@@ -935,6 +943,7 @@ def build_replays(
     policy_rollout_samples_per_update: int,
     rollout_generation_tokens: int,
     generation_prompt_tokens: int,
+    seed: int,
 ) -> list[dict[str, Any]]:
     loaded = runtime.rl.loaded_hf_sessions[session_id]
     replays: list[dict[str, Any]] = []
@@ -946,6 +955,7 @@ def build_replays(
         ),
         max_generation_tokens=rollout_generation_tokens,
         generation_prompt_tokens=generation_prompt_tokens,
+        seed=seed,
     )
     task_candidates: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
     logprob_pairs: list[tuple[str, str]] = []
@@ -1013,13 +1023,20 @@ def build_policy_generations(
     max_policy_generations: int,
     max_generation_tokens: int,
     generation_prompt_tokens: int,
+    seed: int,
 ) -> dict[int, str]:
     if max_policy_generations <= 0:
         return {}
     output: dict[int, str] = {}
+    selected_indexes = select_policy_generation_task_indexes(
+        tasks,
+        limit=max_policy_generations,
+        seed=seed,
+    )
     loaded.policy_model.eval()
     try:
-        for task_index, task in enumerate(tasks[:max_policy_generations]):
+        for task_index in selected_indexes:
+            task = tasks[task_index]
             forced_prefix = tool_json_generation_prefix(str(task["target"]))
             generated = generate_response(
                 loaded,
@@ -1033,6 +1050,54 @@ def build_policy_generations(
     finally:
         loaded.policy_model.train()
     return output
+
+
+def select_policy_generation_task_indexes(
+    tasks: list[dict[str, Any]],
+    *,
+    limit: int,
+    seed: int,
+) -> list[int]:
+    if limit <= 0 or not tasks:
+        return []
+    rng = random.Random(seed)
+    tool_indexes: dict[str, list[int]] = {}
+    non_tool_indexes: list[int] = []
+    for index, task in enumerate(tasks):
+        payload = parse_json_object(str(task.get("target") or ""))
+        if expected_tool_schema(payload):
+            assert payload is not None
+            tool_indexes.setdefault(str(payload["tool"]), []).append(index)
+        else:
+            non_tool_indexes.append(index)
+    for indexes in tool_indexes.values():
+        rng.shuffle(indexes)
+    rng.shuffle(non_tool_indexes)
+
+    selected: list[int] = []
+    tool_names = sorted(tool_indexes)
+    while len(selected) < limit and tool_names:
+        progressed = False
+        for tool_name in tool_names:
+            indexes = tool_indexes[tool_name]
+            if indexes and len(selected) < limit:
+                selected.append(indexes.pop())
+                progressed = True
+        if not progressed:
+            break
+    for index in non_tool_indexes:
+        if len(selected) >= limit:
+            break
+        selected.append(index)
+    if len(selected) < limit:
+        remainder = [
+            index
+            for indexes in tool_indexes.values()
+            for index in indexes
+        ]
+        rng.shuffle(remainder)
+        selected.extend(remainder[: limit - len(selected)])
+    return selected[:limit]
 
 
 def build_replay_candidates(
@@ -1087,14 +1152,23 @@ def quality_reward(score: dict[str, Any], *, execution_reward_coef: float) -> fl
             return -1.0
         if bool(score.get("json_object_match")):
             return 1.0
-        reward = -0.35 + (0.35 * float(score.get("token_f1") or 0.0))
         if bool(score.get("tool_schema_expected")):
             if not bool(score.get("tool_schema_valid")):
-                return -0.85
-            reward += 0.35 if bool(score.get("tool_name_match")) else -0.35
-            reward += 0.50 if bool(score.get("arguments_match")) else -0.30
+                return -0.95
+            if not bool(score.get("tool_name_match")):
+                return -0.90
+            if not bool(score.get("arguments_match")):
+                reward = -0.55 + (0.25 * float(score.get("token_f1") or 0.0))
+                if bool(score.get("execution_valid")):
+                    reward += execution_reward_coef * float(score.get("execution_score") or 0.0)
+                reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
+                return max(-0.85, min(0.0, reward))
+            reward = 0.75 + (0.10 * float(score.get("token_f1") or 0.0))
             if bool(score.get("execution_valid")):
                 reward += execution_reward_coef * float(score.get("execution_score") or 0.0)
+            reward -= 0.20 * float(score.get("prompt_echo_overlap") or 0.0)
+            return max(-1.0, min(1.0, reward))
+        reward = -0.35 + (0.35 * float(score.get("token_f1") or 0.0))
         reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
         return max(-1.0, min(1.0, reward))
 
@@ -1429,6 +1503,46 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
     }
 
 
+
+def generation_sample_profile(samples: list[dict[str, str]]) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    non_tool = 0
+    for sample in samples:
+        payload = parse_json_object(sample["response"])
+        if expected_tool_schema(payload):
+            assert payload is not None
+            tool = str(payload["tool"])
+            counts[tool] = counts.get(tool, 0) + 1
+        else:
+            non_tool += 1
+    return {"tools": dict(sorted(counts.items())), "non_tool": non_tool}
+
+
+def production_gate(
+    baseline_metrics: dict[str, float],
+    trained_metrics: dict[str, float],
+) -> dict[str, Any]:
+    thresholds = {
+        "json_valid_rate": 1.0,
+        "strict_json_boundary_rate": 1.0,
+        "tool_schema_valid_rate": 0.95,
+        "tool_name_match_rate": 0.95,
+        "argument_match_rate": 0.50,
+        "execution_valid_rate": 0.95,
+    }
+    checks = {
+        name: float(trained_metrics.get(name, 0.0)) >= threshold
+        for name, threshold in thresholds.items()
+    }
+    checks["token_f1_non_regression"] = float(
+        trained_metrics.get("mean_token_f1", 0.0)
+    ) >= float(baseline_metrics.get("mean_token_f1", 0.0))
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "thresholds": thresholds,
+    }
+
 def normalize_text(value: str) -> str:
     return " ".join(str(value).strip().split())
 
@@ -1452,7 +1566,10 @@ def json_boundary_score(expected: dict[str, Any] | None, generated: str) -> dict
 
 
 def tool_json_generation_prefix(expected: str) -> str | None:
-    return '{"' if expected_tool_schema(parse_json_object(expected)) else None
+    if not expected_tool_schema(parse_json_object(expected)):
+        return None
+    stripped = expected.lstrip()
+    return '{"tool": "' if stripped.startswith('{"tool"') else '{"'
 
 
 def expected_tool_schema(payload: dict[str, Any] | None) -> bool:

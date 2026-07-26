@@ -16,6 +16,68 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen v21 Arg-Strict RL 25-Update Probe
+
+Status: not promoted. This pass resumed from the v21 production-gate smoke
+checkpoint and made wrong tool-call arguments non-positive even when they were
+executable, so exact argument parity could not be rewarded accidentally.
+
+Checkpoint input:
+
+```bash
+gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt
+```
+
+Output checkpoint:
+
+```bash
+gyms/rlm_rl/run-hf-hard-v21-arg-strict-rl-025/artifacts/checkpoints/hf-rl-ckpt-step-000667/training_state.pt
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `44.74%` | `47.37%` | `+5.88%` |
+| Mean reward margin | `-24.9390` | `-22.1563` | `+2.7826` |
+| Target logprob mean | `-99.8341` | `-96.8640` | `+2.9701` |
+| Generation token-F1 | `34.03%` | `32.53%` | `-4.41%` |
+| Generation exact match | `5.00%` | `5.00%` | `0.00%` |
+| JSON valid rate | `100.00%` | `90.00%` | `-10.00%` |
+| Tool schema valid rate | `80.00%` | `70.00%` | `-12.50%` |
+| Tool name match rate | `80.00%` | `70.00%` | `-12.50%` |
+| Exact argument match rate | `10.00%` | `10.00%` | `0.00%` |
+| Execution valid rate | `80.00%` | `70.00%` | `-12.50%` |
+| Mean update latency | `15866.55ms` | - | - |
+| P95 update latency | `16785.21ms` | - | - |
+| Wall clock | `860460.50ms` | - | - |
+
+Production gate:
+
+- Failed.
+- Passing checks: strict JSON boundary.
+- Failing checks: JSON validity, tool schema validity, tool-name match,
+  exact argument match, execution validity, and token-F1 non-regression.
+
+Interpretation:
+
+- The stricter reward improved preference ranking and target logprob, which
+  proves the optimizer can move the scoring surface in the intended direction.
+- The improvement did not transfer to greedy generation. Generation regressed
+  on JSON/tool/execution metrics, so this checkpoint is not production-safe.
+- The first-principles bottleneck is now representation and decoding, not just
+  reward pressure: the model can prefer good completions when shown candidates
+  but still falls into stale malformed tool-call attractors when generating.
+
+Next direction:
+
+- Do not scale this exact run family blindly.
+- Split tool-call production into a structured tool/JSON surface plus model
+  argument filling and action-quality training.
+- Keep exact argument parity as a research metric, but also report execution
+  validity separately because many exact-arg misses are safe executable
+  alternatives rather than malformed calls.
+
 
 ### 2026-07-23 - Runtime Throughput Refactor Status
 

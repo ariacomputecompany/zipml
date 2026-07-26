@@ -49,6 +49,7 @@ def main() -> int:
     parser.add_argument("--max-optimizer-steps", type=int)
     parser.add_argument("--additional-optimizer-steps", type=int)
     parser.add_argument("--resume-checkpoint-path", type=Path)
+    parser.add_argument("--initial-adapter-state-path", type=Path)
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--eval-every-steps", type=int, default=0)
     parser.add_argument("--progress-every-steps", type=int, default=0)
@@ -134,6 +135,7 @@ def main() -> int:
         adapter_rank=args.adapter_rank,
         adapter_alpha=args.adapter_alpha,
         trust_remote_code=args.trust_remote_code,
+        initial_adapter_state_path=args.initial_adapter_state_path,
         timings=timings,
         work_dir=work_dir,
     )
@@ -420,6 +422,11 @@ def main() -> int:
         "max_optimizer_steps": args.max_optimizer_steps,
         "additional_optimizer_steps": args.additional_optimizer_steps,
         "resume": resume,
+        "initial_adapter_state_path": (
+            None
+            if args.initial_adapter_state_path is None
+            else str(args.initial_adapter_state_path.resolve())
+        ),
         "eval_every_steps": args.eval_every_steps,
         "progress_every_steps": args.progress_every_steps,
         "checkpoint_every_steps": args.checkpoint_every_steps,
@@ -781,9 +788,22 @@ def start_session(
     adapter_rank: int,
     adapter_alpha: float,
     trust_remote_code: bool,
+    initial_adapter_state_path: Path | None,
     timings: dict[str, Any],
     work_dir: Path,
 ) -> str:
+    config = {
+        "learning_rate": learning_rate,
+        "weight_decay": 0.0,
+        "max_grad_norm": 1.0,
+        "warmup_steps": 1,
+        "precision": precision,
+        "execution_target": execution_target,
+        "artifact_root": str(work_dir / "artifacts"),
+    }
+    if initial_adapter_state_path is not None:
+        config["initial_adapter_state_path"] = str(initial_adapter_state_path.resolve())
+
     response = timed_request(
         runtime,
         {
@@ -822,15 +842,7 @@ def start_session(
                         "target_modules": target_modules,
                     },
                 },
-                "config": {
-                    "learning_rate": learning_rate,
-                    "weight_decay": 0.0,
-                    "max_grad_norm": 1.0,
-                    "warmup_steps": 1,
-                    "precision": precision,
-                    "execution_target": execution_target,
-                    "artifact_root": str(work_dir / "artifacts"),
-                },
+                "config": config,
             },
         },
         None,

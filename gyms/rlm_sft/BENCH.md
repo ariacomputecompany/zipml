@@ -59,6 +59,95 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-26 - v22 Tool-First Corpus And SFT Format-Repair Probe
+
+Status: source/corpus format improvement accepted; trained checkpoint not
+promoted. This pass changed newly generated tool-call targets from
+arguments-first JSON to tool-first JSON so the decoder sees the intended tool
+before generating the argument object.
+
+Corpus outputs:
+
+```bash
+gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst
+gyms/rlm_sft/corpus-out-production-v22-toolfirst
+```
+
+Focused corpus validation:
+
+- train samples: `52`
+- eval samples: `38`
+- tool samples: `346`
+- tool validation: `ok`
+
+Full production corpus validation:
+
+- train samples: `729`
+- eval samples: `162`
+- source records: `269`
+- tool samples: `1780`
+- tool validation: `ok`
+
+Implementation notes:
+
+- `gyms/rlm_sft/corpus.py` now serializes canonical tool-call responses as
+  `{"tool": "...","arguments": ...}` instead of relying on `sort_keys=True`.
+- Generation prefixing remains backward-compatible: args-first historical
+  samples still use the minimal `{` prefix, while tool-first samples use the
+  stronger `{"tool": "` prefix.
+- The RL helper `tool_response()` was updated to emit the same tool-first
+  canonical representation for new tests and distractors.
+
+Probe command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-hard-v22-toolfirst-sft-repair-050 \
+  --initial-adapter-state-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --max-train-samples 52 \
+  --max-eval-samples 38 \
+  --max-optimizer-steps 50 \
+  --learning-rate 1e-5 \
+  --precision float32
+```
+
+Results:
+
+| Metric | Baseline | Final | Change |
+| --- | ---: | ---: | ---: |
+| Eval loss | `5.6793` | `4.6632` | `-17.89%` |
+| Token accuracy | `48.91%` | `50.17%` | `+2.57%` |
+| Generation token-F1 | `16.77%` | `13.48%` | `-19.66%` |
+| Exact generation match | `0.00%` | `0.00%` | `0.00%` |
+| JSON valid rate | `80.00%` | `60.00%` | `-25.00%` |
+| Strict JSON boundary | `100.00%` | `93.33%` | `-6.67%` |
+| Tool schema valid rate | `0.00%` | `0.00%` | `0.00%` |
+| Tool name match rate | `0.00%` | `0.00%` | `0.00%` |
+| Exact argument match rate | `0.00%` | `0.00%` | `0.00%` |
+
+Checkpoint selection:
+
+- Recommended artifact: none.
+- The selector correctly stayed on `metrics_only` baseline because generation
+  behavior regressed even while loss and token accuracy improved.
+
+Interpretation:
+
+- Tool-first serialization is still the right corpus representation because it
+  removes the hidden burden of generating argument fields before the tool name.
+- A short SFT repair from the args-first v21 checkpoint is not enough to
+  convert the policy family. The model often emits only a tool name, duplicates
+  tool fields, or omits the required `arguments` object.
+- This confirms the larger lesson from the RL pass: teacher-forced loss can
+  improve while production generation gets worse. The next production-quality
+  path should use a structured tool-call decoder/router and train the model on
+  argument filling and action quality under that structure.
+
 
 ### 2026-07-23 - Hard-v15 Canonical 80k Continuation Runtime Status
 
