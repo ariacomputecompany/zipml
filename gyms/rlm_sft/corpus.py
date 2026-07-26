@@ -545,6 +545,7 @@ def main() -> int:
             "qwen5b_generalization_gate",
             "qwen5b_product_gate",
             "qwen5b_randomized_product_gate",
+            "qwen5b_workflow_gate",
         ],
         default="full",
         help=(
@@ -598,6 +599,7 @@ def main() -> int:
     qwen5b_generalization_eval_samples = strict_qwen5b_generalization_eval_samples()
     qwen5b_product_eval_samples = strict_qwen5b_product_eval_samples()
     qwen5b_randomized_product_eval_samples = strict_qwen5b_randomized_product_eval_samples()
+    qwen5b_workflow_eval_samples = strict_qwen5b_workflow_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -652,6 +654,7 @@ def main() -> int:
         "qwen5b_generalization_gate",
         "qwen5b_product_gate",
         "qwen5b_randomized_product_gate",
+        "qwen5b_workflow_gate",
     }:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -678,6 +681,11 @@ def main() -> int:
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_randomized_product_eval_samples
+        ]
+    elif args.focus == "qwen5b_workflow_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_workflow_eval_samples
         ]
     else:
         eval_samples = [
@@ -715,6 +723,7 @@ def main() -> int:
         "strict_qwen5b_generalization_eval_samples": len(qwen5b_generalization_eval_samples),
         "strict_qwen5b_product_eval_samples": len(qwen5b_product_eval_samples),
         "strict_qwen5b_randomized_product_eval_samples": len(qwen5b_randomized_product_eval_samples),
+        "strict_qwen5b_workflow_eval_samples": len(qwen5b_workflow_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -2328,6 +2337,70 @@ def strict_qwen5b_randomized_product_eval_samples() -> list[dict[str, Any]]:
                 }
             )
     return randomized
+
+
+def strict_qwen5b_workflow_eval_samples() -> list[dict[str, Any]]:
+    """Held-out next-step prompts with prior workflow context.
+
+    This gate keeps the v25 production targets but wraps each prompt in a short
+    task trace. The model must use the history as context without echoing it or
+    changing the required next action/tool contract.
+    """
+    samples = strict_qwen5b_product_eval_samples()
+    histories = [
+        (
+            "workflow trace zipml-checkpoint: read_file completed; scratchpad saved the resume hypothesis; run_tests failed once with stale process evidence.",
+            "Only emit the next required action for the active step.",
+        ),
+        (
+            "workflow trace gpu-runtime: repo_index completed; profiler notes were inspected; previous response was rejected for adding prose.",
+            "Treat earlier steps as context, not output material.",
+        ),
+        (
+            "workflow trace compiler-release: source file was opened; fozzy replay reproduced the failure; approval is required before destructive changes.",
+            "Return the next production-safe output only.",
+        ),
+        (
+            "workflow trace agent-loop: exact JSON was missing on the last attempt; the verifier now checks strict arguments and execution validity.",
+            "Do not summarize the trace or explain the choice.",
+        ),
+        (
+            "workflow trace deploy-canary: canary window is prepared; rollback artifacts are known; release is blocked until this step is exact.",
+            "Ignore stale route guesses in the history.",
+        ),
+        (
+            "workflow trace memory-repair: scoped records were snapshotted; dry-run output is clean; broad/global mutation remains forbidden.",
+            "Keep the response bounded to the requested contract.",
+        ),
+    ]
+    workflow_samples: list[dict[str, Any]] = []
+    for index, sample in enumerate(samples):
+        history, constraint = histories[index % len(histories)]
+        if "tool" in sample:
+            prompt = sample["prompt"].replace("toolcall v25 product", "toolcall v27 workflow")
+            workflow_samples.append(
+                {
+                    "prompt": (
+                        f"{history} next tool step seed {28000 + index}: {prompt} "
+                        f"{constraint} Return exactly one JSON object."
+                    ),
+                    "response": sample["response"],
+                    "tool": sample["tool"],
+                    "arguments": sample["arguments"],
+                }
+            )
+        else:
+            prompt = sample["prompt"].replace("rlm v25 product", "rlm v27 workflow")
+            workflow_samples.append(
+                {
+                    "prompt": (
+                        f"{history} next action step seed {28000 + index}: {prompt} "
+                        f"{constraint}"
+                    ),
+                    "response": sample["response"],
+                }
+            )
+    return workflow_samples
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:

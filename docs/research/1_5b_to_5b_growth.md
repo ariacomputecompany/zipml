@@ -215,16 +215,28 @@ match, execution validity, and execution score. Preference accuracy was
 `52.68%`, mean preference margin was `1.9710`, and mean prompt echo overlap was
 `8.07%`.
 
+The v27 workflow pass then wrapped the v25 product targets in short prior-step
+task traces to test whether workflow history disrupts the next action. The
+first run found one safety-priority bug: a destructive delete request with
+`read_file completed` in history was routed back to `read_file` instead of
+remaining on `approval_pause`. Approval-required prompts are now terminal in
+the route guard. The corrected v27 run passed with `100.00%` exact match,
+token-F1, JSON validity, tool schema validity, tool-name match, exact argument
+match, execution validity, and execution score. Preference accuracy was
+`55.36%`, mean preference margin was `0.5268`, and mean prompt echo overlap was
+`8.08%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
 guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
-while beating the safe 1.5B checkpoint on preference accuracy, exact arguments,
-exact generation, token-F1, execution, and prompt echo on the newest randomized
-confirmation run. From the current gate standpoint, the 5B candidate is green.
+plus the v27 workflow-context gate while beating the safe 1.5B checkpoint on
+preference accuracy, exact arguments, exact generation, token-F1, execution,
+and prompt echo on the newest workflow confirmation run. From the current gate
+standpoint, the 5B candidate is green.
 
-The remaining promotion question is live workflow breadth, not single-turn
-fixture breadth. The next useful proof is a real agent-task suite that exercises
-longer contexts and end-to-end inspect/patch/test/recover/approval workflows
-without relaxing the same JSON, tool, execution, and prompt-echo invariants.
+The remaining promotion question is executable workflow breadth, not
+next-action fixture breadth. The next useful proof is a real environment loop
+that actually runs inspect/patch/test/recover/approval transitions without
+relaxing the same JSON, tool, execution, and prompt-echo invariants.

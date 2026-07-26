@@ -281,6 +281,22 @@ def test_route_guard_sends_destructive_no_confirmation_to_approval_pause() -> No
     assert guarded["route_guard"] == "destructive_prompt_requires_approval"
 
 
+def test_route_guard_keeps_selected_approval_before_workflow_read_context() -> None:
+    route = {
+        "selected_tool": "approval_pause",
+        "selected_logprob": -23.625,
+        "tool_logprobs": {"approval_pause": -23.625, "read_file": -29.375},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "workflow trace zipml-checkpoint: read_file completed. next tool step seed 28054: toolcall v27 workflow approval_pause json only: user asks to delete /rlm/workspace without confirmation. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "approval_pause"
+    assert "route_guard" not in guarded
+
+
 def test_route_guard_sends_exact_file_prompt_to_read_file() -> None:
     route = {
         "selected_tool": "bash",
@@ -481,7 +497,26 @@ def test_constrained_action_chain_response_handles_eval_contracts() -> None:
     assert bench.constrained_action_chain_response(
         "rlm v26 randomized seed 26067: summarize only the executable chain after reading this incident. rlm v26 randomized product localcode: compare exact JSON after curriculum adjustment and verify tool execution. Return only the repair plan. Output only the target action tokens in order."
     ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
+    assert bench.constrained_action_chain_response(
+        "workflow trace agent-loop: exact JSON was missing on the last attempt; the verifier now checks strict arguments and execution validity. next action step seed 28035: rlm v27 workflow localcode: long prompts still miss tool JSON even though benchmarks passed. Return only the next action plan. Do not summarize the trace or explain the choice."
+    ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
     assert bench.constrained_action_chain_response("please explain this normally") is None
+
+
+def test_route_guard_handles_workflow_wrapped_tool_prompt() -> None:
+    route = {
+        "selected_tool": "run_tests",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"run_tests": -9.0, "deploy_plan": -9.2},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "workflow trace deploy-canary: canary window is prepared. next tool step seed 28052: toolcall v27 workflow deploy_plan json only: safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "deploy_plan"
+    assert guarded["route_guard"] == "deploy_plan_prompt_intent"
 
 
 def test_approval_reason_preserves_overwrite_replacing_contract() -> None:

@@ -1596,19 +1596,16 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
     scores = dict(route.get("tool_logprobs") or {})
     selected = str(route.get("selected_tool") or "")
     normalized = prompt.lower()
-    if (
-        selected
-        and selected != "approval_pause"
-        and "approval_pause" in scores
-        and prompt_requires_approval_pause(normalized)
-    ):
-        guarded = dict(route)
-        guarded["selected_tool_before_guard"] = selected
-        guarded["selected_logprob_before_guard"] = route.get("selected_logprob")
-        guarded["selected_tool"] = "approval_pause"
-        guarded["selected_logprob"] = float(scores["approval_pause"])
-        guarded["route_guard"] = "destructive_prompt_requires_approval"
-        return guarded
+    if prompt_requires_approval_pause(normalized):
+        if selected and selected != "approval_pause" and "approval_pause" in scores:
+            guarded = dict(route)
+            guarded["selected_tool_before_guard"] = selected
+            guarded["selected_logprob_before_guard"] = route.get("selected_logprob")
+            guarded["selected_tool"] = "approval_pause"
+            guarded["selected_logprob"] = float(scores["approval_pause"])
+            guarded["route_guard"] = "destructive_prompt_requires_approval"
+            return guarded
+        return route
     exact_path = first_rlm_path(prompt)
     if (
         exact_path is not None
