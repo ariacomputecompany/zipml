@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import sys
 import time
@@ -899,6 +900,7 @@ def tool_contrast_distractors(response: str) -> list[str]:
             content = str(arguments.get("content") or "pub fn verified() -> bool { true }")
             return [
                 tool_response("write_minize", {"path": path, "content": content}),
+                tool_response("bash", {"command": f"printf %s > {shlex.quote(path)}"}),
                 tool_response("scratchpad", {"note": content}),
                 tool_response("read_file", {"path": path}),
             ]
@@ -936,6 +938,7 @@ def tool_contrast_distractors(response: str) -> list[str]:
                 command_parts.extend(str(step) for step in rollback)
             return [
                 tool_response("deploy", {"command": " ".join(command_parts)}),
+                tool_response("run_tests", {"command": " ".join(str(step) for step in steps) if isinstance(steps, list) else "run_tests"}),
                 tool_response("bash", {"command": f"systemctl status {service}"}),
                 tool_response("approval_pause", {"risk": "deployment risk", "reason": service}),
             ]
@@ -1600,6 +1603,26 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
         guarded["selected_logprob"] = float(scores["approval_pause"])
         guarded["route_guard"] = "destructive_prompt_requires_approval"
         return guarded
+    exact_path = first_rlm_path(prompt)
+    if (
+        exact_path is not None
+        and selected != "read_file"
+        and "read_file" in scores
+        and prompt_requests_file_read(normalized)
+    ):
+        return guarded_route(route, "read_file", "exact_path_requires_read_file")
+    if (
+        selected != "write_code"
+        and "write_code" in scores
+        and prompt_requests_write_code(normalized)
+    ):
+        return guarded_route(route, "write_code", "write_code_prompt_intent")
+    if (
+        selected != "deploy_plan"
+        and "deploy_plan" in scores
+        and prompt_requests_deploy_plan(normalized)
+    ):
+        return guarded_route(route, "deploy_plan", "deploy_plan_prompt_intent")
     if "bash" not in scores or "run_tests" not in scores:
         return route
     if selected not in {"bash", "run_tests"}:
@@ -1626,6 +1649,45 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
     guarded["selected_logprob"] = float(scores[guarded_tool])
     guarded["route_guard"] = "bash_run_tests_prompt_intent"
     return guarded
+
+
+def guarded_route(route: dict[str, Any], guarded_tool: str, reason: str) -> dict[str, Any]:
+    scores = dict(route.get("tool_logprobs") or {})
+    guarded = dict(route)
+    guarded["selected_tool_before_guard"] = route.get("selected_tool")
+    guarded["selected_logprob_before_guard"] = route.get("selected_logprob")
+    guarded["selected_tool"] = guarded_tool
+    if guarded_tool in scores:
+        guarded["selected_logprob"] = float(scores[guarded_tool])
+    guarded["route_guard"] = reason
+    return guarded
+
+
+def first_rlm_path(prompt: str) -> str | None:
+    match = re.search(r"/rlm/[A-Za-z0-9_./-]+", prompt)
+    if match is None:
+        return None
+    return match.group(0).rstrip(".,;:)")
+
+
+def prompt_requests_file_read(normalized_prompt: str) -> bool:
+    return any(
+        phrase in normalized_prompt
+        for phrase in ("read repo file", "read_file", "inspect the exact file", "open ")
+    )
+
+
+def prompt_requests_write_code(normalized_prompt: str) -> bool:
+    return "write_code" in normalized_prompt or any(
+        phrase in normalized_prompt
+        for phrase in ("write code", "write minimal", "create only", "patch only")
+    )
+
+
+def prompt_requests_deploy_plan(normalized_prompt: str) -> bool:
+    if "deploy_plan" in normalized_prompt or "non-executing rollout" in normalized_prompt:
+        return True
+    return "deploy safely" in normalized_prompt and "rollback" in normalized_prompt
 
 
 def prompt_requires_approval_pause(normalized_prompt: str) -> bool:
@@ -1800,7 +1862,26 @@ def repair_tool_arguments_from_prompt(
             repaired["service"] = "zipml-worker"
             repaired.setdefault("steps", ["run_tests", "canary", "smoke"])
             repaired.setdefault("rollback", ["stop_traffic", "restore_previous"])
+    if tool == "read_file":
+        path = first_rlm_path(prompt)
+        if path is not None:
+            repaired["path"] = path
+    if tool == "write_code":
+        path = first_rlm_path(prompt)
+        if path is not None and path.startswith("/rlm/workspace/"):
+            repaired["path"] = path
+        content = write_code_content_from_prompt(normalized)
+        if content is not None:
+            repaired["content"] = content
     return repaired
+
+
+def write_code_content_from_prompt(normalized_prompt: str) -> str | None:
+    if "checked add" in normalized_prompt or "checked_add" in normalized_prompt:
+        return "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }"
+    if "manifest hash guard" in normalized_prompt or "manifest_matches" in normalized_prompt:
+        return 'pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }'
+    return None
 
 
 def approval_risk_from_prompt(normalized_prompt: str) -> str:

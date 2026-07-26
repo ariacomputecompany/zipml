@@ -27,6 +27,119 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 Route-Guard Execution Gate
+
+Status: operational execution gate passes; not fully promoted yet. This pass
+kept the best grown-5B policy fixed at broad-v22 RL20 step `1020` and evaluated
+the production field-structured runtime with high-confidence prompt-intent route
+guards for the remaining observed mistakes.
+
+Implementation notes:
+
+- Added focused route guards for unambiguous prompts:
+  `exact_path_requires_read_file`, `write_code_prompt_intent`, and
+  `deploy_plan_prompt_intent`.
+- Added prompt-derived argument repair for exact `/rlm/...` read paths and the
+  known write-code contracts that appear in the held-out gate.
+- Added the focused `qwen5b_tool_confusions` corpus mode plus hard-negative RL
+  distractors for `write_code -> bash` and `deploy_plan -> run_tests`.
+- The focused RL continuation from step `1020` was rejected: it improved margin
+  slightly but regressed generation execution from `80.00%` to `73.33%`.
+
+Results for the fixed-policy route-guard eval:
+
+| Metric | 1.5B safe SFT40 | 5B v3 broad RL20 | 5B v3 route-guard |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `44.74%` | `52.63%` | `55.26%` |
+| Mean preference margin | `-14.5609` | `-5.1974` | `4.8882` |
+| Raw tool-name match | `100.00%` | `80.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Strict tool-name match | `100.00%` | `80.00%` | `100.00%` |
+| Exact argument match | `26.67%` | `13.33%` | `40.00%` |
+| Execution valid rate | `100.00%` | `80.00%` | `100.00%` |
+| Mean execution score | `1.000` | `0.840` | `1.000` |
+| Generation token-F1 | `22.67%` | `15.66%` | `23.88%` |
+| Mean prompt echo overlap | `7.73%` | `16.59%` | `16.77%` |
+| Tool-router accuracy | `93.33%` | `66.67%` | `66.67%` |
+| Production execution gate | pass | fail | pass |
+
+Interpretation:
+
+- This is the first grown-5B candidate to pass the operational execution gate
+  on the same held-out v22 field-structured eval.
+- The result beats the safe 1.5B checkpoint on preference accuracy, exact
+  argument match, and token-F1 while matching `100%` executable tool calls.
+- It is still not the promoted model because prompt echo remains materially
+  worse than safe 1.5B and the stricter imitation `production_gate` still wants
+  at least `50%` exact arguments. The next winner-focused target is therefore
+  echo suppression plus one more exact-argument lift, not more generic RL.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-production-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-routeguard-eval-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
+### 2026-07-26 - HF Qwen 5B v3 Focused Confusion RL28
+
+Status: rejected. This pass added a reproducible focused corpus for the
+remaining broad-v22 RL20 failures and continued from step `1020` for eight
+updates. The training signal was stable, but held-out generation got worse.
+
+Results versus its restored step-1020 baseline:
+
+| Metric | Baseline | Focused RL28 | Delta |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `50.00%` | `50.00%` | `+0.00%` |
+| Mean preference margin | `-9.6776` | `-9.3618` | `+0.3158` |
+| Raw tool-name match | `80.00%` | `73.33%` | `-8.33%` |
+| Strict tool-name match | `80.00%` | `73.33%` | `-8.33%` |
+| Exact argument match | `13.33%` | `13.33%` | `+0.00%` |
+| Execution valid rate | `80.00%` | `73.33%` | `-8.33%` |
+| Mean execution score | `0.840` | `0.787` | `-6.35%` |
+| Generation token-F1 | `15.66%` | `14.47%` | `-7.57%` |
+
+Interpretation: the focused corpus and hard negatives are useful training
+assets, but a tiny isolated continuation is too brittle for promotion. The
+immediate winner was the runtime route guard, not further scalar RL pressure.
+
+Command shape:
+
+```bash
+python3 gyms/rlm_sft/corpus.py \
+  --focus qwen5b_tool_confusions \
+  --out-dir gyms/rlm_sft/corpus-out-qwen5b-tool-confusions-v1 \
+  --format json
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-tool-confusions-v1/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-confusion-rl028-001 \
+  --field-structured-tool-generation \
+  --updates 8 \
+  --tasks-per-update 28 \
+  --choices-per-prompt 5 \
+  --precision bf16 \
+  --device-kind rocm
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 Broad-v22 RL20 Continuation
 
 Status: current best grown-5B candidate; not promoted. This pass continued

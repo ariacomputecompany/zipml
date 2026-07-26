@@ -52,3 +52,15 @@ def test_argument_action_fidelity_rows_are_tool_first_json() -> None:
         payload = json.loads(sample["response"])
         assert list(payload) == ["tool", "arguments"]
         assert payload["tool"] == sample["tool"]
+
+
+def test_qwen5b_tool_confusion_samples_target_remaining_pairs() -> None:
+    samples = corpus.strict_qwen5b_tool_confusion_samples()
+    tools = {sample["tool"] for sample in samples}
+    report = corpus.validate_tool_samples(samples)
+
+    assert report["ok"]
+    assert len(samples) == 28
+    assert {"read_file", "bash", "write_code", "deploy_plan", "run_tests"} <= tools
+    assert any("do not use bash echo" in sample["prompt"] for sample in samples)
+    assert any("Do not use run_tests" in sample["prompt"] for sample in samples)

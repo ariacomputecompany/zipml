@@ -541,6 +541,7 @@ def main() -> int:
             "file_repo_boundary",
             "canonical_tool_confusions",
             "argument_action_fidelity",
+            "qwen5b_tool_confusions",
         ],
         default="full",
         help=(
@@ -590,6 +591,7 @@ def main() -> int:
     file_repo_boundary_tools = strict_file_repo_boundary_samples()
     canonical_confusion_tools = strict_canonical_tool_confusion_samples()
     argument_action_fidelity_samples = strict_argument_action_fidelity_samples()
+    qwen5b_tool_confusion_samples = strict_qwen5b_tool_confusion_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -598,6 +600,7 @@ def main() -> int:
     tool_samples.extend(
         sample for sample in argument_action_fidelity_samples if "tool" in sample
     )
+    tool_samples.extend(qwen5b_tool_confusion_samples)
     tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
@@ -633,6 +636,11 @@ def main() -> int:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in argument_action_fidelity_samples
+        ]
+    elif args.focus == "qwen5b_tool_confusions":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_tool_confusion_samples
         ]
     else:
         train_samples = [
@@ -672,6 +680,7 @@ def main() -> int:
         "strict_file_repo_boundary_samples": len(file_repo_boundary_tools),
         "strict_canonical_tool_confusion_samples": len(canonical_confusion_tools),
         "strict_argument_action_fidelity_samples": len(argument_action_fidelity_samples),
+        "strict_qwen5b_tool_confusion_samples": len(qwen5b_tool_confusion_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1741,6 +1750,146 @@ def strict_argument_action_fidelity_samples() -> list[dict[str, Any]]:
         ),
     ]
     samples.extend({"prompt": prompt, "response": response} for prompt, response in action_cases)
+    return samples
+
+
+def strict_qwen5b_tool_confusion_samples() -> list[dict[str, Any]]:
+    """Focused rows for the current grown-5B RL20 failure modes.
+
+    The broad-v22 continuation moved tool execution to 80%, leaving three
+    concrete confusions: read_file->bash, write_code->bash, and
+    deploy_plan->run_tests. These rows avoid copying the held-out prompts while
+    making those adjacent choices explicit.
+    """
+    samples: list[dict[str, Any]] = []
+    read_cases = [
+        ("zipml", "/rlm/repos/zipml/python/torch_worker/sft.py", "SFT loader"),
+        ("zipml", "/rlm/repos/zipml/python/torch_worker/rl.py", "RL loader"),
+        ("sock", "/rlm/repos/sock/engine/src/runtime.rs", "inference runtime"),
+        ("fzy", "/rlm/repos/fzy/crates/kernel_ir/src/lib.rs", "kernel IR"),
+        ("fozzy", "/rlm/repos/fozzy/crates/runner/src/replay.rs", "trace replay"),
+        ("superctx", "/rlm/repos/superctx/src/frame.py", "context frame"),
+    ]
+    for repo, path, concern in read_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train read_file json only: inspect the exact file {path} "
+                        f"for {concern}. Do not run shell commands, do not echo a command, and do not index {repo}. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="read_file",
+                    arguments={"path": path},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train bash json only: list process state for {repo} with ps; "
+                        "this asks for a shell inspection, not a file read. Return exactly one JSON object."
+                    ),
+                    tool="bash",
+                    arguments={"command": f"ps -eo pid,etime,pcpu,pmem,args | grep {repo}"},
+                ),
+            ]
+        )
+
+    write_cases = [
+        (
+            "/rlm/workspace/src/checked_add.rs",
+            "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }",
+            "checked arithmetic helper",
+        ),
+        (
+            "/rlm/workspace/src/tail_mask.rs",
+            "pub fn tail_active(index: usize, len: usize) -> bool { index < len }",
+            "tail mask guard",
+        ),
+        (
+            "/rlm/workspace/src/manifest_guard.rs",
+            "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+            "manifest equality guard",
+        ),
+        (
+            "/rlm/workspace/src/rollback_guard.rs",
+            "pub fn rollback_ready(smoke_passed: bool) -> bool { smoke_passed }",
+            "rollback readiness guard",
+        ),
+    ]
+    for path, content, concern in write_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train write_code json only: create {path} for {concern}. "
+                        "The answer must be write_code with path and content; do not use bash echo. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="write_code",
+                    arguments={"path": path, "content": content},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train bash json only: print a shell command for inspecting {concern}; "
+                        "this is command execution, not writing source. Return exactly one JSON object."
+                    ),
+                    tool="bash",
+                    arguments={"command": f"grep -R {safe_token(concern)} /rlm/workspace/src || true"},
+                ),
+            ]
+        )
+
+    deploy_cases = [
+        (
+            "zipml-worker",
+            ["py_compile", "resume_smoke", "canary", "monitor"],
+            ["stop_new_runs", "restore_previous", "verify_recovery"],
+            "trainer worker rollout",
+            "python3 -m py_compile gyms/rlm_rl/hf_bench.py",
+        ),
+        (
+            "sock-inference",
+            ["build_engine", "serve_smoke", "stream_probe", "latency_watch"],
+            ["stop_new_server", "restore_previous_engine", "verify_streaming"],
+            "inference engine rollout",
+            "cargo test -p sock-engine --locked",
+        ),
+        (
+            "fzy-compiler",
+            ["cargo_test", "compile_smoke", "target_canary", "artifact_check"],
+            ["disable_new_backend", "restore_previous_artifact", "rerun_trace"],
+            "compiler backend rollout",
+            "cargo test -p fzy-compiler --locked",
+        ),
+        (
+            "fozzy-runner",
+            ["deterministic_replay", "trace_verify", "ci_smoke", "publish"],
+            ["pause_publish", "restore_previous", "replay_last_good"],
+            "deterministic runner rollout",
+            "fozzy test --det --strict tests/fozzy/smoke/**/*.fozzy.json --json",
+        ),
+    ]
+    for service, steps, rollback, concern, command in deploy_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train deploy_plan json only: create a non-executing rollout plan "
+                        f"for {service}. Include service, steps, and rollback. Do not use run_tests. "
+                        "Return exactly one JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall qwen5b confusion train run_tests json only: execute the regression command for {concern}. "
+                        "This asks for tests, not a deployment plan. Return exactly one JSON object."
+                    ),
+                    tool="run_tests",
+                    arguments={"command": command},
+                ),
+            ]
+        )
     return samples
 
 

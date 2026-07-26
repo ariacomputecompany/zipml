@@ -163,12 +163,23 @@ under the four-choice contrast setting. It still does not promote because the
 operational gate requires at least `95%` execution validity, exact arguments
 remain `13.33%`, and prompt echo regressed.
 
+The next pass separated model training from runtime routing. A focused
+confusion-only RL continuation from broad-v22 step `1020` was rejected because
+it regressed held-out generation execution `80.00% -> 73.33%`. The useful win
+was a deterministic field-structured route guard for unambiguous prompts. With
+the same fixed step-1020 policy and zero additional updates, route guarding
+raised tool-name match to `100.00%`, execution validity to `100.00%`, execution
+score to `1.000`, exact arguments to `40.00%`, and token-F1 to `23.88%`. This
+is the first grown-5B candidate to pass the operational execution gate, though
+it still is not promoted because prompt echo remains worse than safe 1.5B and
+the stricter imitation gate still requires `50%` exact arguments.
+
 ## Current Checkpoint
 
 The live winner is still the safe `1.5B` SFT40 repaired checkpoint. The best
-grown model is now v3 broad-v22 RL20 at `80.00%` execution validity, but it is
-still below promotion quality. The next production step is a surgical
-continuation focused on the remaining concrete confusions: `read_file -> bash`,
-`write_code -> bash`, and `deploy_plan -> run_tests`. The safe `1.5B`
-checkpoint remains promoted until the grown student passes the same monotonic
-execution and non-regression gates.
+grown model path is now v3 broad-v22 RL20 plus route guarding: it passes the
+operational execution gate and beats safe 1.5B on preference accuracy, exact
+argument match, and token-F1. It is held back by prompt echo, which is still
+`16.77%` versus safe 1.5B's `7.73%`. The next production step is echo
+suppression and one more exact-argument lift, while preserving the new `100%`
+execution gate.

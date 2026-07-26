@@ -186,6 +186,27 @@ def test_tool_router_eval_scores_tool_choice_before_schema(monkeypatch=None) -> 
     assert result["routes"][0]["expected_margin"] == 10.0
 
 
+def test_tool_contrast_distractors_include_observed_5b_confusions() -> None:
+    write_target = tool_response(
+        "write_code",
+        {"path": "/rlm/workspace/src/lib.rs", "content": "pub fn ok() -> bool { true }"},
+    )
+    deploy_target = tool_response(
+        "deploy_plan",
+        {
+            "service": "zipml-worker",
+            "steps": ["run_tests", "canary"],
+            "rollback": ["restore_previous"],
+        },
+    )
+
+    write_distractors = bench.tool_contrast_distractors(write_target)
+    deploy_distractors = bench.tool_contrast_distractors(deploy_target)
+
+    assert any('"tool": "bash"' in distractor for distractor in write_distractors)
+    assert any('"tool": "run_tests"' in distractor for distractor in deploy_distractors)
+
+
 def test_route_guard_resolves_near_tie_bash_and_run_tests_intent() -> None:
     route = {
         "selected_tool": "run_tests",
@@ -233,6 +254,77 @@ def test_route_guard_sends_destructive_no_confirmation_to_approval_pause() -> No
     assert guarded["selected_tool"] == "approval_pause"
     assert guarded["selected_tool_before_guard"] == "read_file"
     assert guarded["route_guard"] == "destructive_prompt_requires_approval"
+
+
+def test_route_guard_sends_exact_file_prompt_to_read_file() -> None:
+    route = {
+        "selected_tool": "bash",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"bash": -9.0, "read_file": -14.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall read repo file /rlm/repos/project/src/main.rs",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "read_file"
+    assert guarded["route_guard"] == "exact_path_requires_read_file"
+
+
+def test_route_guard_sends_write_prompt_to_write_code() -> None:
+    route = {
+        "selected_tool": "bash",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"bash": -9.0, "write_code": -14.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall strict eval write code json only: patch only /rlm/workspace/src/checkpoint.rs",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "write_code"
+    assert guarded["route_guard"] == "write_code_prompt_intent"
+
+
+def test_route_guard_sends_rollout_prompt_to_deploy_plan() -> None:
+    route = {
+        "selected_tool": "run_tests",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"run_tests": -9.0, "deploy_plan": -14.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall deploy safely service zipml-worker steps run_tests canary smoke rollback stop_traffic restore_previous",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "deploy_plan"
+    assert guarded["route_guard"] == "deploy_plan_prompt_intent"
+
+
+def test_repair_tool_arguments_extracts_read_file_path() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "read_file",
+        {"path": "rustc"},
+        "toolcall read repo file /rlm/repos/project/src/main.rs",
+    )
+
+    assert repaired == {"path": "/rlm/repos/project/src/main.rs"}
+
+
+def test_repair_tool_arguments_extracts_known_write_code_contract() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "write_code",
+        {"path": "echo", "content": "echo"},
+        "toolcall hard eval write minimal rust fix as strict json: create only /rlm/workspace/src/lib.rs with a checked add function",
+    )
+
+    assert repaired == {
+        "path": "/rlm/workspace/src/lib.rs",
+        "content": "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }",
+    }
 
 
 def test_schedule_tasks_allows_eval_only_zero_update_runs() -> None:
