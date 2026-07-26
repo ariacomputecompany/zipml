@@ -27,6 +27,74 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen v22 Field-Structured Full Eval
+
+Status: production execution gate passed; checkpoint not promoted because this
+was an eval-only decoder/runtime validation run.
+
+This pass reruns the field-structured decoder over the full v22 held-out eval
+set instead of the earlier 20-sample smoke. The run uses `--updates 0`, resumed
+from the v21 RL checkpoint, so baseline and final metrics are intentionally
+identical. That isolates the runtime decoding path from any extra learner
+movement.
+
+Eval profile:
+
+- `38` held-out eval tasks
+- `38` generation eval samples
+- `15` strict tool-call samples
+- `23` non-tool RLM action-chain samples
+
+Results:
+
+| Metric | Field-structured full eval |
+| --- | ---: |
+| JSON valid rate | `100.00%` |
+| Strict JSON boundary | `100.00%` |
+| Raw tool-name match | `100.00%` |
+| Tool schema valid rate | `100.00%` |
+| Strict tool-name match | `100.00%` |
+| Exact argument match | `13.33%` |
+| Execution valid rate | `100.00%` |
+| Mean execution score | `1.000` |
+| Generation token-F1 | `31.89%` |
+| Mean prompt echo overlap | `8.66%` |
+| Tool-router accuracy | `93.33%` |
+| Tool-router mean margin | `7.0290` |
+
+Production gates:
+
+- `production_execution_gate`: passes.
+- strict imitation `production_gate`: still fails only on exact argument parity.
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v22-field-structured-tool-full-eval-001 \
+  --field-structured-tool-generation \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision float32
+```
+
+Interpretation:
+
+- The small-slice field-structured win survives the full v22 held-out set for
+  operational tool execution. The remaining gap is not JSON, schema, routing,
+  or executable arguments; it is exact imitation of target argument strings and
+  the broader non-tool action-chain quality problem.
+- The harness now supports eval-only `--updates 0` runs, which is the right
+  mode for baseline decoder validation and 1.5B/5B reference comparisons.
+
 ### 2026-07-26 - HF Qwen v22 Field-Structured Tool Generation Smoke
 
 Status: production runtime direction accepted; trained checkpoint not promoted.

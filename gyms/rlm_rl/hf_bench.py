@@ -961,10 +961,10 @@ def schedule_tasks(
     updates: int,
     seed: int,
 ) -> list[list[dict[str, Any]]]:
+    if updates <= 0:
+        return []
     if tasks_per_update <= 0:
         raise ValueError("--tasks-per-update must be positive")
-    if updates <= 0:
-        raise ValueError("--updates must be positive")
     rng = random.Random(seed)
     order = list(range(len(tasks)))
     rng.shuffle(order)

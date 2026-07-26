@@ -198,6 +198,12 @@ def test_route_guard_keeps_run_tests_when_prompt_requests_tests() -> None:
     assert guarded["selected_tool"] == "run_tests"
 
 
+def test_schedule_tasks_allows_eval_only_zero_update_runs() -> None:
+    tasks = [{"id": "a"}]
+
+    assert bench.schedule_tasks(tasks, tasks_per_update=1, updates=0, seed=1337) == []
+
+
 def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() -> None:
     baseline = {
         "mean_token_f1": 0.70,
