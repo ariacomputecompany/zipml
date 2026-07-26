@@ -27,6 +27,85 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 1.5B v22 SFT40 Field-Structured RL Quality 25
+
+Status: not promoted. The run kept the production execution gate green, but it
+regressed generation quality and pairwise preference margin versus the SFT40
+repaired baseline.
+
+This pass continued from the selected 1.5B SFT40 checkpoint with the repaired
+field-structured runtime. It increased contrastive pressure with stronger
+negative samples, a higher execution reward coefficient, and an SFT anchor, to
+test whether broad RL pressure would improve model-owned argument fidelity and
+non-tool action-chain quality after the executor surface was already safe.
+
+Results:
+
+| Metric | SFT40 repaired baseline | RL quality 25 |
+| --- | ---: | ---: |
+| Preference accuracy | `44.74%` | `44.74%` |
+| Mean preference margin | `-14.5609` | `-15.9267` |
+| Raw tool-name match | `100.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` |
+| Strict tool-name match | `100.00%` | `100.00%` |
+| Exact argument match | `26.67%` | `26.67%` |
+| Execution valid rate | `100.00%` | `100.00%` |
+| Mean execution score | `1.000` | `1.000` |
+| Generation token-F1 | `22.67%` | `21.40%` |
+| Mean prompt echo overlap | `7.73%` | `9.58%` |
+| Tool-router accuracy | `93.33%` | `93.33%` |
+| Tool-router mean margin | `6.0885` | `6.5588` |
+
+Production gates:
+
+- `production_execution_gate`: still passes.
+- strict imitation `production_gate`: still fails; exact argument parity did
+  not improve.
+
+Artifacts:
+
+```text
+checkpoint: gyms/rlm_rl/run-hf-qwen15-v22-sft040-field-structured-rl-quality-025-001/artifacts/checkpoints/hf-rl-ckpt-step-000225/training_state.pt
+publication id: hf-rl-policy-000025
+```
+
+Interpretation:
+
+- Broad quality-weighted RL preserved operational tool safety but did not move
+  the target bottleneck. It worsened pairwise margin, reduced generation
+  token-F1, and increased prompt echo.
+- The next optimization should not be more of this generic reward mix. The
+  stronger path is a targeted argument-fidelity and action-chain curriculum:
+  denser canonical `write_code`, `deploy_plan`, `approval_pause`, and
+  `memory_save` argument examples, plus action-chain negatives that distinguish
+  repo inspection, incident response, migration safety, and GPU/compiler plans.
+- The useful abstraction is now clear: the runtime can guarantee executable
+  tool shape, but the model needs higher-resolution supervision for choosing
+  exact arguments and producing non-tool operational plans.
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/checkpoints/hf-ckpt-step-000040/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen15-v22-sft040-field-structured-rl-quality-025-001 \
+  --field-structured-tool-generation \
+  --replay-strategy quality \
+  --reference-model-mode sft_adapter \
+  --negative-sample-weight 0.65 \
+  --execution-reward-coef 0.25 \
+  --sft-anchor-coef 0.35 \
+  --updates 25 \
+  --learning-rate 0.000003 \
+  --kl-coef 0.05 \
+  --precision float32
+```
+
 ### 2026-07-26 - HF Qwen 1.5B v22 SFT40 Field-Structured Repaired Full Eval
 
 Status: production execution gate passed; checkpoint not promoted yet because
