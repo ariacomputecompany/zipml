@@ -1619,6 +1619,11 @@ class SftBackend:
         boundary = self._json_boundary_score(json_expected, generated)
         tool_schema_expected = self._expected_tool_schema(json_expected)
         tool_schema_generated = self._generated_tool_schema(json_generated)
+        raw_tool_name_match = (
+            bool(tool_schema_expected)
+            and isinstance(json_generated, dict)
+            and str(json_expected.get("tool")) == str(json_generated.get("tool"))
+        )
         tool_name_match = (
             bool(tool_schema_expected)
             and bool(tool_schema_generated)
@@ -1639,6 +1644,7 @@ class SftBackend:
             "embedded_json_like": boundary["embedded"],
             "tool_schema_expected": tool_schema_expected,
             "tool_schema_valid": tool_schema_generated if tool_schema_expected else True,
+            "raw_tool_name_match": raw_tool_name_match,
             "tool_name_match": tool_name_match,
             "arguments_match": arguments_match,
             "prompt_echo_overlap": self._prompt_echo_overlap(prompt, generated_norm),
@@ -1657,6 +1663,7 @@ class SftBackend:
                 "embedded_json_like_rate": 0.0,
                 "tool_schema_expected_count": 0.0,
                 "tool_schema_valid_rate": 0.0,
+                "raw_tool_name_match_rate": 0.0,
                 "tool_name_match_rate": 0.0,
                 "argument_match_rate": 0.0,
                 "mean_prompt_echo_overlap": 0.0,
@@ -1674,6 +1681,7 @@ class SftBackend:
             "embedded_json_like_rate": SftBackend._mean_bool(json_scores, "embedded_json_like"),
             "tool_schema_expected_count": float(len(tool_scores)),
             "tool_schema_valid_rate": SftBackend._mean_bool(tool_scores, "tool_schema_valid"),
+            "raw_tool_name_match_rate": SftBackend._mean_bool(tool_scores, "raw_tool_name_match"),
             "tool_name_match_rate": SftBackend._mean_bool(tool_scores, "tool_name_match"),
             "argument_match_rate": SftBackend._mean_bool(tool_scores, "arguments_match"),
             "mean_prompt_echo_overlap": SftBackend._mean_float(scores, "prompt_echo_overlap"),

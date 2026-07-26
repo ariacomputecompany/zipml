@@ -11,10 +11,80 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 - `target_logprob_mean`: mean logprob of verifier-approved completions.
 - `run_update_ms`: learner update latency through the production request path.
 - `generation_*`: direct greedy-generation metrics on held-out prompts, used to verify that preference optimization produces tangible output movement.
+- `raw_tool_name_match_rate`: generated JSON names the expected tool, even if
+  the required `arguments` object is incomplete or malformed.
 - `tool_name_match_rate`: exact tool-name agreement for prompts whose expected response is a tool call.
+  This is stricter than raw tool routing because the generated tool schema must
+  also be complete.
 - `argument_match_rate`: exact argument-object agreement for prompts whose expected response is a tool call. This is intentionally stricter than execution validity; executable alternative arguments can pass execution while failing exact argument match.
+- `tool_router_*`: logprob-only tool-choice diagnostics over the known tool
+  list. This isolates router quality from argument generation quality.
 
 ## Runs
+
+### 2026-07-26 - HF Qwen v22 Structured Tool Generation Smoke
+
+Status: bench/runtime direction accepted; trained checkpoint not promoted. This
+pass adds `--structured-tool-generation`, which routes tool calls by model
+logprob over the known tool names, asks the model to generate only the argument
+object, and lets the runtime assemble the outer `{"tool": ..., "arguments": ...}`
+schema.
+
+Comparison against the same v22 tool-first corpus and v21 checkpoint family:
+
+| Metric | Free tool-first smoke | Structured smoke |
+| --- | ---: | ---: |
+| JSON valid rate | `70.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` |
+| Raw tool-name match | `70.00%` | `90.00%` |
+| Tool schema valid rate | `0.00%` | `80.00%` |
+| Strict tool-name match | `0.00%` | `70.00%` |
+| Exact argument match | `0.00%` | `10.00%` |
+| Execution valid rate | `0.00%` | `70.00%` |
+| Mean execution score | `0.00` | `0.775` |
+| Generation token-F1 | `18.67%` | `31.20%` |
+| Tool-router accuracy | `90.00%` | `90.00%` |
+| Tool-router mean margin | `6.9450` | `6.9450` |
+
+Structured smoke command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v22-structured-tool-smoke-001 \
+  --structured-tool-generation \
+  --updates 1 \
+  --tasks-per-update 8 \
+  --max-train-samples 16 \
+  --max-eval-samples 20 \
+  --max-generation-eval-samples 20 \
+  --learning-rate 5e-6 \
+  --precision float32
+```
+
+Interpretation:
+
+- This is the first production-shaped improvement after the v22 tool-first
+  corpus change. The runtime-owned schema converts an otherwise unusable
+  free-generation path into `70%` executable tool calls without using expected
+  answers at generation time.
+- The model is already mostly a good router: the logprob router selects the
+  expected tool on `9/10` held-out tool prompts. The only router miss is the
+  narrow `bash` versus `run_tests` boundary, with a tiny negative expected
+  margin of about `-0.05`.
+- The remaining bottleneck is argument-object filling. Exact argument match is
+  still `10%`; most successful executions are safe alternatives rather than
+  exact target copies.
+- The next production optimization should train and evaluate field-level
+  argument generation under the structured decoder, especially `scratchpad.note`
+  versus stale `content/path`, `write_code.content`, and `bash`/`run_tests`
+  intent separation.
 
 ### 2026-07-26 - HF Qwen v21 Arg-Strict RL 25-Update Probe
 

@@ -53,6 +53,23 @@ def test_tool_response_is_tool_first_for_generation_prefix() -> None:
     assert bench.tool_json_generation_prefix(response) == '{"tool": "'
 
 
+def test_raw_tool_name_match_survives_incomplete_schema() -> None:
+    expected = tool_response("read_file", {"path": "/rlm/repos/project/src/main.rs"})
+    generated = '{"tool": "read_file"}'
+
+    score = bench.score_generation("read exact file", expected, generated)
+
+    assert score["raw_tool_name_match"] is True
+    assert score["tool_schema_valid"] is False
+    assert score["tool_name_match"] is False
+
+
+def test_parse_leading_json_object_accepts_trailing_text() -> None:
+    parsed = bench.parse_leading_json_object('{"path": "/rlm/repos/project/src/main.rs"} trailing')
+
+    assert parsed == {"path": "/rlm/repos/project/src/main.rs"}
+
+
 def test_quality_reward_keeps_wrong_arguments_below_positive_credit() -> None:
     expected = tool_response(
         "deploy_plan",
@@ -96,6 +113,32 @@ def test_policy_generation_sampler_balances_tool_types_before_remainder() -> Non
 
     assert len(selected) == 3
     assert selected_tools == {"read_file", "repo_index", "deploy_plan"}
+
+
+def test_tool_router_eval_scores_tool_choice_before_schema(monkeypatch=None) -> None:
+    expected = tool_response("repo_index", {"repo": "project"})
+    samples = [{"prompt": "index project", "response": expected}]
+
+    original = bench.response_logprobs
+
+    def fake_response_logprobs(_runtime, _loaded, pairs):
+        return [
+            10.0 if completion == bench.tool_router_completion("repo_index") else 0.0
+            for _prompt, completion in pairs
+        ]
+
+    bench.response_logprobs = fake_response_logprobs
+    try:
+        runtime = types.SimpleNamespace(
+            rl=types.SimpleNamespace(loaded_hf_sessions={"session": object()})
+        )
+        result = bench.evaluate_tool_router(runtime, "session", samples)
+    finally:
+        bench.response_logprobs = original
+
+    assert result["metrics"]["accuracy"] == 1.0
+    assert result["routes"][0]["selected_tool"] == "repo_index"
+    assert result["routes"][0]["expected_margin"] == 10.0
 
 
 def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() -> None:
