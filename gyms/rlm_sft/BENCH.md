@@ -59,6 +59,67 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-26 - Qwen 1.5B v22 Tool-First SFT 100-Step Continuation
+
+Status: adapter artifact created; step-40 checkpoint selected for downstream
+field-structured execution eval; final step-100 artifact not promoted.
+
+This run resumed from the 20-step 1.5B adapter and continued the v22 tool-first
+SFT schedule to 100 optimizer steps at a lower `5e-5` learning rate. The
+checkpoint selector picked the intermediate step-40 checkpoint because it had
+the best broad behavior, best token accuracy, best tool-safe generation score,
+and lowest prompt echo among measured checkpoints.
+
+Run:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5 \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-020b/artifacts/checkpoints/hf-ckpt-step-000020/training_state.pt \
+  --max-train-samples 48 \
+  --max-eval-samples 8 \
+  --max-optimizer-steps 100 \
+  --learning-rate 0.00005 \
+  --precision float32
+```
+
+Selected checkpoint metrics:
+
+| Metric | SFT20 baseline | Selected step 40 | Change |
+| --- | ---: | ---: | ---: |
+| Token accuracy | `35.64%` | `36.70%` | `+2.99%` |
+| Mean token-F1 | `4.82%` | `6.69%` | `+38.86%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `0.00%` |
+| JSON valid rate | `66.67%` | `66.67%` | `0.00%` |
+| Raw tool-name match | `0.00%` | `33.33%` | positive |
+| Tool schema valid rate | `0.00%` | `0.00%` | `0.00%` |
+| Tool-name match | `0.00%` | `0.00%` | `0.00%` |
+| Mean loss | `4.8973` | `5.0285` | worse |
+| Prompt echo overlap | `29.06%` | `5.42%` | better |
+
+Artifacts:
+
+```text
+selected checkpoint: gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/checkpoints/hf-ckpt-step-000040/training_state.pt
+final checkpoint: gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/checkpoints/hf-ckpt-step-000100/training_state.pt
+final export: gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/exports/hf-adapter-export-step-000100
+```
+
+Interpretation:
+
+- The lower-rate continuation improved the behavioral proxy that mattered most
+  for the next gate: raw tool-name emergence and prompt-echo reduction.
+- Teacher-forced loss worsened, so this run reinforces the current production
+  rule: select checkpoints by generation behavior and execution-gate outcomes,
+  not by final step or loss alone.
+- The selected step-40 checkpoint became the input to the full field-structured
+  RLM eval, where deterministic runtime repair closed the operational gate.
+
 ### 2026-07-26 - Qwen 1.5B v22 Tool-First SFT 20-Step Probe
 
 Status: adapter artifact created; checkpoint not promoted. This is the first

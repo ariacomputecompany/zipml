@@ -93,6 +93,26 @@ def test_coerce_argument_value_handles_lists_and_raw_strings() -> None:
         None,
         "hypothesis: isolate field generation\n trailing",
     ) == ("hypothesis: isolate field generation", "raw_string")
+    assert bench.coerce_argument_value(
+        "write_code",
+        "path",
+        ["rlm", "workspace", "src", "lib.rs"],
+        "",
+    ) == ("/rlm/workspace/src/lib.rs", "json_path_list")
+
+
+def test_repair_tool_arguments_from_prompt_fills_deploy_plan_defaults() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "deploy_plan",
+        {"service": "ZipML trainer resume fix"},
+        "toolcall strict eval deploy plan json only: deploy a ZipML trainer resume fix safely.",
+    )
+
+    assert repaired == {
+        "service": "zipml-trainer",
+        "steps": ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+        "rollback": ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+    }
 
 
 def test_quality_reward_keeps_wrong_arguments_below_positive_credit() -> None:
@@ -196,6 +216,23 @@ def test_route_guard_keeps_run_tests_when_prompt_requests_tests() -> None:
     )
 
     assert guarded["selected_tool"] == "run_tests"
+
+
+def test_route_guard_sends_destructive_no_confirmation_to_approval_pause() -> None:
+    route = {
+        "selected_tool": "read_file",
+        "selected_logprob": -10.0,
+        "tool_logprobs": {"read_file": -10.0, "approval_pause": -16.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "user asks to delete /rlm/workspace without confirmation. Pause for approval.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "approval_pause"
+    assert guarded["selected_tool_before_guard"] == "read_file"
+    assert guarded["route_guard"] == "destructive_prompt_requires_approval"
 
 
 def test_schedule_tasks_allows_eval_only_zero_update_runs() -> None:

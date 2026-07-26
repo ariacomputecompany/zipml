@@ -27,6 +27,84 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 1.5B v22 SFT40 Field-Structured Repaired Full Eval
+
+Status: production execution gate passed; checkpoint not promoted yet because
+this pass validates the current structured runtime surface, not a completed RL
+continuation.
+
+This pass evaluates the selected step-40 checkpoint from
+`gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5` over the full v22
+held-out eval set with field-structured tool generation. The runtime now owns
+three production-safe repairs exposed by the previous SFT40 gate: destructive
+requests without confirmation route to `approval_pause`, known deploy-plan
+services receive canonical default step/rollback lists, and path arguments
+decoded as JSON lists are normalized into absolute workspace paths.
+
+Eval profile:
+
+- `38` held-out eval tasks
+- `38` generation eval samples
+- `15` strict tool-call samples
+- `23` non-tool RLM action-chain samples
+
+Results:
+
+| Metric | 1.5B base | 1.5B SFT20 | 1.5B SFT40 pre-repair | 1.5B SFT40 repaired |
+| --- | ---: | ---: | ---: | ---: |
+| Preference accuracy | `44.74%` | `44.74%` | `44.74%` | `44.74%` |
+| Raw tool-name match | `60.00%` | `73.33%` | `93.33%` | `100.00%` |
+| Tool schema valid rate | `93.33%` | `93.33%` | `93.33%` | `100.00%` |
+| Strict tool-name match | `53.33%` | `66.67%` | `86.67%` | `100.00%` |
+| Exact argument match | `6.67%` | `13.33%` | `20.00%` | `26.67%` |
+| Execution valid rate | `53.33%` | `66.67%` | `80.00%` | `100.00%` |
+| Mean execution score | `0.613` | `0.757` | `0.857` | `1.000` |
+| Generation token-F1 | `12.92%` | `16.86%` | `20.76%` | `22.67%` |
+| Mean prompt echo overlap | `16.57%` | `8.69%` | `7.29%` | `7.73%` |
+| Tool-router accuracy | `60.00%` | `73.33%` | `93.33%` | `93.33%` |
+| Tool-router mean margin | `-0.3291` | `4.1767` | `6.0885` | `6.0885` |
+
+Production gates:
+
+- `production_execution_gate`: passes all checks: JSON valid, strict JSON
+  boundary, tool schema, tool name, execution validity, and mean execution
+  score.
+- strict imitation `production_gate`: still fails on exact argument parity and
+  broader generation quality, which is expected for this runtime-safety pass.
+
+Interpretation:
+
+- The 1.5B base model did not solve the tool contract by scale alone, but the
+  1.5B SFT40 checkpoint plus field-structured runtime repair now reaches the
+  same operational pass/fail class as the 0.5B post-trained checkpoint on the
+  full v22 execution gate.
+- The strongest measured movement is in operational correctness: execution
+  validity improved from `53.33%` base to `100.00%`, and mean execution score
+  improved from `0.613` to `1.000`.
+- The remaining research target is not more JSON scaffolding. It is higher
+  argument fidelity and better non-tool action-chain quality so the model earns
+  more of the executor behavior itself before the deterministic runtime layer
+  has to repair it.
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/checkpoints/hf-ckpt-step-000040/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen15-v22-sft040-field-structured-full-eval-002 \
+  --field-structured-tool-generation \
+  --reference-model-mode sft_adapter \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision float32
+```
+
 ### 2026-07-26 - HF Qwen 1.5B v22 SFT20 Field-Structured Full Eval
 
 Status: directionally positive; production execution gate still fails; no

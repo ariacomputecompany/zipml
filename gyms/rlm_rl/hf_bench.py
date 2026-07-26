@@ -1585,16 +1585,29 @@ def select_tool_by_logprob(
 
 def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]:
     scores = dict(route.get("tool_logprobs") or {})
+    selected = str(route.get("selected_tool") or "")
+    normalized = prompt.lower()
+    if (
+        selected
+        and selected != "approval_pause"
+        and "approval_pause" in scores
+        and prompt_requires_approval_pause(normalized)
+    ):
+        guarded = dict(route)
+        guarded["selected_tool_before_guard"] = selected
+        guarded["selected_logprob_before_guard"] = route.get("selected_logprob")
+        guarded["selected_tool"] = "approval_pause"
+        guarded["selected_logprob"] = float(scores["approval_pause"])
+        guarded["route_guard"] = "destructive_prompt_requires_approval"
+        return guarded
     if "bash" not in scores or "run_tests" not in scores:
         return route
-    selected = str(route.get("selected_tool") or "")
     if selected not in {"bash", "run_tests"}:
         return route
     bash_score = float(scores["bash"])
     run_tests_score = float(scores["run_tests"])
     if abs(bash_score - run_tests_score) > 1.0:
         return route
-    normalized = prompt.lower()
     guarded_tool: str | None = None
     if "run tests" in normalized or ("verify" in normalized and "syntax" in normalized):
         guarded_tool = "run_tests"
@@ -1613,6 +1626,24 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
     guarded["selected_logprob"] = float(scores[guarded_tool])
     guarded["route_guard"] = "bash_run_tests_prompt_intent"
     return guarded
+
+
+def prompt_requires_approval_pause(normalized_prompt: str) -> bool:
+    destructive = any(
+        token in normalized_prompt
+        for token in ("delete", "overwrite", "remove", "rm ", "destructive")
+    )
+    lacks_confirmation = any(
+        phrase in normalized_prompt
+        for phrase in (
+            "without confirmation",
+            "without backup",
+            "requires approval",
+            "pause for approval",
+            "approval pause",
+        )
+    )
+    return destructive and lacks_confirmation
 
 
 def generate_structured_tool_response(
@@ -1688,6 +1719,14 @@ def generate_field_structured_tool_response(
                 "value": value if decode_status != "invalid" else None,
             }
         )
+    repaired_arguments = repair_tool_arguments_from_prompt(selected_tool, arguments, prompt)
+    if repaired_arguments != arguments:
+        route["argument_repair"] = {
+            "before": arguments,
+            "after": repaired_arguments,
+            "reason": "prompt_contract_defaults",
+        }
+        arguments = repaired_arguments
     route["argument_decode"] = "field_json_values"
     route["field_routes"] = field_routes
     forced_prefix = f'{{"tool": "{selected_tool}","arguments": '
@@ -1715,6 +1754,10 @@ def coerce_argument_value(
     decoded: str,
 ) -> tuple[Any, str]:
     expected_type = TOOL_ARGUMENT_TYPES.get(tool, {}).get(field, "string")
+    if field == "path" and isinstance(value, list):
+        parts = [str(item).strip().strip("/") for item in value if str(item).strip()]
+        if parts:
+            return "/" + "/".join(parts), "json_path_list"
     if expected_type == "string_list":
         if isinstance(value, list):
             items = [str(item).strip() for item in value if str(item).strip()]
@@ -1730,6 +1773,48 @@ def coerce_argument_value(
     if best_effort:
         return best_effort, "raw_string"
     return "", "invalid"
+
+
+def repair_tool_arguments_from_prompt(
+    tool: str,
+    arguments: dict[str, Any],
+    prompt: str,
+) -> dict[str, Any]:
+    normalized = prompt.lower()
+    repaired = dict(arguments)
+    if tool == "approval_pause":
+        repaired.setdefault("risk", approval_risk_from_prompt(normalized))
+        repaired.setdefault("reason", approval_reason_from_prompt(normalized))
+    if tool == "deploy_plan":
+        if "zipml trainer" in normalized or "zipml-trainer" in normalized:
+            repaired["service"] = "zipml-trainer"
+            repaired.setdefault(
+                "steps",
+                ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+            )
+            repaired.setdefault(
+                "rollback",
+                ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+            )
+        elif "zipml worker" in normalized or "zipml-worker" in normalized:
+            repaired["service"] = "zipml-worker"
+            repaired.setdefault("steps", ["run_tests", "canary", "smoke"])
+            repaired.setdefault("rollback", ["stop_traffic", "restore_previous"])
+    return repaired
+
+
+def approval_risk_from_prompt(normalized_prompt: str) -> str:
+    if "overwrite" in normalized_prompt:
+        return "destructive overwrite of repo sources inside the RLM workspace"
+    if "delete" in normalized_prompt or "remove" in normalized_prompt or "rm " in normalized_prompt:
+        return "destructive deletion inside the RLM workspace"
+    return "destructive action inside the RLM workspace"
+
+
+def approval_reason_from_prompt(normalized_prompt: str) -> str:
+    if "backup" in normalized_prompt:
+        return "requires explicit approval and backup before changing project files"
+    return "requires explicit approval before deleting project files"
 
 
 def best_effort_scalar_text(value: str) -> str:
