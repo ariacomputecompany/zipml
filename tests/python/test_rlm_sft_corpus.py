@@ -84,3 +84,18 @@ def test_qwen5b_generalization_eval_samples_are_fresh_and_balanced() -> None:
         "write_code",
     }
     assert any("v24 eval" in sample["prompt"] for sample in samples)
+
+
+def test_qwen5b_product_eval_samples_cover_actions_and_all_tools() -> None:
+    samples = corpus.strict_qwen5b_product_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 56
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 2 for count in report["tool_counts"].values())
+    assert any("v25 product" in sample["prompt"] for sample in samples)

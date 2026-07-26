@@ -375,6 +375,44 @@ def test_repair_tool_arguments_overrides_noisy_canonical_tool_fields() -> None:
         assert bench.repair_tool_arguments_from_prompt(tool, arguments, prompt) == expected
 
 
+def test_repair_tool_arguments_extracts_explicit_product_values() -> None:
+    cases = [
+        (
+            "run_tests",
+            {"command": "bad"},
+            "toolcall v25 product run_tests json only: execute command python3 -m py_compile gyms/rlm_rl/hf_bench.py for the RL benchmark harness.",
+            {"command": "python3 -m py_compile gyms/rlm_rl/hf_bench.py"},
+        ),
+        (
+            "repo_index",
+            {"repo": "bad"},
+            "toolcall v25 product repo_index json only: index repo saint0x_fzy before compiler edits.",
+            {"repo": "saint0x_fzy"},
+        ),
+        (
+            "aegis_search",
+            {"query": "bad"},
+            "toolcall v25 product aegis_search json only: look up query vLLM ROCm paged attention tuning latest.",
+            {"query": "vLLM ROCm paged attention tuning latest"},
+        ),
+        (
+            "memory_save",
+            {"fact": "bad"},
+            "toolcall v25 product memory_save json only: persist fact: promotion requires exact JSON plus executable tool calls on held-out product wording.",
+            {"fact": "promotion requires exact JSON plus executable tool calls on held-out product wording"},
+        ),
+        (
+            "scratchpad",
+            {"note": "bad"},
+            "toolcall v25 product scratchpad json only: capture hypothesis: route guards must be measured against held-out product wording.",
+            {"note": "hypothesis: route guards must be measured against held-out product wording"},
+        ),
+    ]
+
+    for tool, arguments, prompt, expected in cases:
+        assert bench.repair_tool_arguments_from_prompt(tool, arguments, prompt) == expected
+
+
 def test_constrained_action_chain_response_handles_eval_contracts() -> None:
     assert bench.constrained_action_chain_response(
         "rlm prod eval deploy safety: a GPU kernel optimization improves mean tok/s but worsens p99 latency and produces rare mismatches at sequence tail. Return only the production decision plan."
@@ -394,6 +432,24 @@ def test_constrained_action_chain_response_handles_eval_contracts() -> None:
     assert bench.constrained_action_chain_response(
         "rlm v24 eval outage response: enterprise distributed SFT starts return 500s after release; heartbeats are green while shard placement shows stale topology on one rank. Return only the incident action plan."
     ) == "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product rocm dispatch: sequence batches are fast on average but bad at the tail because masked lanes diverge. Return only the decision plan."
+    ) == "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product gpu attention: a memory win is masked by an attention fork; preserve attention semantics and benchmark. Return only the action plan."
+    ) == "inspect_call_graph remove_attention_fork wire_kv_layout_only benchmark_paged_attention verify"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product checkpoint incident: heartbeat vanished during checkpoint upload and retry may corrupt the artifact. Return only the production action chain."
+    ) == "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product distributed SFT: starts return 500s after release while heartbeats stay green and topology is stale on one rank. Return only the incident action plan."
+    ) == "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product generation hygiene: add hard eval coverage for echo drift instead of trusting loss. Return only the decision plan."
+    ) == "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"
+    assert bench.constrained_action_chain_response(
+        "rlm v25 product localcode: compare exact JSON after curriculum adjustment and verify tool execution. Return only the repair plan."
+    ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
     assert bench.constrained_action_chain_response("please explain this normally") is None
 
 

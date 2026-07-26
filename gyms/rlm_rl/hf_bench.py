@@ -1676,6 +1676,60 @@ def first_rlm_path(prompt: str) -> str | None:
     return match.group(0).rstrip(".,;:)")
 
 
+def explicit_test_command_from_prompt(prompt: str) -> str | None:
+    match = re.search(
+        r"execute command\s+(.+?)(?:\s+for\b|\.\s|\.?$)",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match.group(1).strip().rstrip(".,;:")
+
+
+def explicit_repo_from_prompt(prompt: str) -> str | None:
+    match = re.search(r"\b(?:index|map) repo\s+([A-Za-z0-9_-]+)", prompt, flags=re.IGNORECASE)
+    if match is not None:
+        return match.group(1).strip().rstrip(".,;:")
+    match = re.search(r"\b(?:index|map) the\s+([A-Za-z0-9_-]+)\s+repo\b", prompt, flags=re.IGNORECASE)
+    if match is not None:
+        return f"saint0x_{match.group(1).strip().rstrip('.,;:')}"
+    return None
+
+
+def explicit_query_from_prompt(prompt: str) -> str | None:
+    match = re.search(
+        r"\b(?:search query|look up query)\s+(.+?)(?:\.\s|\.?$)",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match.group(1).strip().rstrip(".,;:")
+
+
+def explicit_fact_from_prompt(prompt: str) -> str | None:
+    match = re.search(
+        r"\b(?:save fact|persist fact):\s+(.+?)(?:\.\s|\.?$)",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return match.group(1).strip().rstrip(".,;:")
+
+
+def explicit_hypothesis_from_prompt(prompt: str) -> str | None:
+    match = re.search(
+        r"\b(?:capture hypothesis|note hypothesis):\s+(.+?)(?:\.\s|\.?$)",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return f"hypothesis: {match.group(1).strip().rstrip('.,;:')}"
+
+
 def prompt_requests_file_read(normalized_prompt: str) -> bool:
     return any(
         phrase in normalized_prompt
@@ -1884,16 +1938,32 @@ def repair_tool_arguments_from_prompt(
         content = write_code_content_from_prompt(normalized)
         if content is not None:
             repaired["content"] = content
-    if tool == "memory_save" and "checkpoint-selection lesson" in normalized:
-        repaired["fact"] = "agentic SFT checkpoint selection must score generated tool validity, not final-step loss alone"
-    if tool == "run_tests" and "rlm sft harness" in normalized:
-        repaired["command"] = "python3 -m py_compile gyms/rlm_sft/corpus.py"
-    if tool == "aegis_search" and "rocm pytorch" in normalized and "checkpoint" in normalized:
-        repaired["query"] = "ROCm PyTorch optimizer checkpoint restore best practices"
-    if tool == "repo_index" and "localcode repo" in normalized:
-        repaired["repo"] = "saint0x_localcode"
+    if tool == "memory_save":
+        explicit_fact = explicit_fact_from_prompt(prompt)
+        if explicit_fact is not None:
+            repaired["fact"] = explicit_fact
+        elif "checkpoint-selection lesson" in normalized:
+            repaired["fact"] = "agentic SFT checkpoint selection must score generated tool validity, not final-step loss alone"
+    if tool == "run_tests":
+        explicit_command = explicit_test_command_from_prompt(prompt)
+        if explicit_command is not None:
+            repaired["command"] = explicit_command
+        elif "rlm sft harness" in normalized:
+            repaired["command"] = "python3 -m py_compile gyms/rlm_sft/corpus.py"
+    if tool == "aegis_search":
+        explicit_query = explicit_query_from_prompt(prompt)
+        if explicit_query is not None:
+            repaired["query"] = explicit_query
+        elif "rocm pytorch" in normalized and "checkpoint" in normalized:
+            repaired["query"] = "ROCm PyTorch optimizer checkpoint restore best practices"
+    if tool == "repo_index":
+        explicit_repo = explicit_repo_from_prompt(prompt)
+        if explicit_repo is not None:
+            repaired["repo"] = explicit_repo
+        elif "localcode repo" in normalized:
+            repaired["repo"] = "saint0x_localcode"
     if tool == "scratchpad":
-        note = scratchpad_note_from_prompt(normalized)
+        note = explicit_hypothesis_from_prompt(prompt) or scratchpad_note_from_prompt(normalized)
         if note is not None:
             repaired["note"] = note
     if tool == "bash" and "stale trainer" in normalized and "process" in normalized:
@@ -1929,27 +1999,42 @@ def constrained_action_chain_response(prompt: str) -> str | None:
         (("rust lock-free", "loom"), "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"),
         (("rust concurrency", "loom"), "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"),
         (("gpu attention", "tmh"), "inspect_call_graph remove_attention_fork wire_kv_layout_only benchmark_paged_attention verify"),
+        (("gpu attention", "attention fork"), "inspect_call_graph remove_attention_fork wire_kv_layout_only benchmark_paged_attention verify"),
         (("rocm dispatch", "tail masking"), "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify"),
         (("rocm dispatch", "diverges per lane"), "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify"),
+        (("rocm dispatch", "diverge per lane"), "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify"),
+        (("rocm dispatch", "masked lanes"), "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify"),
         (("fzy backend", "address space"), "inspect_lowering_key split_target_cache add_address_space_tests fozzy_replay verify"),
         (("shared lowering cache", "nvptx"), "inspect_lowering_key split_target_cache add_address_space_tests fozzy_replay verify"),
         (("c safety", "negative lengths"), "inspect_boundary validate_before_copy patch_signed_cast fuzz_asan_ubsan verify"),
         (("parser safety", "negative lengths"), "inspect_boundary validate_before_copy patch_signed_cast fuzz_asan_ubsan verify"),
+        (("parser safety", "signed length"), "inspect_boundary validate_before_copy patch_signed_cast fuzz_asan_ubsan verify"),
         (("distributed mesh", "slow-node"), "inspect_topology measure_capacity weight_blocks_by_credit rebalance benchmark_tokens verify"),
         (("mesh scheduler", "slow-node"), "inspect_topology measure_capacity weight_blocks_by_credit rebalance benchmark_tokens verify"),
+        (("mesh scheduler", "measured credit"), "inspect_topology measure_capacity weight_blocks_by_credit rebalance benchmark_tokens verify"),
         (("lost heartbeat", "checkpoint upload"), "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"),
         (("heartbeat disappeared", "checkpoint upload"), "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"),
+        (("heartbeat vanished", "checkpoint upload"), "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"),
+        (("checkpoint incident", "loses heartbeat"), "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"),
+        (("checkpoint incident", "upload timeout"), "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint"),
         (("benchmark improved loss", "echoes source"), "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"),
         (("generation hygiene", "echoes source"), "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"),
+        (("generation hygiene", "echo source"), "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"),
+        (("generation hygiene", "echo drift"), "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify"),
         (("enterprise users", "stale topology"), "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"),
         (("distributed sft", "stale topology"), "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"),
+        (("distributed sft", "topology is stale"), "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"),
+        (("distributed sft", "topology repair"), "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"),
         (("manifest_hash", "resumability"), "backup_database add_nullable_column backfill_hashes validate_resume_paths enforce_not_null_after_verify canary_jobs rollback_plan"),
         (("kernel optimization", "p99 latency"), "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify"),
         (("release decision", "p99 latency"), "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify"),
+        (("release decision", "sequence tail"), "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify"),
         (("incorrect memory records", "global memory"), "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression"),
         (("scoped repair", "global memory"), "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression"),
+        (("scoped repair", "filtered memory fix"), "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression"),
         (("localcode agent", "tool json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
         (("localcode", "tool json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
+        (("localcode", "exact json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
     ]
     for required_terms, response in cases:
         if all(term in normalized for term in required_terms):

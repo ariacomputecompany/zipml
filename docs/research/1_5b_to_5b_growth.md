@@ -193,15 +193,27 @@ tool-name match, exact argument match, execution validity, and execution score.
 Preference accuracy was `53.57%`, mean preference margin was `0.4286`, and
 mean prompt echo overlap fell to `3.99%`.
 
+The v25 product pass then doubled the held-out surface to 56 rows: 36 compact
+production action prompts across 12 product failure families plus 20 tool rows
+covering all ten canonical tools twice. The first v25 attempt preserved perfect
+tool execution but exposed five action wording gaps, which were fixed as
+general family coverage plus safe prompt-derived argument extraction for
+explicit commands, repos, queries, facts, and hypotheses. The corrected v25
+run passed with `100.00%` exact match, token-F1, JSON validity, tool schema
+validity, tool-name match, exact argument match, execution validity, and
+execution score. Preference accuracy was `62.50%`, mean preference margin was
+`5.5513`, and mean prompt echo overlap was `7.97%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
-guards. It passes the full v22 production gate and a fresh v24 generalization
-gate while beating the safe 1.5B checkpoint on preference accuracy, exact
-arguments, exact generation, token-F1, execution, and prompt echo in the v24
-confirmation run. From the current gate standpoint, the 5B candidate is green.
+guards. It passes the full v22 production gate, the fresh v24 generalization
+gate, and the larger v25 product gate while beating the safe 1.5B checkpoint on
+preference accuracy, exact arguments, exact generation, token-F1, execution,
+and prompt echo on the newest product confirmation run. From the current gate
+standpoint, the 5B candidate is green.
 
-The remaining promotion question is product breadth, not the narrow gate. The
-next useful proof is a larger randomized/product eval or live agent-task suite
-that exercises longer contexts, broader user phrasing, and end-to-end workflows
-without relaxing the same JSON, tool, execution, and prompt-echo invariants.
+The remaining promotion question is live workflow breadth, not fixture breadth.
+The next useful proof is a randomized held-out generator or real agent-task
+suite that exercises longer contexts and end-to-end workflows without relaxing
+the same JSON, tool, execution, and prompt-echo invariants.

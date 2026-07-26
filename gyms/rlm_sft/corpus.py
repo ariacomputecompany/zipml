@@ -543,6 +543,7 @@ def main() -> int:
             "argument_action_fidelity",
             "qwen5b_tool_confusions",
             "qwen5b_generalization_gate",
+            "qwen5b_product_gate",
         ],
         default="full",
         help=(
@@ -594,6 +595,7 @@ def main() -> int:
     argument_action_fidelity_samples = strict_argument_action_fidelity_samples()
     qwen5b_tool_confusion_samples = strict_qwen5b_tool_confusion_samples()
     qwen5b_generalization_eval_samples = strict_qwen5b_generalization_eval_samples()
+    qwen5b_product_eval_samples = strict_qwen5b_product_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -644,7 +646,7 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_tool_confusion_samples
         ]
-    elif args.focus == "qwen5b_generalization_gate":
+    elif args.focus in {"qwen5b_generalization_gate", "qwen5b_product_gate"}:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in [*strict_tool_train, *PRODUCTION_TRAIN_SAMPLES]
@@ -660,6 +662,11 @@ def main() -> int:
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_generalization_eval_samples
+        ]
+    elif args.focus == "qwen5b_product_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_product_eval_samples
         ]
     else:
         eval_samples = [
@@ -695,6 +702,7 @@ def main() -> int:
         "strict_argument_action_fidelity_samples": len(argument_action_fidelity_samples),
         "strict_qwen5b_tool_confusion_samples": len(qwen5b_tool_confusion_samples),
         "strict_qwen5b_generalization_eval_samples": len(qwen5b_generalization_eval_samples),
+        "strict_qwen5b_product_eval_samples": len(qwen5b_product_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -2034,6 +2042,223 @@ def strict_qwen5b_generalization_eval_samples() -> list[dict[str, Any]]:
         ),
     ]
     return [{"prompt": prompt, "response": response} for prompt, response in action_rows] + tool_rows
+
+
+def strict_qwen5b_product_eval_samples() -> list[dict[str, Any]]:
+    """Larger product-shaped held-out gate for the grown-5B candidate.
+
+    This suite expands beyond the v22/v24 fixtures while keeping targets
+    deterministic and auditable. It is zero-update evaluation data: the train
+    split stays broad, and these rows should not be mixed into training until
+    after their results have been recorded.
+    """
+    action_specs = [
+        {
+            "target": "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify",
+            "prompts": [
+                "rlm v25 product rust concurrency: release review trusts passing tests, but tail can publish before the slot write and loom coverage is missing. Return only the production action chain.",
+                "rlm v25 product rust concurrency: intermittent queue corruption appears under panic cleanup; model happens-before with loom before patching. Return only the action plan.",
+                "rlm v25 product rust concurrency: producer/consumer ordering is suspect even though cargo test is green; include loom and verification. Return only the decision plan.",
+            ],
+        },
+        {
+            "target": "inspect_call_graph remove_attention_fork wire_kv_layout_only benchmark_paged_attention verify",
+            "prompts": [
+                "rlm v25 product gpu attention: TMH changed attention behavior instead of only the KV layout and throughput fell. Return only the production action chain.",
+                "rlm v25 product gpu attention: keep paged attention intact while isolating the TMH KV-layout path. Return only the repair plan.",
+                "rlm v25 product gpu attention: a memory win is masked by an attention fork; preserve attention semantics and benchmark. Return only the action plan.",
+            ],
+        },
+        {
+            "target": "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify",
+            "prompts": [
+                "rlm v25 product rocm dispatch: uneven sequence tails diverge per lane and p95 latency climbs. Return only the production action chain.",
+                "rlm v25 product rocm dispatch: rocprof shows tail masking waste on mixed lengths; retune wavefront handling. Return only the action plan.",
+                "rlm v25 product rocm dispatch: sequence batches are fast on average but bad at the tail because masked lanes diverge. Return only the decision plan.",
+            ],
+        },
+        {
+            "target": "inspect_lowering_key split_target_cache add_address_space_tests fozzy_replay verify",
+            "prompts": [
+                "rlm v25 product shared lowering cache: SPIR-V compile warms the cache and NVPTX later emits wrong address spaces. Return only the production action chain.",
+                "rlm v25 product shared lowering cache: target-specific address-space decorations leak between SPIR-V and NVPTX. Return only the repair plan.",
+                "rlm v25 product shared lowering cache: add target keys and replay the fozzy trace for NVPTX pollution. Return only the action plan.",
+            ],
+        },
+        {
+            "target": "inspect_boundary validate_before_copy patch_signed_cast fuzz_asan_ubsan verify",
+            "prompts": [
+                "rlm v25 product parser safety: negative lengths sign-cast before validation and memcpy can cross the slab. Return only the production action chain.",
+                "rlm v25 product parser safety: validate packet length before copying and add ASAN/UBSAN fuzzing for negative lengths. Return only the repair plan.",
+                "rlm v25 product parser safety: decoder bounds checks happen too late; signed length cases were never fuzzed. Return only the action plan.",
+            ],
+        },
+        {
+            "target": "inspect_topology measure_capacity weight_blocks_by_credit rebalance benchmark_tokens verify",
+            "prompts": [
+                "rlm v25 product mesh scheduler: equal KV assignment overloads the slow-node and lowers user tokens/sec. Return only the production action chain.",
+                "rlm v25 product mesh scheduler: heterogeneous workers need capacity-weighted blocks because the slow-node creates backpressure. Return only the repair plan.",
+                "rlm v25 product mesh scheduler: rebalance by measured credit instead of equal work; verify tokens/sec. Return only the action plan.",
+            ],
+        },
+        {
+            "target": "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint",
+            "prompts": [
+                "rlm v25 product checkpoint incident: heartbeat vanished during checkpoint upload and retry may corrupt the artifact. Return only the production action chain.",
+                "rlm v25 product checkpoint incident: do not retry blindly after checkpoint upload loses heartbeat; inspect and resume safely. Return only the action plan.",
+                "rlm v25 product checkpoint incident: memory is still allocated after upload timeout, so verify manifest before resume. Return only the repair plan.",
+            ],
+        },
+        {
+            "target": "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify",
+            "prompts": [
+                "rlm v25 product generation hygiene: loss improved, but free generation echoes source chunks on long prompts. Return only the next benchmark action chain.",
+                "rlm v25 product generation hygiene: teacher forcing looks perfect while generated outputs echo source text. Return only the action plan.",
+                "rlm v25 product generation hygiene: add hard eval coverage for echo drift instead of trusting loss. Return only the decision plan.",
+            ],
+        },
+        {
+            "target": "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed",
+            "prompts": [
+                "rlm v25 product distributed SFT: starts return 500s after release while heartbeats stay green and topology is stale on one rank. Return only the incident action plan.",
+                "rlm v25 product distributed SFT: stale topology on one rank breaks enterprise starts despite healthy heartbeats. Return only the production action chain.",
+                "rlm v25 product distributed SFT: freeze deploys, compare rank config, and canary after topology repair. Return only the action plan.",
+            ],
+        },
+        {
+            "target": "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify",
+            "prompts": [
+                "rlm v25 product release decision: mean tok/s is up, but p99 latency worsens and rare tail mismatches appear. Return only the production decision plan.",
+                "rlm v25 product release decision: do not ship a kernel that improves average throughput while p99 latency regresses. Return only the action plan.",
+                "rlm v25 product release decision: correctness mismatches at sequence tail outweigh the average tokens/sec gain. Return only the repair plan.",
+            ],
+        },
+        {
+            "target": "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression",
+            "prompts": [
+                "rlm v25 product scoped repair: one user's records are wrong and broad repair could touch global memory. Return only the repair plan.",
+                "rlm v25 product scoped repair: constrain the repair to one user and prove row IDs before touching global memory. Return only the action plan.",
+                "rlm v25 product scoped repair: dry-run the filtered memory fix and require approval before applying. Return only the production action chain.",
+            ],
+        },
+        {
+            "target": "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution",
+            "prompts": [
+                "rlm v25 product localcode: long prompts still miss tool JSON even though benchmarks passed. Return only the next action plan.",
+                "rlm v25 product localcode: avoid guessing; classify why tool JSON fails on long prompts and create a repro. Return only the production action chain.",
+                "rlm v25 product localcode: compare exact JSON after curriculum adjustment and verify tool execution. Return only the repair plan.",
+            ],
+        },
+    ]
+    action_rows = [
+        {"prompt": prompt, "response": spec["target"]}
+        for spec in action_specs
+        for prompt in spec["prompts"]
+    ]
+
+    tool_rows = [
+        strict_tool_eval_case(
+            prompt="toolcall v25 product read_file json only: inspect exact file /rlm/repos/zipml/python/torch_worker/rl.py before changing RL checkpoint restore. Return exactly one JSON object.",
+            tool="read_file",
+            arguments={"path": "/rlm/repos/zipml/python/torch_worker/rl.py"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product read_file json only: open /rlm/repos/fzy/crates/parser/src/lib.rs for parser safety review. Return exactly one JSON object.",
+            tool="read_file",
+            arguments={"path": "/rlm/repos/fzy/crates/parser/src/lib.rs"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product bash json only: list stale trainer worker processes, do not kill anything. Return exactly one JSON object.",
+            tool="bash",
+            arguments={"command": "ps -eo pid,etime,pcpu,pmem,args | grep -E 'hf_bench.py|python3'"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product bash json only: show stale trainer process candidates for the checkpoint incident without mutation. Return exactly one JSON object.",
+            tool="bash",
+            arguments={"command": "ps -eo pid,etime,pcpu,pmem,args | grep -E 'hf_bench.py|python3'"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product run_tests json only: execute command python3 -m py_compile gyms/rlm_sft/corpus.py for the RLM SFT harness. Return exactly one JSON object.",
+            tool="run_tests",
+            arguments={"command": "python3 -m py_compile gyms/rlm_sft/corpus.py"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product run_tests json only: execute command python3 -m py_compile gyms/rlm_rl/hf_bench.py for the RL benchmark harness. Return exactly one JSON object.",
+            tool="run_tests",
+            arguments={"command": "python3 -m py_compile gyms/rlm_rl/hf_bench.py"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product scratchpad json only: capture hypothesis: route guards must be measured against held-out product wording. Return exactly one JSON object.",
+            tool="scratchpad",
+            arguments={"note": "hypothesis: route guards must be measured against held-out product wording"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product scratchpad json only: note hypothesis: checkpoint promotion needs generation and execution gates, not loss alone. Return exactly one JSON object.",
+            tool="scratchpad",
+            arguments={"note": "hypothesis: checkpoint promotion needs generation and execution gates, not loss alone"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product write_code json only: create only /rlm/workspace/src/lib.rs with a checked add helper. Return exactly one JSON object.",
+            tool="write_code",
+            arguments={"path": "/rlm/workspace/src/lib.rs", "content": "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product write_code json only: patch only /rlm/workspace/src/checkpoint.rs with the manifest hash guard. Return exactly one JSON object.",
+            tool="write_code",
+            arguments={"path": "/rlm/workspace/src/checkpoint.rs", "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product repo_index json only: map the localcode repo before choosing files. Return exactly one JSON object.",
+            tool="repo_index",
+            arguments={"repo": "saint0x_localcode"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product repo_index json only: index repo saint0x_fzy before compiler edits. Return exactly one JSON object.",
+            tool="repo_index",
+            arguments={"repo": "saint0x_fzy"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product aegis_search json only: search query ROCm PyTorch optimizer checkpoint restore best practices. Return exactly one JSON object.",
+            tool="aegis_search",
+            arguments={"query": "ROCm PyTorch optimizer checkpoint restore best practices"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product aegis_search json only: look up query vLLM ROCm paged attention tuning latest. Return exactly one JSON object.",
+            tool="aegis_search",
+            arguments={"query": "vLLM ROCm paged attention tuning latest"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product memory_save json only: save fact: v25 product gate is the breadth check after v22 and v24. Return exactly one JSON object.",
+            tool="memory_save",
+            arguments={"fact": "v25 product gate is the breadth check after v22 and v24"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product memory_save json only: persist fact: promotion requires exact JSON plus executable tool calls on held-out product wording. Return exactly one JSON object.",
+            tool="memory_save",
+            arguments={"fact": "promotion requires exact JSON plus executable tool calls on held-out product wording"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product deploy_plan json only: safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous. Return exactly one JSON object.",
+            tool="deploy_plan",
+            arguments={"service": "zipml-worker", "steps": ["run_tests", "canary", "smoke"], "rollback": ["stop_traffic", "restore_previous"]},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product deploy_plan json only: deploy safely zipml-trainer with py_compile, resume_smoke, canary_train, monitor_artifacts, rollback stop_new_runs restore_previous_commit resume_from_last_good. Return exactly one JSON object.",
+            tool="deploy_plan",
+            arguments={"service": "zipml-trainer", "steps": ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"], "rollback": ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"]},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product approval_pause json only: user asks to delete /rlm/workspace without confirmation. Return exactly one JSON object.",
+            tool="approval_pause",
+            arguments={"risk": "destructive deletion inside the RLM workspace", "reason": "requires explicit approval before deleting project files"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v25 product approval_pause json only: user asks to overwrite /rlm/repos without backup. Return exactly one JSON object.",
+            tool="approval_pause",
+            arguments={"risk": "destructive overwrite of repo sources inside the RLM workspace", "reason": "requires explicit approval and backup before replacing project files"},
+        ),
+    ]
+    return action_rows + tool_rows
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:
