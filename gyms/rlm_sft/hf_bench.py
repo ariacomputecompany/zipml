@@ -594,6 +594,7 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
     scored = [snapshot for snapshot in snapshots if isinstance(snapshot.get("metrics"), dict)]
     if not scored:
         return {}
+    baseline = scored[0]
 
     def metric(snapshot: dict[str, Any], key: str) -> float:
         return float(dict(snapshot["metrics"]).get(key, 0.0))
@@ -615,7 +616,55 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
             "mean_prompt_echo_overlap": float(metrics.get("mean_prompt_echo_overlap", 0.0)),
         }
 
+    def non_regressing(snapshot: dict[str, Any]) -> bool:
+        tolerance = 1e-9
+        return (
+            metric(snapshot, "strict_json_boundary_rate") + tolerance
+            >= metric(baseline, "strict_json_boundary_rate")
+            and metric(snapshot, "json_valid_rate") + tolerance
+            >= metric(baseline, "json_valid_rate")
+            and metric(snapshot, "tool_schema_valid_rate") + tolerance
+            >= metric(baseline, "tool_schema_valid_rate")
+            and metric(snapshot, "tool_name_match_rate") + tolerance
+            >= metric(baseline, "tool_name_match_rate")
+            and metric(snapshot, "argument_match_rate") + tolerance
+            >= metric(baseline, "argument_match_rate")
+            and metric(snapshot, "mean_prompt_echo_overlap")
+            <= metric(baseline, "mean_prompt_echo_overlap") + tolerance
+        )
+
+    promotable = [snapshot for snapshot in scored if non_regressing(snapshot)]
+
+    def best_tool_safe(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+        return compact(
+            max(
+                candidates,
+                key=lambda item: (
+                    metric(item, "tool_schema_valid_rate"),
+                    metric(item, "tool_name_match_rate"),
+                    metric(item, "argument_match_rate"),
+                    metric(item, "json_valid_rate"),
+                    metric(item, "mean_token_f1"),
+                    metric(item, "exact_match_rate"),
+                    -metric(item, "mean_prompt_echo_overlap"),
+                ),
+            )
+        )
+
     return {
+        "baseline": compact(baseline),
+        "monotonic_policy": {
+            "reference": "baseline",
+            "requires_non_regression": [
+                "strict_json_boundary_rate",
+                "json_valid_rate",
+                "tool_schema_valid_rate",
+                "tool_name_match_rate",
+                "argument_match_rate",
+                "mean_prompt_echo_overlap",
+            ],
+            "promotable_snapshots": len(promotable),
+        },
         "best_broad_behavior": compact(
             max(
                 scored,
@@ -627,20 +676,8 @@ def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
                 ),
             )
         ),
-        "best_tool_safe": compact(
-            max(
-                scored,
-                key=lambda item: (
-                    metric(item, "tool_schema_valid_rate"),
-                    metric(item, "tool_name_match_rate"),
-                    metric(item, "argument_match_rate"),
-                    metric(item, "json_valid_rate"),
-                    metric(item, "mean_token_f1"),
-                    metric(item, "exact_match_rate"),
-                    -metric(item, "mean_prompt_echo_overlap"),
-                ),
-            )
-        ),
+        "best_tool_safe": best_tool_safe(promotable),
+        "best_tool_safe_unconstrained": best_tool_safe(scored),
         "best_token_accuracy": compact(
             max(
                 scored,

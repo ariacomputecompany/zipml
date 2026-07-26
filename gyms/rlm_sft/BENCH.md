@@ -59,6 +59,72 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-26 - Monotonic 1.5B-To-5B Growth Gate
+
+Status: production harness improvement. The `1.5B` model is the seed for the
+`5B` student, not a placeholder before downloading a larger base. SFT/RL can
+improve behavior but cannot create parameters, so the path to `5B` is an
+explicit model-growth and capability-transfer stage.
+
+Implementation:
+
+- Added SFT checkpoint selection non-regression checks for strict JSON boundary,
+  JSON validity, tool schema validity, tool-name match, exact argument match,
+  and prompt echo.
+- `best_tool_safe` now chooses only monotonic candidates relative to the run's
+  baseline; `best_tool_safe_unconstrained` remains available for diagnostics.
+- Added `docs/research/1_5b_to_5b_growth.md` to pin the correct project frame:
+  grow a larger student from the `1.5B` seed, then transfer capability with the
+  curated SFT/RL/teacher/verifier data.
+- Added `gyms/rlm_sft/plan_qwen_growth.py`, a manifest-producing Qwen growth
+  planner for the first `5B`-class student shape.
+
+Generated growth plan:
+
+- seed estimate: `1,543,656,960` parameters
+- target estimate: `5,341,661,952` parameters
+- growth multiple: `3.46x`
+- target shape: hidden `2816`, layers `32`, attention heads `22`, KV heads
+  `11`, intermediate `15360`
+- mapping rows: `291`
+- artifacts:
+  `gyms/rlm_sft/growth-qwen15-to-5b-v1/config.json`,
+  `gyms/rlm_sft/growth-qwen15-to-5b-v1/growth_manifest.json`
+
+Why this matters:
+
+- The v23 focused SFT pass showed that a checkpoint can improve token-F1 while
+  worsening prompt echo. That is useful signal, but not a promotion candidate.
+- Before spending real time on `5B` growth, the harness must refuse candidates
+  that make the operator experience worse while looking better on one metric.
+
+Verification:
+
+```bash
+python3 -m py_compile gyms/rlm_sft/hf_bench.py tests/python/test_rlm_sft_hf_bench_policy.py
+python3 -m py_compile gyms/rlm_sft/plan_qwen_growth.py tests/python/test_rlm_sft_qwen_growth.py
+python3 gyms/rlm_sft/plan_qwen_growth.py \
+  --seed-config gyms/rlm_sft/hf-cache/models--Qwen--Qwen2.5-Coder-1.5B/snapshots/df3ce67c0e24480f20468b6ef2894622d69eb73b/config.json \
+  --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v1 \
+  --format json
+python3 - <<'PY'
+import importlib.util
+from pathlib import Path
+for path in [
+    Path('tests/python/test_rlm_sft_hf_bench_policy.py'),
+    Path('tests/python/test_rlm_sft_qwen_growth.py'),
+]:
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    tests = [n for n in dir(module) if n.startswith('test_')]
+    for name in sorted(tests):
+        getattr(module, name)()
+    print(path, 'ran', len(tests), 'tests')
+PY
+```
+
 ### 2026-07-26 - Qwen 1.5B v23 Argument/Action Fidelity SFT20
 
 Status: not promoted. The focused continuation improved teacher-forced loss,
