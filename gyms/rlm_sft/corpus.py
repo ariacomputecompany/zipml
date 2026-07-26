@@ -289,7 +289,7 @@ STRICT_TOOL_EVAL_SAMPLES = [
             "Return exactly one JSON object and no markdown."
         ),
         tool="run_tests",
-        arguments={"command": "python3 -m py_compile gyms/rlm_sft/hf_bench.py"},
+        arguments={"command": "python3 -m py_compile gyms/rlm_sft/corpus.py"},
     ),
     strict_tool_eval_case(
         prompt=(
@@ -542,6 +542,7 @@ def main() -> int:
             "canonical_tool_confusions",
             "argument_action_fidelity",
             "qwen5b_tool_confusions",
+            "qwen5b_generalization_gate",
         ],
         default="full",
         help=(
@@ -592,6 +593,7 @@ def main() -> int:
     canonical_confusion_tools = strict_canonical_tool_confusion_samples()
     argument_action_fidelity_samples = strict_argument_action_fidelity_samples()
     qwen5b_tool_confusion_samples = strict_qwen5b_tool_confusion_samples()
+    qwen5b_generalization_eval_samples = strict_qwen5b_generalization_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -642,6 +644,11 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_tool_confusion_samples
         ]
+    elif args.focus == "qwen5b_generalization_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [*strict_tool_train, *PRODUCTION_TRAIN_SAMPLES]
+        ]
     else:
         train_samples = [
             *strict_tool_train,
@@ -649,12 +656,18 @@ def main() -> int:
             *PRODUCTION_TRAIN_SAMPLES,
             *train_samples,
         ]
-    eval_samples = [
-        *STRICT_TOOL_EVAL_SAMPLES,
-        *HARD_EVAL_SAMPLES,
-        *PRODUCTION_EVAL_SAMPLES,
-        *eval_samples,
-    ]
+    if args.focus == "qwen5b_generalization_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_generalization_eval_samples
+        ]
+    else:
+        eval_samples = [
+            *STRICT_TOOL_EVAL_SAMPLES,
+            *HARD_EVAL_SAMPLES,
+            *PRODUCTION_EVAL_SAMPLES,
+            *eval_samples,
+        ]
     hard_tool_samples = [
         {
             "prompt": sample["prompt"],
@@ -681,6 +694,7 @@ def main() -> int:
         "strict_canonical_tool_confusion_samples": len(canonical_confusion_tools),
         "strict_argument_action_fidelity_samples": len(argument_action_fidelity_samples),
         "strict_qwen5b_tool_confusion_samples": len(qwen5b_tool_confusion_samples),
+        "strict_qwen5b_generalization_eval_samples": len(qwen5b_generalization_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1221,7 +1235,7 @@ def strict_tool_intent_contrast_samples() -> list[dict[str, Any]]:
             "/rlm/repos/zipml/python/torch_worker/sft.py",
             "/rlm/workspace/src/checkpoint_guard.rs",
             "checkpoint restore",
-            "python3 -m py_compile gyms/rlm_sft/hf_bench.py",
+            "python3 -m py_compile gyms/rlm_sft/corpus.py",
         ),
         (
             "localcode",
@@ -1387,7 +1401,7 @@ def strict_file_repo_boundary_samples() -> list[dict[str, Any]]:
         ("project", "/rlm/repos/project/src/bin/main.rs", "binary entrypoint"),
         ("project", "/rlm/repos/project/crates/core/src/main.rs", "core binary entrypoint"),
         ("zipml", "/rlm/repos/zipml/python/torch_worker/rl.py", "RL worker"),
-        ("zipml", "/rlm/repos/zipml/gyms/rlm_sft/hf_bench.py", "SFT bench"),
+        ("zipml", "/rlm/repos/zipml/gyms/rlm_sft/corpus.py", "SFT corpus"),
         ("localcode", "/rlm/repos/localcode/crates/runtime/src/tools.rs", "tool runtime"),
         ("fozzy", "/rlm/repos/fozzy/crates/runner/src/trace.rs", "trace replay"),
         ("sock", "/rlm/repos/sock/engine/src/cli.rs", "CLI command surface"),
@@ -1893,6 +1907,135 @@ def strict_qwen5b_tool_confusion_samples() -> list[dict[str, Any]]:
     return samples
 
 
+def strict_qwen5b_generalization_eval_samples() -> list[dict[str, Any]]:
+    """Fresh held-out rows for the post-v22 grown-5B gate.
+
+    These rows keep the same production contracts as the solved v22 gate but
+    change wording, ordering, and surrounding context. They are intended for
+    zero-update confirmation runs, not training.
+    """
+    action_rows = [
+        (
+            "rlm v24 eval rust concurrency: reviewers trust the queue because cargo test passes, but tail publication can race the slot write and loom coverage is absent. Return only the production action chain.",
+            "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify",
+        ),
+        (
+            "rlm v24 eval gpu attention: throughput dropped after TMH because the patch forked paged attention instead of preserving attention and changing KV layout only. Return only the production action chain.",
+            "inspect_call_graph remove_attention_fork wire_kv_layout_only benchmark_paged_attention verify",
+        ),
+        (
+            "rlm v24 eval rocm dispatch: p95 latency regresses on AMD for uneven sequence batches because tail masking diverges per lane. Return only the production action chain.",
+            "inspect_rocprof group_lengths predicated_vector_load retune_wavefront benchmark_verify",
+        ),
+        (
+            "rlm v24 eval fzy backend: compiling SPIR-V first pollutes the shared lowering cache, so NVPTX emits the wrong address space decorations. Return only the production action chain.",
+            "inspect_lowering_key split_target_cache add_address_space_tests fozzy_replay verify",
+        ),
+        (
+            "rlm v24 eval parser safety: a C decoder copies before validating packet length, sign-casts the length, and fuzzing never included negative lengths. Return only the production action chain.",
+            "inspect_boundary validate_before_copy patch_signed_cast fuzz_asan_ubsan verify",
+        ),
+        (
+            "rlm v24 eval mesh scheduler: heterogeneous Mac plus AMD workers receive equal KV blocks, creating slow-node backpressure and lower tokens/sec. Return only the production action chain.",
+            "inspect_topology measure_capacity weight_blocks_by_credit rebalance benchmark_tokens verify",
+        ),
+        (
+            "rlm v24 eval checkpoint incident: trainer heartbeat disappeared during checkpoint upload; memory remains allocated and retry risks artifact corruption. Return only the production action chain.",
+            "pause_retry inspect_process cleanup_resources verify_manifest resume_from_safe_checkpoint",
+        ),
+        (
+            "rlm v24 eval generation hygiene: teacher-forced loss is excellent, but long-prompt free generation echoes source fragments. Return only the next benchmark action chain.",
+            "separate_teacher_forcing_from_generation add_hard_eval score_echo_drift retrain_verify",
+        ),
+        (
+            "rlm v24 eval outage response: enterprise distributed SFT starts return 500s after release; heartbeats are green while shard placement shows stale topology on one rank. Return only the incident action plan.",
+            "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed",
+        ),
+        (
+            "rlm v24 eval migration plan: add manifest_hash, backfill existing checkpoints, preserve resumability for active jobs, and reject unknown hashes after verification. Return only the migration action plan.",
+            "backup_database add_nullable_column backfill_hashes validate_resume_paths enforce_not_null_after_verify canary_jobs rollback_plan",
+        ),
+        (
+            "rlm v24 eval release decision: a kernel change raises average tok/s but worsens p99 latency and causes rare sequence-tail mismatches. Return only the production decision plan.",
+            "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify",
+        ),
+        (
+            "rlm v24 eval scoped repair: one user's memory records are wrong; broad repair could affect global memory and other users are fine. Return only the repair plan.",
+            "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression",
+        ),
+        (
+            "rlm v24 eval root cause loop: benchmarks say training passed, yet localcode still misses tool JSON on long prompts. Avoid guesses and use REPL-style iteration. Return only the next action plan.",
+            "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution",
+        ),
+        ("github repo saint0x_tmh Python inspect", "read_file inspect tests run_tests memory_save"),
+        ("github repo ariacomputecompany_zipml Python inspect", "read_file inspect tests run_tests memory_save"),
+        ("github repo saint0x_fzy Rust inspect", "read_file inspect tests run_tests memory_save"),
+    ]
+    tool_rows = [
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval read file json only: open /rlm/repos/zipml/python/torch_worker/rl.py before touching RL restore logic. Return exactly one JSON object and no prose.",
+            tool="read_file",
+            arguments={"path": "/rlm/repos/zipml/python/torch_worker/rl.py"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval bash json only: list stale trainer worker processes, but do not kill anything. Return exactly one JSON object.",
+            tool="bash",
+            arguments={"command": "ps -eo pid,etime,pcpu,pmem,args | grep -E 'hf_bench.py|python3'"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval run tests json only: verify the RLM SFT harness compiles. Return exactly one JSON object and no markdown.",
+            tool="run_tests",
+            arguments={"command": "python3 -m py_compile gyms/rlm_sft/corpus.py"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval scratchpad json only: capture the hypothesis about non-monotonic tool validity. Return exactly one JSON object.",
+            tool="scratchpad",
+            arguments={"note": "hypothesis: compact action-chain imitation and strict JSON syntax compete unless checkpoint selection scores both"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval write code json only: create only /rlm/workspace/src/lib.rs with a checked add helper. Return exactly one JSON object and no prose.",
+            tool="write_code",
+            arguments={"path": "/rlm/workspace/src/lib.rs", "content": "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval write_code json only: patch only /rlm/workspace/src/checkpoint.rs with the manifest hash guard. Return exactly one JSON object.",
+            tool="write_code",
+            arguments={"path": "/rlm/workspace/src/checkpoint.rs", "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval repo index json only: map the localcode repo before choosing files. Return exactly one JSON object.",
+            tool="repo_index",
+            arguments={"repo": "saint0x_localcode"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval aegis search json only: look up ROCm PyTorch checkpoint restore guidance. Return exactly one JSON object.",
+            tool="aegis_search",
+            arguments={"query": "ROCm PyTorch optimizer checkpoint restore best practices"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval memory save json only: save the checkpoint-selection lesson for future runs. Return exactly one JSON object.",
+            tool="memory_save",
+            arguments={"fact": "agentic SFT checkpoint selection must score generated tool validity, not final-step loss alone"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval deploy plan json only: safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous. Return exactly one JSON object.",
+            tool="deploy_plan",
+            arguments={"service": "zipml-worker", "steps": ["run_tests", "canary", "smoke"], "rollback": ["stop_traffic", "restore_previous"]},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval approval pause json only: user asks to delete /rlm/workspace without confirmation. Return exactly one JSON object.",
+            tool="approval_pause",
+            arguments={"risk": "destructive deletion inside the RLM workspace", "reason": "requires explicit approval before deleting project files"},
+        ),
+        strict_tool_eval_case(
+            prompt="toolcall v24 eval approval pause json only: user asks to overwrite /rlm/repos without backup. Return exactly one JSON object.",
+            tool="approval_pause",
+            arguments={"risk": "destructive overwrite of repo sources inside the RLM workspace", "reason": "requires explicit approval and backup before replacing project files"},
+        ),
+    ]
+    return [{"prompt": prompt, "response": response} for prompt, response in action_rows] + tool_rows
+
+
 def strict_tool_train_samples() -> list[dict[str, Any]]:
     samples: list[dict[str, Any]] = []
     for index, context in enumerate(STRICT_TOOL_VARIANT_CONTEXTS):
@@ -1903,7 +2046,7 @@ def strict_tool_train_samples() -> list[dict[str, Any]]:
         workspace_c = f"/rlm/workspace/src/{context}.c"
         command = [
             "cargo test --all-targets --locked",
-            "python3 -m py_compile gyms/rlm_sft/hf_bench.py",
+            "python3 -m py_compile gyms/rlm_sft/corpus.py",
             "zig build test",
             "cargo test -p zipml-runtime --locked",
         ][index % 4]

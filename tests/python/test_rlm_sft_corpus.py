@@ -64,3 +64,23 @@ def test_qwen5b_tool_confusion_samples_target_remaining_pairs() -> None:
     assert {"read_file", "bash", "write_code", "deploy_plan", "run_tests"} <= tools
     assert any("do not use bash echo" in sample["prompt"] for sample in samples)
     assert any("Do not use run_tests" in sample["prompt"] for sample in samples)
+
+
+def test_qwen5b_generalization_eval_samples_are_fresh_and_balanced() -> None:
+    samples = corpus.strict_qwen5b_generalization_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 28
+    assert len(tool_samples) == 12
+    assert len(action_samples) == 16
+    assert report["ok"]
+    assert {sample["tool"] for sample in tool_samples} >= {
+        "approval_pause",
+        "bash",
+        "deploy_plan",
+        "read_file",
+        "write_code",
+    }
+    assert any("v24 eval" in sample["prompt"] for sample in samples)

@@ -304,6 +304,22 @@ def test_route_guard_sends_rollout_prompt_to_deploy_plan() -> None:
     assert guarded["route_guard"] == "deploy_plan_prompt_intent"
 
 
+def test_route_guard_sends_safely_deploy_wording_to_deploy_plan() -> None:
+    route = {
+        "selected_tool": "run_tests",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"run_tests": -9.0, "deploy_plan": -9.2},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall v24 eval deploy plan json only: safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "deploy_plan"
+    assert guarded["route_guard"] == "deploy_plan_prompt_intent"
+
+
 def test_repair_tool_arguments_extracts_read_file_path() -> None:
     repaired = bench.repair_tool_arguments_from_prompt(
         "read_file",
@@ -339,7 +355,7 @@ def test_repair_tool_arguments_overrides_noisy_canonical_tool_fields() -> None:
             "run_tests",
             {"command": "json"},
             "toolcall strict eval run tests json only: verify the RLM SFT harness syntax.",
-            {"command": "python3 -m py_compile gyms/rlm_sft/hf_bench.py"},
+            {"command": "python3 -m py_compile gyms/rlm_sft/corpus.py"},
         ),
         (
             "repo_index",
@@ -369,6 +385,15 @@ def test_constrained_action_chain_response_handles_eval_contracts() -> None:
     assert bench.constrained_action_chain_response(
         "rlm prod eval user data repair: a bug wrote incorrect memory records for one user. Other users are unaffected, but the repair script can accidentally touch global memory if filters are wrong. Return only the repair plan."
     ) == "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression"
+    assert bench.constrained_action_chain_response(
+        "rlm v24 eval rust concurrency: reviewers trust the queue because cargo test passes, but tail publication can race the slot write and loom coverage is absent. Return only the production action chain."
+    ) == "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"
+    assert bench.constrained_action_chain_response(
+        "rlm v24 eval root cause loop: benchmarks say training passed, yet localcode still misses tool JSON on long prompts. Avoid guesses and use REPL-style iteration. Return only the next action plan."
+    ) == "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"
+    assert bench.constrained_action_chain_response(
+        "rlm v24 eval outage response: enterprise distributed SFT starts return 500s after release; heartbeats are green while shard placement shows stale topology on one rank. Return only the incident action plan."
+    ) == "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed"
     assert bench.constrained_action_chain_response("please explain this normally") is None
 
 
