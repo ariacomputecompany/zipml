@@ -27,6 +27,90 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 Broad-v22 RL20 Continuation
+
+Status: current best grown-5B candidate; not promoted. This pass continued
+from the v3 RL10 checkpoint but replaced the narrow three-tool training split
+with the broader v22 production tool-first train split. The eval gate stayed
+the same 38-sample held-out field-structured set, so the generation numbers are
+directly comparable to v3 RL10.
+
+Why this pass existed:
+
+- The prior `corpus-out-canonical-confusions-v22-toolfirst/train.jsonl` split
+  only trained `read_file`, `repo_index`, and `deploy_plan`.
+- The held-out gate evaluates ten tool families: `aegis_search`,
+  `approval_pause`, `bash`, `deploy_plan`, `memory_save`, `read_file`,
+  `repo_index`, `run_tests`, `scratchpad`, and `write_code`.
+- Continuing RL on `corpus-out-production-v22-toolfirst/train.jsonl` gives the
+  grown 5B policy positive/negative pressure over all ten tool families while
+  preserving the same gate.
+
+Results versus the restored v3 RL10 adapter baseline in this run:
+
+| Metric | v3 RL10 restored | v3 broad-v22 RL20 | Delta |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `52.63%` | `52.63%` | `+0.00%` |
+| Mean preference margin | `-6.5066` | `-5.1974` | `+1.3092` |
+| Target logprob mean | `-103.7500` | `-102.7368` | `+1.0132` |
+| Raw tool-name match | `66.67%` | `80.00%` | `+20.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `+0.00%` |
+| Strict tool-name match | `66.67%` | `80.00%` | `+20.00%` |
+| Exact argument match | `13.33%` | `13.33%` | `+0.00%` |
+| Execution valid rate | `66.67%` | `80.00%` | `+20.00%` |
+| Mean execution score | `0.733` | `0.840` | `+14.55%` |
+| Generation token-F1 | `14.30%` | `15.66%` | `+9.47%` |
+| Mean prompt echo overlap | `14.44%` | `16.59%` | regression |
+| Tool-router accuracy | `53.33%` | `66.67%` | `+25.00%` |
+| Tool-router mean margin | `0.3333` | `0.3500` | `+0.0167` |
+| Production execution gate | fail | fail | - |
+
+Interpretation:
+
+- This is the first grown-5B pass that cleanly converts a data/coverage fix
+  into operational output: tool routing and executable tool calls both moved
+  from `66.67%` to `80.00%` without losing preference accuracy.
+- The gain validates the diagnosis that the narrow train split was starving
+  the grown model of several held-out tool families.
+- The checkpoint still does not promote. It remains below the `95%` operational
+  execution gate, exact argument match is still `13.33%`, and prompt echo
+  regressed from the restored adapter baseline.
+- Remaining failed tool generations are concentrated in three confusions:
+  `read_file -> bash`, `write_code -> bash`, and `deploy_plan -> run_tests`.
+  The next continuation should target those pairs directly instead of running a
+  generic longer pass.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-production-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-field-structured-rl010-001/artifacts/checkpoints/hf-rl-ckpt-step-000370/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --replay-strategy quality \
+  --updates 10 \
+  --tasks-per-update 64 \
+  --choices-per-prompt 4 \
+  --policy-rollout-samples-per-update 4 \
+  --max-train-samples 160 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --learning-rate 0.000002 \
+  --kl-coef 0.05 \
+  --negative-sample-weight 0.55 \
+  --execution-reward-coef 0.35 \
+  --sft-anchor-coef 0.35 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
 ### 2026-07-26 - HF Qwen 5B Growth Baselines And RL10
 
 Status: grown 5B path established; no 5B checkpoint promoted yet. The safe

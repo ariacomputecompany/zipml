@@ -151,12 +151,24 @@ prompt echo improved `15.09% -> 14.44%`, and preference margin improved
 `1.8618 -> 3.0000`. Preference accuracy dipped `57.89% -> 55.26%`, exact
 arguments stayed `13.33%`, and the execution gate still failed.
 
+The broad-v22 RL20 continuation is the current best grown-5B candidate. It
+continued from the v3 RL10 adapter but trained against the broader v22
+production tool-first split, because the earlier focused train split only
+contained `read_file`, `repo_index`, and `deploy_plan` while the held-out gate
+expects all ten canonical tools. On the same 38-sample held-out gate, tool-name
+match improved `66.67% -> 80.00%`, execution validity improved
+`66.67% -> 80.00%`, mean execution score improved `0.733 -> 0.840`, token-F1
+improved `14.30% -> 15.66%`, and preference accuracy stayed flat at `52.63%`
+under the four-choice contrast setting. It still does not promote because the
+operational gate requires at least `95%` execution validity, exact arguments
+remain `13.33%`, and prompt echo regressed.
+
 ## Current Checkpoint
 
-The live winner is still the safe `1.5B` SFT40 repaired checkpoint. The v23
-argument/action continuation improved some focused teacher-forced metrics but
-regressed prompt echo, so it stays diagnostic only.
-
-The next production step is to run a tiny distillation/SFT warm-start against
-the materialized student. The safe `1.5B` checkpoint remains the promoted model
-until the grown student passes the same monotonic gates.
+The live winner is still the safe `1.5B` SFT40 repaired checkpoint. The best
+grown model is now v3 broad-v22 RL20 at `80.00%` execution validity, but it is
+still below promotion quality. The next production step is a surgical
+continuation focused on the remaining concrete confusions: `read_file -> bash`,
+`write_code -> bash`, and `deploy_plan -> run_tests`. The safe `1.5B`
+checkpoint remains promoted until the grown student passes the same monotonic
+execution and non-regression gates.
