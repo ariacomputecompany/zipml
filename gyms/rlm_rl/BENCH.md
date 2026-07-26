@@ -27,6 +27,75 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 1.5B v23 SFT10 Field-Structured Full Eval
+
+Status: production execution gate passed, but checkpoint not promoted because
+prompt echo regressed versus the safe SFT40 baseline. This pass establishes the
+monotonic promotion rule for the 1.5B-to-5B path: operational execution must
+stay green and quality metrics must not regress.
+
+This run evaluates the selected step-10 checkpoint from
+`gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5` against the same full
+v22 held-out field-structured eval used by the current safe SFT40 checkpoint.
+
+Results:
+
+| Metric | Safe SFT40 | v23 SFT10 |
+| --- | ---: | ---: |
+| Preference accuracy | `44.74%` | `44.74%` |
+| Mean preference margin | `-14.5609` | `-12.9076` |
+| Raw tool-name match | `100.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` |
+| Strict tool-name match | `100.00%` | `100.00%` |
+| Exact argument match | `26.67%` | `26.67%` |
+| Execution valid rate | `100.00%` | `100.00%` |
+| Mean execution score | `1.000` | `1.000` |
+| Generation token-F1 | `22.67%` | `22.99%` |
+| Mean prompt echo overlap | `7.73%` | `10.97%` |
+| Tool-router accuracy | `93.33%` | `93.33%` |
+| Tool-router mean margin | `6.0885` | `5.8982` |
+
+Production gates:
+
+- `production_execution_gate`: passes.
+- monotonic promotion decision: reject. Token-F1 and pairwise margin improved
+  slightly, but prompt echo regressed materially and exact argument match did
+  not move.
+
+Implementation note:
+
+- The strict `production_gate` now includes `prompt_echo_non_regression`, so a
+  future checkpoint cannot hide an echo regression behind improved loss or
+  token-F1.
+
+Interpretation:
+
+- v23 SFT10 is an informative non-promotion result. It shows the focused
+  curriculum can improve some scoring surfaces while still worsening generation
+  hygiene.
+- The safe base remains the SFT40 repaired checkpoint. The next candidate must
+  beat SFT40 on token-F1 or exact arguments while keeping prompt echo at or
+  below `7.73%` and preserving the `100%` execution gate.
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5/artifacts/checkpoints/hf-ckpt-step-000010/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen15-v23-arg-action-sft010-field-structured-full-eval-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode sft_adapter \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision float32
+```
+
 ### 2026-07-26 - HF Qwen 1.5B v22 SFT40 Field-Structured RL Quality 25
 
 Status: not promoted. The run kept the production execution gate green, but it

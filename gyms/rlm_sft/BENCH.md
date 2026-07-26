@@ -59,6 +59,85 @@ Environment:
 
 ## Recent HF Runs
 
+### 2026-07-26 - Qwen 1.5B v23 Argument/Action Fidelity SFT20
+
+Status: not promoted. The focused continuation improved teacher-forced loss,
+token accuracy, and token-F1 on the new v23 slice, but regressed JSON validity,
+strict JSON boundary, and prompt echo. The selected intermediate checkpoint was
+sent to the v22 production execution gate and rejected as non-monotonic.
+
+Corpus:
+
+```bash
+python3 gyms/rlm_sft/corpus.py \
+  --focus argument_action_fidelity \
+  --out-dir gyms/rlm_sft/corpus-out-v23-argument-action-fidelity \
+  --format json
+```
+
+Corpus report:
+
+- train samples: `31`
+- eval samples: `47`
+- tool samples: `408`
+- focused argument/action fidelity samples: `31`
+- tool validation: `ok`
+
+Run:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_sft/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-v23-argument-action-fidelity/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-v23-argument-action-fidelity/eval.jsonl \
+  --work-dir gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5 \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen15-v22-toolfirst-sft-100-lr5e5/artifacts/checkpoints/hf-ckpt-step-000040/training_state.pt \
+  --max-train-samples 31 \
+  --max-eval-samples 31 \
+  --max-optimizer-steps 20 \
+  --eval-every-steps 5 \
+  --learning-rate 0.00001 \
+  --precision float32
+```
+
+Focused-slice results:
+
+| Metric | SFT40 baseline | Step 10 selected | Step 20 final |
+| --- | ---: | ---: | ---: |
+| Eval loss | `4.9317` | `4.6324` | `4.4297` |
+| Token accuracy | `40.32%` | `41.04%` | `42.49%` |
+| Mean token-F1 | `10.61%` | `10.66%` | `11.22%` |
+| JSON valid rate | `90.91%` | `90.91%` | `81.82%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `90.91%` |
+| Raw tool-name match | `27.27%` | `27.27%` | `27.27%` |
+| Tool schema valid rate | `9.09%` | `9.09%` | `9.09%` |
+| Tool-name match | `9.09%` | `9.09%` | `9.09%` |
+| Exact argument match | `0.00%` | `0.00%` | `0.00%` |
+| Prompt echo overlap | `8.11%` | `13.30%` | `12.03%` |
+
+Artifacts:
+
+```text
+selected checkpoint: gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5/artifacts/checkpoints/hf-ckpt-step-000010/training_state.pt
+final checkpoint: gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5/artifacts/checkpoints/hf-ckpt-step-000020/training_state.pt
+final export: gyms/rlm_sft/run-hf-qwen15-v23-arg-action-sft020-lr1e5/artifacts/exports/hf-adapter-export-step-000020
+```
+
+Interpretation:
+
+- The focused curriculum is useful diagnostically: it exposes the exact 1.5B
+  bottleneck after the safe SFT40 checkpoint. The model can absorb the examples
+  as loss and token accuracy, but free generation still fails to convert that
+  into exact tool arguments.
+- Step 10 was the best tool-safe checkpoint because step 20 regressed JSON
+  validity and strict boundary. Even step 10 increased prompt echo, so it is not
+  a monotonic successor to SFT40.
+- The next safe step should improve the decoder/prefix/objective around exact
+  tool argument fields, or run the same data at larger model scale, rather than
+  promoting this 1.5B continuation.
+
 ### 2026-07-26 - Qwen 1.5B v22 Tool-First SFT 100-Step Continuation
 
 Status: adapter artifact created; step-40 checkpoint selected for downstream

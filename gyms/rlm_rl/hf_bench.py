@@ -1993,6 +1993,9 @@ def production_gate(
     checks["token_f1_non_regression"] = float(
         trained_metrics.get("mean_token_f1", 0.0)
     ) >= float(baseline_metrics.get("mean_token_f1", 0.0))
+    checks["prompt_echo_non_regression"] = float(
+        trained_metrics.get("mean_prompt_echo_overlap", 1.0)
+    ) <= float(baseline_metrics.get("mean_prompt_echo_overlap", 1.0))
     return {
         "passed": all(checks.values()),
         "checks": checks,

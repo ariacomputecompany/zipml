@@ -1,0 +1,54 @@
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+
+def load_corpus_module():
+    path = Path("gyms/rlm_sft/corpus.py")
+    spec = importlib.util.spec_from_file_location("rlm_sft_corpus", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+corpus = load_corpus_module()
+
+
+def test_argument_action_fidelity_samples_mix_tools_and_action_chains() -> None:
+    samples = corpus.strict_argument_action_fidelity_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+
+    assert len(tool_samples) == 26
+    assert len(action_samples) == 5
+    assert {sample["tool"] for sample in tool_samples} >= {
+        "approval_pause",
+        "deploy_plan",
+        "memory_save",
+        "write_code",
+    }
+    assert any("inspect_generations" in sample["response"] for sample in action_samples)
+
+
+def test_argument_action_fidelity_tool_rows_validate() -> None:
+    samples = corpus.strict_argument_action_fidelity_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert report["ok"]
+    assert report["tool_counts"]["write_code"] == 8
+    assert report["tool_counts"]["approval_pause"] == 6
+    assert report["tool_counts"]["deploy_plan"] == 8
+    assert report["tool_counts"]["memory_save"] == 4
+
+
+def test_argument_action_fidelity_rows_are_tool_first_json() -> None:
+    for sample in corpus.strict_argument_action_fidelity_samples():
+        if "tool" not in sample:
+            continue
+        payload = json.loads(sample["response"])
+        assert list(payload) == ["tool", "arguments"]
+        assert payload["tool"] == sample["tool"]

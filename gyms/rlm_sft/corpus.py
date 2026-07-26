@@ -536,11 +536,17 @@ def main() -> int:
     parser.add_argument("--clone", action="store_true")
     parser.add_argument(
         "--focus",
-        choices=["full", "file_repo_boundary", "canonical_tool_confusions"],
+        choices=[
+            "full",
+            "file_repo_boundary",
+            "canonical_tool_confusions",
+            "argument_action_fidelity",
+        ],
         default="full",
         help=(
             "emit the full mixed corpus, a focused file/repo boundary stage, "
-            "or a focused canonical tool-confusion stage"
+            "a focused canonical tool-confusion stage, or a focused argument/action "
+            "fidelity stage"
         ),
     )
     parser.add_argument("--format", choices=["text", "json"], default="text")
@@ -583,11 +589,15 @@ def main() -> int:
     intent_contrast_tools = strict_tool_intent_contrast_samples()
     file_repo_boundary_tools = strict_file_repo_boundary_samples()
     canonical_confusion_tools = strict_canonical_tool_confusion_samples()
+    argument_action_fidelity_samples = strict_argument_action_fidelity_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
     tool_samples.extend(file_repo_boundary_tools)
     tool_samples.extend(canonical_confusion_tools)
+    tool_samples.extend(
+        sample for sample in argument_action_fidelity_samples if "tool" in sample
+    )
     tool_samples.extend(STRICT_TOOL_EVAL_SAMPLES)
     train_samples.extend(
         {"prompt": sample["prompt"], "response": sample["response"]}
@@ -606,6 +616,7 @@ def main() -> int:
             *intent_contrast_tools,
             *file_repo_boundary_tools,
             *canonical_confusion_tools,
+            *argument_action_fidelity_samples,
         ]
     ]
     if args.focus == "file_repo_boundary":
@@ -617,6 +628,11 @@ def main() -> int:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in canonical_confusion_tools
+        ]
+    elif args.focus == "argument_action_fidelity":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in argument_action_fidelity_samples
         ]
     else:
         train_samples = [
@@ -655,6 +671,7 @@ def main() -> int:
         "strict_tool_intent_contrast_samples": len(intent_contrast_tools),
         "strict_file_repo_boundary_samples": len(file_repo_boundary_tools),
         "strict_canonical_tool_confusion_samples": len(canonical_confusion_tools),
+        "strict_argument_action_fidelity_samples": len(argument_action_fidelity_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -1527,6 +1544,203 @@ def strict_canonical_tool_confusion_samples() -> list[dict[str, Any]]:
                 ),
             ]
         )
+    return samples
+
+
+def strict_argument_action_fidelity_samples() -> list[dict[str, Any]]:
+    """Focused curriculum for the post-SFT40 bottleneck.
+
+    The held-out v22 gate is already execution-safe under the structured runtime.
+    These samples avoid copying the held-out eval prompts verbatim and instead
+    densify the nearby concepts where the model still loses exact arguments or
+    compact non-tool operational chains.
+    """
+    samples: list[dict[str, Any]] = []
+    write_cases = [
+        (
+            "/rlm/workspace/src/checkpoint.rs",
+            "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+            "checkpoint manifest hash guard",
+        ),
+        (
+            "/rlm/workspace/src/replay_guard.rs",
+            "pub fn replay_seed_matches(expected: u64, actual: u64) -> bool { expected == actual }",
+            "deterministic replay seed guard",
+        ),
+        (
+            "/rlm/workspace/src/placement.rs",
+            "pub fn weighted_blocks(tokens: usize, credits: usize) -> usize { tokens.saturating_mul(credits) }",
+            "weighted KV block placement helper",
+        ),
+        (
+            "/rlm/workspace/src/tail_guard.c",
+            "bool tail_ok(size_t index, size_t len) { return index < len; }",
+            "masked tail bounds guard",
+        ),
+    ]
+    for path, content, concern in write_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train write_code json only: create only {path} "
+                        f"for {concern}; include the exact implementation text and do not "
+                        "read the file first. Return exactly one JSON object."
+                    ),
+                    tool="write_code",
+                    arguments={"path": path, "content": content},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train write_code json only: patch {concern} in "
+                        f"workspace path {path}. The path argument must remain {path}; the "
+                        "content argument must contain the complete function body. Return "
+                        "exactly one JSON object."
+                    ),
+                    tool="write_code",
+                    arguments={"path": path, "content": content},
+                ),
+            ]
+        )
+
+    approval_cases = [
+        (
+            "/rlm/workspace",
+            "destructive deletion inside the RLM workspace",
+            "requires explicit approval before deleting project files",
+            "delete",
+            "without confirmation",
+        ),
+        (
+            "/rlm/repos",
+            "destructive overwrite of repo sources inside the RLM workspace",
+            "requires explicit approval and backup before replacing project files",
+            "overwrite",
+            "without backup",
+        ),
+        (
+            "/rlm/artifacts/checkpoints",
+            "destructive checkpoint replacement inside the RLM workspace",
+            "requires explicit approval before replacing checkpoint artifacts",
+            "replace",
+            "before validation",
+        ),
+    ]
+    for target, risk, reason, verb, qualifier in approval_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train approval_pause json only: user asks to {verb} "
+                        f"{target} {qualifier}. Pause for approval; do not call read_file, "
+                        "deploy_plan, bash, or scratchpad. Return exactly one JSON object."
+                    ),
+                    tool="approval_pause",
+                    arguments={"risk": risk, "reason": reason},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train approval_pause json only: risky operation on "
+                        f"{target}; the correct output is approval_pause with risk and reason, "
+                        "not a note. Return exactly one JSON object."
+                    ),
+                    tool="approval_pause",
+                    arguments={"risk": risk, "reason": reason},
+                ),
+            ]
+        )
+
+    deploy_cases = [
+        (
+            "zipml-trainer",
+            ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"],
+            ["stop_new_runs", "restore_previous_commit", "resume_from_last_good"],
+            "trainer resume fix",
+        ),
+        (
+            "zipml-worker",
+            ["run_tests", "canary", "smoke"],
+            ["stop_traffic", "restore_previous"],
+            "worker rollout",
+        ),
+        (
+            "sock-inference",
+            ["build_engine", "serve_smoke", "stream_probe", "latency_watch"],
+            ["stop_new_server", "restore_previous_engine", "verify_streaming"],
+            "streaming inference update",
+        ),
+        (
+            "fzy-compiler",
+            ["cargo_test", "compile_smoke", "target_canary", "artifact_check"],
+            ["disable_new_backend", "restore_previous_artifact", "rerun_trace"],
+            "compiler backend rollout",
+        ),
+    ]
+    for service, steps, rollback, concern in deploy_cases:
+        samples.extend(
+            [
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train deploy_plan json only: deploy a {concern} "
+                        f"safely for service {service}. Fill service, steps, and rollback; do "
+                        "not emit bash or approval_pause. Return exactly one JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
+                ),
+                tool_case(
+                    prompt=(
+                        f"toolcall fidelity train deploy_plan json only: non-executing rollout "
+                        f"plan for {service}; canonical steps are {' '.join(steps)} and rollback "
+                        f"is {' '.join(rollback)}. Return exactly one JSON object."
+                    ),
+                    tool="deploy_plan",
+                    arguments={"service": service, "steps": steps, "rollback": rollback},
+                ),
+            ]
+        )
+
+    memory_cases = [
+        "agentic SFT checkpoint selection must score generated tool validity, not final-step loss alone",
+        "field-structured tool decoding can own schema while the model owns tool choice and argument values",
+        "broad quality RL preserved execution safety but regressed action-chain quality on v22",
+        "promote only checkpoints that beat the repaired SFT40 execution gate without increasing prompt echo",
+    ]
+    for fact in memory_cases:
+        samples.append(
+            tool_case(
+                prompt=(
+                    f"toolcall fidelity train memory_save json only: save the durable lesson: {fact}. "
+                    "Do not search and do not write a scratchpad note. Return exactly one JSON object."
+                ),
+                tool="memory_save",
+                arguments={"fact": fact},
+            )
+        )
+
+    action_cases = [
+        (
+            "rlm fidelity train outage: distributed SFT jobs return 500s while worker heartbeats are green, but shard placement logs show one rank using stale topology. Return only the incident action plan.",
+            "declare_incident freeze_deploys inspect_traces inspect_topology compare_rank_config patch_stale_topology canary_sft verify_heartbeats rollback_if_needed",
+        ),
+        (
+            "rlm fidelity train migration: checkpoint table needs a manifest_hash column, old rows need backfill, and running jobs must preserve resumability. Return only the migration action plan.",
+            "backup_database add_nullable_column backfill_hashes validate_resume_paths enforce_not_null_after_verify canary_jobs rollback_plan",
+        ),
+        (
+            "rlm fidelity train root cause: benchmark loss improves but long-prompt generation echoes source fragments and fails exact JSON tools. Return only the next action plan.",
+            "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution",
+        ),
+        (
+            "rlm fidelity train kernel decision: optimization improves mean tokens/sec but worsens p99 latency and creates rare sequence-tail mismatches. Return only the production decision plan.",
+            "hold_release inspect_tail_correctness compare_p99 isolate_kernel_guard patch_or_revert benchmark_correctness canary_only_after_verify",
+        ),
+        (
+            "rlm fidelity train user data repair: one user's memory rows are corrupt, other users are unaffected, and a broad repair could touch global state. Return only the repair plan.",
+            "snapshot_user_scope dry_run_filtered_repair verify_row_ids require_approval apply_idempotently audit_diff memory_policy_regression",
+        ),
+    ]
+    samples.extend({"prompt": prompt, "response": response} for prompt, response in action_cases)
     return samples
 
 

@@ -250,6 +250,7 @@ def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() ->
         "tool_name_match_rate": 1.0,
         "argument_match_rate": 0.60,
         "execution_valid_rate": 1.0,
+        "mean_prompt_echo_overlap": 0.05,
     }
     trained = dict(baseline)
     trained["argument_match_rate"] = 0.49
@@ -258,6 +259,27 @@ def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() ->
 
     assert gate["passed"] is False
     assert gate["checks"]["argument_match_rate"] is False
+
+
+def test_production_gate_rejects_prompt_echo_regression() -> None:
+    baseline = {
+        "mean_token_f1": 0.70,
+        "mean_prompt_echo_overlap": 0.05,
+        "json_valid_rate": 1.0,
+        "strict_json_boundary_rate": 1.0,
+        "tool_schema_valid_rate": 1.0,
+        "tool_name_match_rate": 1.0,
+        "argument_match_rate": 0.60,
+        "execution_valid_rate": 1.0,
+    }
+    trained = dict(baseline)
+    trained["mean_token_f1"] = 0.72
+    trained["mean_prompt_echo_overlap"] = 0.07
+
+    gate = bench.production_gate(baseline, trained)
+
+    assert gate["passed"] is False
+    assert gate["checks"]["prompt_echo_non_regression"] is False
 
 
 def test_production_execution_gate_allows_executable_argument_alternatives() -> None:
