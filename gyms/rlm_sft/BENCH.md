@@ -81,15 +81,28 @@ Implementation:
 
 Generated growth plan:
 
-- seed estimate: `1,543,656,960` parameters
-- target estimate: `5,341,661,952` parameters
+- seed estimate: `1,543,714,304` parameters
+- target estimate: `5,341,842,176` parameters
 - growth multiple: `3.46x`
 - target shape: hidden `2816`, layers `32`, attention heads `22`, KV heads
   `11`, intermediate `15360`
-- mapping rows: `291`
+- mapping rows: `386`
 - artifacts:
   `gyms/rlm_sft/growth-qwen15-to-5b-v1/config.json`,
   `gyms/rlm_sft/growth-qwen15-to-5b-v1/growth_manifest.json`
+
+Materialized checkpoint:
+
+- path: `gyms/rlm_sft/growth-qwen15-to-5b-v1-materialized`
+- tensors: `386`
+- shards: `11`
+- indexed tensor bytes: `10,683,684,352`
+- package size on disk: `10G`
+- CPU Transformers load: passed
+- CPU forward smoke: logits shape `(1, 2, 151936)`, dtype `bfloat16`
+- CPU one-token generate smoke: generated shape `(1, 3)`, token id `2874`
+- overlap-copy smoke: sampled seed slices compare equal; sampled new-capacity
+  slices have nonzero initialized values
 
 Why this matters:
 
@@ -103,9 +116,17 @@ Verification:
 ```bash
 python3 -m py_compile gyms/rlm_sft/hf_bench.py tests/python/test_rlm_sft_hf_bench_policy.py
 python3 -m py_compile gyms/rlm_sft/plan_qwen_growth.py tests/python/test_rlm_sft_qwen_growth.py
+python3 -m py_compile gyms/rlm_sft/materialize_qwen_growth.py tests/python/test_rlm_sft_materialize_qwen_growth.py
 python3 gyms/rlm_sft/plan_qwen_growth.py \
   --seed-config gyms/rlm_sft/hf-cache/models--Qwen--Qwen2.5-Coder-1.5B/snapshots/df3ce67c0e24480f20468b6ef2894622d69eb73b/config.json \
   --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v1 \
+  --format json
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages \
+python3 gyms/rlm_sft/materialize_qwen_growth.py \
+  --seed-model gyms/rlm_sft/hf-cache/models--Qwen--Qwen2.5-Coder-1.5B/snapshots/df3ce67c0e24480f20468b6ef2894622d69eb73b/model.safetensors \
+  --manifest gyms/rlm_sft/growth-qwen15-to-5b-v1/growth_manifest.json \
+  --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v1-materialized \
+  --shard-size-gb 1.0 \
   --format json
 python3 - <<'PY'
 import importlib.util
@@ -113,6 +134,7 @@ from pathlib import Path
 for path in [
     Path('tests/python/test_rlm_sft_hf_bench_policy.py'),
     Path('tests/python/test_rlm_sft_qwen_growth.py'),
+    Path('tests/python/test_rlm_sft_materialize_qwen_growth.py'),
 ]:
     spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)

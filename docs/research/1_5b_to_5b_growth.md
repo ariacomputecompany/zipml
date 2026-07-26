@@ -71,10 +71,40 @@ python3 gyms/rlm_sft/plan_qwen_growth.py \
 ```
 
 It writes `config.json` and `growth_manifest.json`. The manifest records the
-target parameter estimate, layer reuse plan, overlap-copy shapes, and which
-capacity must be freshly initialized. Full tensor materialization should be
-implemented behind this manifest so every grown checkpoint has reproducible
-lineage.
+target parameter estimate, layer reuse plan, overlap-copy shapes, Qwen attention
+bias growth, and which capacity must be freshly initialized.
+
+The materialization tool is:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages \
+python3 gyms/rlm_sft/materialize_qwen_growth.py \
+  --seed-model gyms/rlm_sft/hf-cache/models--Qwen--Qwen2.5-Coder-1.5B/snapshots/df3ce67c0e24480f20468b6ef2894622d69eb73b/model.safetensors \
+  --manifest gyms/rlm_sft/growth-qwen15-to-5b-v1/growth_manifest.json \
+  --out-dir gyms/rlm_sft/growth-qwen15-to-5b-v1-materialized \
+  --shard-size-gb 1.0 \
+  --format json
+```
+
+It writes a local Hugging Face-style checkpoint directory with tokenizer
+sidecars, `model.safetensors.index.json`, and sharded grown weights. The local
+weight directory is intentionally ignored by git; it is reproducible from the
+tracked planner, manifest, and seed snapshot.
+
+Current materialized artifact:
+
+- path: `gyms/rlm_sft/growth-qwen15-to-5b-v1-materialized`
+- tensors: `386`
+- shards: `11`
+- indexed tensor bytes: `10,683,684,352`
+- package size on disk: `10G`
+- Transformers config load: `qwen2`, hidden `2816`, layers `32`, heads `22`,
+  KV heads `11`, intermediate `15360`, vocab `151936`
+- CPU `AutoModelForCausalLM.from_pretrained` load: passes
+- CPU forward smoke: logits shape `(1, 2, 151936)`, dtype `bfloat16`
+- CPU one-token generate smoke: generated shape `(1, 3)`
+- sampled overlap-copy verification: seed slices are equal in the grown tensors
+  and new capacity has nonzero deterministic initialization
 
 ## Current Checkpoint
 
@@ -82,5 +112,6 @@ The live winner is still the safe `1.5B` SFT40 repaired checkpoint. The v23
 argument/action continuation improved some focused teacher-forced metrics but
 regressed prompt echo, so it stays diagnostic only.
 
-The next production step is to make the training harness itself enforce this
-monotonic rule before running more expensive growth work.
+The next production step is to run a tiny distillation/SFT warm-start against
+the materialized student. The safe `1.5B` checkpoint remains the promoted model
+until the grown student passes the same monotonic gates.

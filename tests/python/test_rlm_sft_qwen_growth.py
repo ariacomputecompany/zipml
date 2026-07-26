@@ -62,3 +62,21 @@ def test_growth_manifest_tracks_new_capacity_and_layer_reuse() -> None:
     layer_31 = next(row for row in mapping if row["target"] == "model.layers.31.self_attn.q_proj.weight")
     assert layer_31["source"] == "model.layers.3.self_attn.q_proj.weight"
     assert layer_31["new_capacity"] is True
+
+
+def test_growth_manifest_includes_qwen_attention_biases() -> None:
+    target = growth.make_target_config(
+        SEED,
+        hidden_size=2816,
+        intermediate_size=15360,
+        layers=32,
+        attention_heads=22,
+        kv_heads=11,
+        target_name="test-5b",
+    )
+    manifest = growth.build_manifest(SEED, target)
+    mapping = {row["target"]: row for row in manifest["tensor_mapping"]}
+
+    assert "model.layers.0.self_attn.q_proj.bias" in mapping
+    assert mapping["model.layers.0.self_attn.q_proj.bias"]["target_shape"] == [2816]
+    assert mapping["model.layers.0.self_attn.k_proj.bias"]["target_shape"] == [1408]
