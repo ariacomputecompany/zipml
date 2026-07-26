@@ -398,31 +398,44 @@ def main() -> int:
                     "checkpoint_path": last_checkpoint["checkpoint_path"],
                 },
             )
-    append_progress(
-        progress_path,
-        {"event": "final_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
-    )
-    trained = evaluate(runtime, session_id, eval_tasks)
-    append_progress(
-        progress_path,
-        {"event": "final_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
-    )
-    generation_trained = evaluate_generation(
-        runtime,
-        session_id,
-        generation_eval_samples,
-        max_generation_tokens=args.max_generation_tokens,
-        generation_prompt_tokens=args.generation_prompt_tokens,
-        structured_tool_generation=(
-            args.structured_tool_generation or args.field_structured_tool_generation
-        ),
-        field_structured_tool_generation=args.field_structured_tool_generation,
-    )
-    tool_router_trained = evaluate_tool_router(
-        runtime,
-        session_id,
-        generation_eval_tool_samples,
-    )
+    if args.updates == 0:
+        trained = baseline
+        generation_trained = generation_baseline
+        tool_router_trained = tool_router_baseline
+        append_progress(
+            progress_path,
+            {
+                "event": "final_reused_baseline",
+                "elapsed_ms": elapsed_ms(started_at),
+                "reason": "updates=0",
+            },
+        )
+    else:
+        append_progress(
+            progress_path,
+            {"event": "final_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
+        )
+        trained = evaluate(runtime, session_id, eval_tasks)
+        append_progress(
+            progress_path,
+            {"event": "final_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
+        )
+        generation_trained = evaluate_generation(
+            runtime,
+            session_id,
+            generation_eval_samples,
+            max_generation_tokens=args.max_generation_tokens,
+            generation_prompt_tokens=args.generation_prompt_tokens,
+            structured_tool_generation=(
+                args.structured_tool_generation or args.field_structured_tool_generation
+            ),
+            field_structured_tool_generation=args.field_structured_tool_generation,
+        )
+        tool_router_trained = evaluate_tool_router(
+            runtime,
+            session_id,
+            generation_eval_tool_samples,
+        )
     publication = publish_policy(runtime, session_id, args.updates, timings)
     result = {
         "schema": "zipml.rlm_hf_rl_bench.v1",

@@ -27,6 +27,78 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 1.5B v22 Field-Structured Base Full Eval
+
+Status: baseline only; not production-ready; no checkpoint promoted.
+
+This pass establishes the first `Qwen/Qwen2.5-Coder-1.5B` base-model baseline
+on the same full v22 field-structured eval used for the 0.5B checkpoint. It
+uses `--updates 0` and `--reference-model-mode replay_logprob` because no 1.5B
+SFT adapter exists yet.
+
+Eval profile:
+
+- `38` held-out eval tasks
+- `38` generation eval samples
+- `15` strict tool-call samples
+- `23` non-tool RLM action-chain samples
+
+Results:
+
+| Metric | 0.5B SFT+RL checkpoint | 1.5B base |
+| --- | ---: | ---: |
+| Preference accuracy | `39.47%` | `44.74%` |
+| JSON valid rate | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` |
+| Raw tool-name match | `100.00%` | `60.00%` |
+| Tool schema valid rate | `100.00%` | `93.33%` |
+| Strict tool-name match | `100.00%` | `53.33%` |
+| Exact argument match | `13.33%` | `6.67%` |
+| Execution valid rate | `100.00%` | `53.33%` |
+| Mean execution score | `1.000` | `0.613` |
+| Generation token-F1 | `31.89%` | `12.92%` |
+| Mean prompt echo overlap | `8.66%` | `16.57%` |
+| Tool-router accuracy | `93.33%` | `60.00%` |
+| Tool-router mean margin | `7.0290` | `-0.3291` |
+
+Production gates:
+
+- `production_execution_gate`: fails on tool schema, tool-name match,
+  execution validity, and mean execution score.
+- strict imitation `production_gate`: fails on argument parity plus the same
+  operational tool-call checks.
+
+Command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-1.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen15-v22-field-structured-base-full-eval-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision float32
+```
+
+Interpretation:
+
+- Larger base-model scale alone does not solve the RLM tool contract. The 1.5B
+  base model has a modestly better pairwise preference score, but it is much
+  worse at the production surface that matters most: selecting the right tool
+  and producing executable arguments under the runtime schema.
+- The 0.5B post-trained checkpoint remains the current operational winner on
+  this eval. The next scale step is not RL directly on 1.5B base; it is a 1.5B
+  SFT adapter on the v22 tool-first corpus, followed by the same field-
+  structured eval gate, and only then RL continuation.
+- The first 1.5B zero-update run exposed duplicate final evaluation work. The
+  harness now reuses baseline eval/generation/router outputs when `updates=0`,
+  so future baseline gates avoid the second full generation sweep.
+
 ### 2026-07-26 - HF Qwen v22 Field-Structured Full Eval
 
 Status: production execution gate passed; checkpoint not promoted because this
