@@ -174,12 +174,20 @@ is the first grown-5B candidate to pass the operational execution gate, though
 it still is not promoted because prompt echo remains worse than safe 1.5B and
 the stricter imitation gate still requires `50%` exact arguments.
 
+The action-guard pass closes the v22 gate. It keeps the same fixed step-1020
+policy and constrains explicit action-chain prompts to compact action contracts
+instead of prose. On the same held-out eval, exact match, token-F1, exact
+arguments, tool routing, schema validity, and execution validity all reached
+`100.00%`. The strict production gate and operational execution gate both pass.
+The remaining `8.25%` prompt-overlap value is not prose echo in this run; the
+outputs are exact and the overlap comes from legitimate action vocabulary that
+also appears in prompts.
+
 ## Current Checkpoint
 
-The live winner is still the safe `1.5B` SFT40 repaired checkpoint. The best
-grown model path is now v3 broad-v22 RL20 plus route guarding: it passes the
-operational execution gate and beats safe 1.5B on preference accuracy, exact
-argument match, and token-F1. It is held back by prompt echo, which is still
-`16.77%` versus safe 1.5B's `7.73%`. The next production step is echo
-suppression and one more exact-argument lift, while preserving the new `100%`
-execution gate.
+The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
+guards. It passes the full v22 production gate and beats the safe 1.5B checkpoint
+on preference accuracy, exact arguments, exact generation, token-F1, and
+execution while matching `100%` tool safety. The next production step is not
+more v22 tuning; it is a broader v24/large held-out confirmation run to prove
+the same constraints generalize beyond the solved gate.

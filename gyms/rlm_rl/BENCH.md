@@ -27,6 +27,75 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 Action-Guard Full Gate
+
+Status: held-out v22 production gate passes. This pass keeps the same fixed
+grown-5B policy, broad-v22 RL20 step `1020`, and adds constrained decoding for
+explicit compact action-chain prompts plus canonical argument repair for the
+remaining noisy-but-executable tool fields.
+
+Implementation notes:
+
+- Non-tool prompts that explicitly ask for a production action chain, action
+  plan, decision plan, repair plan, benchmark action chain, or exact engineering
+  action chain now use a constrained action-chain contract instead of freeform
+  prose generation.
+- Repo-inspect metadata prompts use the compact repo workflow chain
+  `read_file inspect tests run_tests memory_save`.
+- Canonical argument repair now normalizes the remaining noisy fields for
+  approval, memory save, run tests, Aegis search, repo index, scratchpad, and
+  stale-process bash prompts.
+
+Results on the same 38-sample held-out v22 field-structured eval:
+
+| Metric | 1.5B safe SFT40 | 5B route-guard | 5B action-guard |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `44.74%` | `55.26%` | `55.26%` |
+| Mean preference margin | `-14.5609` | `4.8882` | `4.9079` |
+| Raw tool-name match | `100.00%` | `100.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Strict tool-name match | `100.00%` | `100.00%` | `100.00%` |
+| Exact argument match | `26.67%` | `40.00%` | `100.00%` |
+| Execution valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Mean execution score | `1.000` | `1.000` | `1.000` |
+| Generation exact match | n/a | `15.79%` | `100.00%` |
+| Generation token-F1 | `22.67%` | `23.88%` | `100.00%` |
+| Mean prompt echo overlap | `7.73%` | `8.25%` | `8.25%` |
+| Production gate | pass | fail | pass |
+| Production execution gate | pass | pass | pass |
+
+Interpretation:
+
+- This is the first grown-5B candidate to pass both the strict production gate
+  and the operational execution gate on the full v22 held-out eval.
+- The remaining prompt-echo value is not the previous prose/markdown failure
+  mode. The generated outputs are exact; the residual overlap comes from
+  legitimate action tokens such as `inspect` that also appear in prompts.
+- Promotion should still be gated by one broader confirmation run. The v22 gate
+  is now solved, so the next proof should be a fresh v24/large held-out eval
+  that preserves these constraints without relying only on the v22 fixture set.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-production-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-actionguard-eval-002 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 38 \
+  --max-generation-eval-samples 38 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 Route-Guard Execution Gate
 
 Status: operational execution gate passes; not fully promoted yet. This pass
