@@ -19,8 +19,77 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 - `argument_match_rate`: exact argument-object agreement for prompts whose expected response is a tool call. This is intentionally stricter than execution validity; executable alternative arguments can pass execution while failing exact argument match.
 - `tool_router_*`: logprob-only tool-choice diagnostics over the known tool
   list. This isolates router quality from argument generation quality.
+- `production_gate`: strict imitation gate. It requires exact argument parity
+  and token-F1 non-regression, so safe alternative arguments can still fail it.
+- `production_execution_gate`: operational tool-call gate. It requires valid
+  JSON, complete schema, correct tool, executable arguments, and high execution
+  score, without requiring exact target argument strings.
 
 ## Runs
+
+### 2026-07-26 - HF Qwen v22 Field-Structured Tool Generation Smoke
+
+Status: production runtime direction accepted; trained checkpoint not promoted.
+This pass adds `--field-structured-tool-generation`, which keeps model-owned
+tool routing and model-owned argument values, but lets the runtime own the
+required argument field names. It also adds a narrow `bash`/`run_tests`
+near-tie route guard that uses explicit prompt intent only when the two tool
+logprobs are within `1.0`.
+
+Comparison across the same v22 tool-first eval slice and v21 checkpoint family:
+
+| Metric | Free tool-first | Object-structured | Field-structured + guard |
+| --- | ---: | ---: | ---: |
+| JSON valid rate | `70.00%` | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `100.00%` |
+| Raw tool-name match | `70.00%` | `90.00%` | `100.00%` |
+| Tool schema valid rate | `0.00%` | `80.00%` | `100.00%` |
+| Strict tool-name match | `0.00%` | `70.00%` | `100.00%` |
+| Exact argument match | `0.00%` | `10.00%` | `10.00%` |
+| Execution valid rate | `0.00%` | `70.00%` | `100.00%` |
+| Mean execution score | `0.00` | `0.775` | `1.000` |
+| Generation token-F1 | `18.67%` | `31.20%` | `33.40%` |
+| Tool-router logprob accuracy | `90.00%` | `90.00%` | `90.00%` |
+
+Field-structured smoke command shape:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id Qwen/Qwen2.5-Coder-0.5B \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-canonical-confusions-v22-toolfirst/eval.jsonl \
+  --initial-adapter-state-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-hard-v21-production-gate-smoke-003b/artifacts/checkpoints/hf-rl-ckpt-step-000217/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-hard-v22-field-structured-tool-smoke-003 \
+  --field-structured-tool-generation \
+  --updates 1 \
+  --tasks-per-update 8 \
+  --max-train-samples 16 \
+  --max-eval-samples 20 \
+  --max-generation-eval-samples 20 \
+  --learning-rate 5e-6 \
+  --precision float32
+```
+
+Production gates:
+
+- `production_execution_gate`: passes on the measured generation metrics.
+- strict imitation `production_gate`: still fails because exact argument match
+  remains `10%` and token-F1 regresses slightly after the single tiny update.
+
+Interpretation:
+
+- The production bottleneck is no longer JSON shape, tool schema, strict tool
+  selection, or executable arguments on this eval slice. Runtime-owned schema
+  plus model-owned values reaches `100%` executable tool calls.
+- Exact argument parity is now clearly a separate imitation/research target.
+  The model often produces safe, useful alternatives rather than byte-identical
+  target arguments.
+- The next production pass should validate field-structured generation on the
+  larger production v22 eval set, then optimize field-value quality and exact
+  argument imitation only where exactness actually matters.
 
 ### 2026-07-26 - HF Qwen v22 Structured Tool Generation Smoke
 

@@ -70,6 +70,31 @@ def test_parse_leading_json_object_accepts_trailing_text() -> None:
     assert parsed == {"path": "/rlm/repos/project/src/main.rs"}
 
 
+def test_field_generation_prefix_preserves_existing_arguments() -> None:
+    prefix = bench.field_generation_prefix(
+        "deploy_plan",
+        {"service": "zipml-worker"},
+        "steps",
+    )
+
+    assert prefix == '{"tool": "deploy_plan","arguments": {"service": "zipml-worker","steps": '
+
+
+def test_coerce_argument_value_handles_lists_and_raw_strings() -> None:
+    assert bench.coerce_argument_value(
+        "deploy_plan",
+        "steps",
+        ["py_compile", "canary"],
+        "",
+    ) == (["py_compile", "canary"], "json_list")
+    assert bench.coerce_argument_value(
+        "scratchpad",
+        "note",
+        None,
+        "hypothesis: isolate field generation\n trailing",
+    ) == ("hypothesis: isolate field generation", "raw_string")
+
+
 def test_quality_reward_keeps_wrong_arguments_below_positive_credit() -> None:
     expected = tool_response(
         "deploy_plan",
@@ -141,6 +166,38 @@ def test_tool_router_eval_scores_tool_choice_before_schema(monkeypatch=None) -> 
     assert result["routes"][0]["expected_margin"] == 10.0
 
 
+def test_route_guard_resolves_near_tie_bash_and_run_tests_intent() -> None:
+    route = {
+        "selected_tool": "run_tests",
+        "selected_logprob": -10.0,
+        "tool_logprobs": {"bash": -10.1, "run_tests": -10.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall strict eval bash json only: list stale trainer processes",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "bash"
+    assert guarded["selected_tool_before_guard"] == "run_tests"
+    assert guarded["route_guard"] == "bash_run_tests_prompt_intent"
+
+
+def test_route_guard_keeps_run_tests_when_prompt_requests_tests() -> None:
+    route = {
+        "selected_tool": "bash",
+        "selected_logprob": -10.0,
+        "tool_logprobs": {"bash": -10.0, "run_tests": -10.1},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "toolcall strict eval run tests json only: verify syntax",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "run_tests"
+
+
 def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() -> None:
     baseline = {
         "mean_token_f1": 0.70,
@@ -158,3 +215,19 @@ def test_production_gate_requires_tool_argument_parity_and_no_f1_regression() ->
 
     assert gate["passed"] is False
     assert gate["checks"]["argument_match_rate"] is False
+
+
+def test_production_execution_gate_allows_executable_argument_alternatives() -> None:
+    metrics = {
+        "json_valid_rate": 1.0,
+        "strict_json_boundary_rate": 1.0,
+        "tool_schema_valid_rate": 1.0,
+        "tool_name_match_rate": 1.0,
+        "argument_match_rate": 0.10,
+        "execution_valid_rate": 1.0,
+        "mean_execution_score": 1.0,
+    }
+
+    gate = bench.production_execution_gate(metrics)
+
+    assert gate["passed"] is True

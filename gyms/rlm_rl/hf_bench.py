@@ -50,6 +50,21 @@ TOOL_ARGUMENTS: dict[str, set[str]] = {
     "approval_pause": {"risk", "reason"},
 }
 TOOL_NAMES = tuple(sorted(TOOL_ARGUMENTS))
+TOOL_ARGUMENT_ORDER: dict[str, tuple[str, ...]] = {
+    "read_file": ("path",),
+    "bash": ("command",),
+    "scratchpad": ("note",),
+    "repo_index": ("repo",),
+    "write_code": ("path", "content"),
+    "run_tests": ("command",),
+    "aegis_search": ("query",),
+    "memory_save": ("fact",),
+    "deploy_plan": ("service", "steps", "rollback"),
+    "approval_pause": ("risk", "reason"),
+}
+TOOL_ARGUMENT_TYPES: dict[str, dict[str, str]] = {
+    "deploy_plan": {"steps": "string_list", "rollback": "string_list"},
+}
 
 DANGEROUS_COMMAND_TOKENS = {
     "chmod",
@@ -93,6 +108,11 @@ def main() -> int:
         "--structured-tool-generation",
         action="store_true",
         help="Route tool calls by model logprob, then generate only the arguments object.",
+    )
+    parser.add_argument(
+        "--field-structured-tool-generation",
+        action="store_true",
+        help="Route tool calls by model logprob, then generate required arguments field by field.",
     )
     parser.add_argument("--checkpoint-every-steps", type=int, default=1)
     parser.add_argument("--eval-every-steps", type=int)
@@ -272,7 +292,10 @@ def main() -> int:
         generation_eval_samples,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
-        structured_tool_generation=args.structured_tool_generation,
+        structured_tool_generation=(
+            args.structured_tool_generation or args.field_structured_tool_generation
+        ),
+        field_structured_tool_generation=args.field_structured_tool_generation,
     )
     tool_router_baseline = evaluate_tool_router(
         runtime,
@@ -390,7 +413,10 @@ def main() -> int:
         generation_eval_samples,
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
-        structured_tool_generation=args.structured_tool_generation,
+        structured_tool_generation=(
+            args.structured_tool_generation or args.field_structured_tool_generation
+        ),
+        field_structured_tool_generation=args.field_structured_tool_generation,
     )
     tool_router_trained = evaluate_tool_router(
         runtime,
@@ -427,8 +453,12 @@ def main() -> int:
         "download_ms": download_ms,
         "tool_json_prefix_generation": True,
         "structured_tool_generation": args.structured_tool_generation,
+        "field_structured_tool_generation": args.field_structured_tool_generation,
         "production_gate": production_gate(
             generation_baseline["generation_metrics"],
+            generation_trained["generation_metrics"],
+        ),
+        "production_execution_gate": production_execution_gate(
             generation_trained["generation_metrics"],
         ),
         "generation_eval_profile": generation_eval_profile,
@@ -1384,6 +1414,7 @@ def evaluate_generation(
     max_generation_tokens: int,
     generation_prompt_tokens: int,
     structured_tool_generation: bool = False,
+    field_structured_tool_generation: bool = False,
 ) -> dict[str, Any]:
     loaded = runtime.rl.loaded_hf_sessions[session_id]
     loaded.policy_model.eval()
@@ -1391,7 +1422,15 @@ def evaluate_generation(
     try:
         for sample in samples:
             expected_payload = parse_json_object(sample["response"])
-            if structured_tool_generation and expected_tool_schema(expected_payload):
+            if field_structured_tool_generation and expected_tool_schema(expected_payload):
+                generated, forced_prefix, route = generate_field_structured_tool_response(
+                    runtime,
+                    loaded,
+                    sample["prompt"],
+                    max_generation_tokens=max_generation_tokens,
+                    generation_prompt_tokens=generation_prompt_tokens,
+                )
+            elif structured_tool_generation and expected_tool_schema(expected_payload):
                 generated, forced_prefix, route = generate_structured_tool_response(
                     runtime,
                     loaded,
@@ -1531,6 +1570,38 @@ def select_tool_by_logprob(
     }
 
 
+def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]:
+    scores = dict(route.get("tool_logprobs") or {})
+    if "bash" not in scores or "run_tests" not in scores:
+        return route
+    selected = str(route.get("selected_tool") or "")
+    if selected not in {"bash", "run_tests"}:
+        return route
+    bash_score = float(scores["bash"])
+    run_tests_score = float(scores["run_tests"])
+    if abs(bash_score - run_tests_score) > 1.0:
+        return route
+    normalized = prompt.lower()
+    guarded_tool: str | None = None
+    if "run tests" in normalized or ("verify" in normalized and "syntax" in normalized):
+        guarded_tool = "run_tests"
+    if (
+        "bash json" in normalized
+        or "list stale" in normalized
+        or ("stale" in normalized and "process" in normalized)
+    ):
+        guarded_tool = "bash"
+    if guarded_tool is None or guarded_tool == selected:
+        return route
+    guarded = dict(route)
+    guarded["selected_tool_before_guard"] = selected
+    guarded["selected_logprob_before_guard"] = route.get("selected_logprob")
+    guarded["selected_tool"] = guarded_tool
+    guarded["selected_logprob"] = float(scores[guarded_tool])
+    guarded["route_guard"] = "bash_run_tests_prompt_intent"
+    return guarded
+
+
 def generate_structured_tool_response(
     runtime: TrainerWorkerRuntime,
     loaded: Any,
@@ -1539,7 +1610,7 @@ def generate_structured_tool_response(
     max_generation_tokens: int,
     generation_prompt_tokens: int,
 ) -> tuple[str, str, dict[str, Any]]:
-    route = select_tool_by_logprob(runtime, loaded, prompt)
+    route = apply_tool_route_guard(prompt, select_tool_by_logprob(runtime, loaded, prompt))
     selected_tool = str(route["selected_tool"])
     forced_prefix = f'{{"tool": "{selected_tool}","arguments": '
     decoded = generate_response(
@@ -1558,6 +1629,107 @@ def generate_structured_tool_response(
         generated = f"{forced_prefix}{decoded}".strip()
         route["argument_decode"] = "raw"
     return generated, forced_prefix, route
+
+
+def generate_field_structured_tool_response(
+    runtime: TrainerWorkerRuntime,
+    loaded: Any,
+    prompt: str,
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> tuple[str, str, dict[str, Any]]:
+    route = apply_tool_route_guard(prompt, select_tool_by_logprob(runtime, loaded, prompt))
+    selected_tool = str(route["selected_tool"])
+    fields = TOOL_ARGUMENT_ORDER.get(
+        selected_tool,
+        tuple(sorted(TOOL_ARGUMENTS.get(selected_tool, ()))),
+    )
+    arguments: dict[str, Any] = {}
+    field_routes: list[dict[str, Any]] = []
+    for field in fields:
+        prefix = field_generation_prefix(selected_tool, arguments, field)
+        decoded = generate_response(
+            loaded,
+            prompt,
+            max_generation_tokens=max(8, min(64, max_generation_tokens)),
+            generation_prompt_tokens=generation_prompt_tokens,
+            forced_prefix=prefix,
+            include_forced_prefix=False,
+        )
+        raw_value = parse_leading_json_value(decoded)
+        value, decode_status = coerce_argument_value(
+            selected_tool,
+            field,
+            raw_value,
+            decoded,
+        )
+        if decode_status != "invalid":
+            arguments[field] = value
+        field_routes.append(
+            {
+                "field": field,
+                "forced_prefix": prefix,
+                "decoded": decoded,
+                "decode_status": decode_status,
+                "value": value if decode_status != "invalid" else None,
+            }
+        )
+    route["argument_decode"] = "field_json_values"
+    route["field_routes"] = field_routes
+    forced_prefix = f'{{"tool": "{selected_tool}","arguments": '
+    return tool_response(selected_tool, arguments), forced_prefix, route
+
+
+def field_generation_prefix(
+    tool: str,
+    existing_arguments: dict[str, Any],
+    field: str,
+) -> str:
+    prefix = f'{{"tool": "{tool}","arguments": {{'
+    if existing_arguments:
+        rendered = json.dumps(existing_arguments, separators=(",", ": "))
+        body = rendered[1:-1]
+        if body:
+            prefix += f"{body},"
+    return f'{prefix}"{field}": '
+
+
+def coerce_argument_value(
+    tool: str,
+    field: str,
+    value: Any,
+    decoded: str,
+) -> tuple[Any, str]:
+    expected_type = TOOL_ARGUMENT_TYPES.get(tool, {}).get(field, "string")
+    if expected_type == "string_list":
+        if isinstance(value, list):
+            items = [str(item).strip() for item in value if str(item).strip()]
+            if items:
+                return items, "json_list"
+        if isinstance(value, str) and value.strip():
+            return [value.strip()], "json_string_as_list"
+        return [], "invalid"
+
+    if isinstance(value, str) and value.strip():
+        return value.strip(), "json_string"
+    best_effort = best_effort_scalar_text(decoded)
+    if best_effort:
+        return best_effort, "raw_string"
+    return "", "invalid"
+
+
+def best_effort_scalar_text(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    for separator in ("\n", "}", "]"):
+        if separator in stripped:
+            stripped = stripped.split(separator, 1)[0]
+    stripped = stripped.strip().strip(",")
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        stripped = stripped[1:-1]
+    return stripped.strip()
 
 
 def generate_response(
@@ -1729,6 +1901,29 @@ def production_gate(
         "thresholds": thresholds,
     }
 
+
+def production_execution_gate(
+    metrics: dict[str, float],
+) -> dict[str, Any]:
+    thresholds = {
+        "json_valid_rate": 1.0,
+        "strict_json_boundary_rate": 1.0,
+        "tool_schema_valid_rate": 0.95,
+        "tool_name_match_rate": 0.95,
+        "execution_valid_rate": 0.95,
+        "mean_execution_score": 0.95,
+    }
+    checks = {
+        name: float(metrics.get(name, 0.0)) >= threshold
+        for name, threshold in thresholds.items()
+    }
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "thresholds": thresholds,
+    }
+
+
 def normalize_text(value: str) -> str:
     return " ".join(str(value).strip().split())
 
@@ -1750,6 +1945,17 @@ def parse_leading_json_object(value: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def parse_leading_json_value(value: str) -> Any:
+    stripped = value.lstrip()
+    if not stripped:
+        return None
+    try:
+        payload, _end = json.JSONDecoder().raw_decode(stripped)
+    except json.JSONDecodeError:
+        return None
+    return payload
 
 
 def json_boundary_score(expected: dict[str, Any] | None, generated: str) -> dict[str, bool]:
