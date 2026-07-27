@@ -270,6 +270,27 @@ def test_qwen5b_action_contract_samples_expose_exact_action_steps() -> None:
     assert all("|" in sample["prompt"].split("action_steps=", 1)[1].split()[0] for sample in action_samples)
 
 
+def test_qwen5b_v43_hard_contrast_samples_carry_explicit_choices() -> None:
+    train = corpus.strict_qwen5b_v43_hard_contrast_train_samples()
+    samples = corpus.strict_qwen5b_v43_hard_contrast_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+
+    assert len(train) == 56
+    assert len(samples) == 56
+    assert {sample["prompt"] for sample in train}.isdisjoint(sample["prompt"] for sample in samples)
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    for sample in samples:
+        choices = sample.get("choices")
+        assert isinstance(choices, list)
+        assert choices[0] == sample["response"]
+        assert len(choices) >= 3
+        assert len(choices) == len(set(choices))
+    assert any(choice.startswith("{\"tool\": \"bash\"") for sample in action_samples for choice in sample["choices"][1:])
+    assert any(choice.startswith("{\"tool\": \"deploy\"") for sample in tool_samples for choice in sample["choices"][1:])
+
+
 def test_qwen5b_mixed_v40_v43_preference_eval_samples_interleave_gates() -> None:
     samples = corpus.strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

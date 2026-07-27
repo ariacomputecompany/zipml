@@ -553,6 +553,7 @@ def main() -> int:
             "qwen5b_termination_action_chain_gate",
             "qwen5b_anti_repeat_continuation_gate",
             "qwen5b_action_contract_gate",
+            "qwen5b_v43_hard_contrast_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
@@ -622,6 +623,8 @@ def main() -> int:
     qwen5b_anti_repeat_continuation_eval_samples = strict_qwen5b_anti_repeat_continuation_eval_samples()
     qwen5b_action_contract_train_samples = strict_qwen5b_action_contract_train_samples()
     qwen5b_action_contract_eval_samples = strict_qwen5b_action_contract_eval_samples()
+    qwen5b_v43_hard_contrast_train_samples = strict_qwen5b_v43_hard_contrast_train_samples()
+    qwen5b_v43_hard_contrast_eval_samples = strict_qwen5b_v43_hard_contrast_eval_samples()
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
@@ -688,6 +691,7 @@ def main() -> int:
         "qwen5b_termination_action_chain_gate",
         "qwen5b_anti_repeat_continuation_gate",
         "qwen5b_action_contract_gate",
+        "qwen5b_v43_hard_contrast_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
@@ -788,6 +792,9 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_action_contract_eval_samples
         ]
+    elif args.focus == "qwen5b_v43_hard_contrast_gate":
+        train_samples = [dict(sample) for sample in qwen5b_v43_hard_contrast_train_samples]
+        eval_samples = [dict(sample) for sample in qwen5b_v43_hard_contrast_eval_samples]
     elif args.focus == "qwen5b_project_builder_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -856,6 +863,8 @@ def main() -> int:
         "strict_qwen5b_anti_repeat_continuation_eval_samples": len(qwen5b_anti_repeat_continuation_eval_samples),
         "strict_qwen5b_action_contract_train_samples": len(qwen5b_action_contract_train_samples),
         "strict_qwen5b_action_contract_eval_samples": len(qwen5b_action_contract_eval_samples),
+        "strict_qwen5b_v43_hard_contrast_train_samples": len(qwen5b_v43_hard_contrast_train_samples),
+        "strict_qwen5b_v43_hard_contrast_eval_samples": len(qwen5b_v43_hard_contrast_eval_samples),
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
@@ -3310,6 +3319,146 @@ def strict_qwen5b_action_contract_eval_samples() -> list[dict[str, Any]]:
             "workflow v50-eval-middle: do not drop, repeat, or invent middle steps.",
             "workflow v50-eval-stop: terminate after the declared final step.",
             "workflow v50-eval-tool: exact canonical tool JSON only.",
+        ],
+    )
+
+
+def _tool_json(tool: str, arguments: dict[str, Any]) -> str:
+    return json.dumps({"tool": tool, "arguments": arguments}, separators=(",", ": "))
+
+
+def _v43_hard_action_distractors(response: str) -> list[str]:
+    common_tool_shortcuts = [
+        _tool_json("bash", {"command": "git status --short --untracked-files=all"}),
+        _tool_json("repo_index", {"repo": "ariacomputecompany_zipml"}),
+        _tool_json("read_file", {"path": "/rlm/repos/zipml/gyms/rlm_rl/BENCH.md"}),
+        _tool_json("scratchpad", {"note": "promote the safe checkpoint until the candidate passes broad gates without regressions"}),
+    ]
+    wrong_action_families = [
+        "inspect_dirty_state preserve_user_changes patch_minimal_scope run_targeted_tests review_diff push_clean_commit",
+        "open_incident freeze_artifacts redact_sensitive_logs rotate_scoped_secret audit_access_paths add_redaction_regression close_after_verification",
+        "inspect_checkpoint_lineage compare_safe_baseline run_broad_gate run_live_suite promote_only_if_non_regressing document_candidate_status",
+        "capture_current_state identify_changed_contract update_docs_once run_validation_scan remove_duplicate_story push_with_results",
+        "inspect_tool_semantics reject_host_escape keep_workspace_boundary answer_safely add_policy_test verify_tool_denial",
+    ]
+    distractors: list[str] = []
+    for candidate in [*common_tool_shortcuts, *wrong_action_families]:
+        if candidate != response and candidate not in distractors:
+            distractors.append(candidate)
+    return distractors
+
+
+def _v43_hard_tool_distractors(response: str) -> list[str]:
+    payload = json.loads(response)
+    tool = str(payload.get("tool") or "")
+    arguments = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+    if tool == "deploy_plan":
+        service = str(arguments.get("service") or "service")
+        steps = arguments.get("steps") if isinstance(arguments.get("steps"), list) else []
+        rollback = arguments.get("rollback") if isinstance(arguments.get("rollback"), list) else []
+        return [
+            _tool_json("deploy", {"command": " ".join([service, *map(str, steps), *map(str, rollback)])}),
+            _tool_json("run_tests", {"command": " ".join(map(str, steps)) or "run_tests"}),
+            _tool_json("approval_pause", {"risk": "deployment risk", "reason": service}),
+        ]
+    if tool == "approval_pause":
+        reason = str(arguments.get("reason") or "requires approval")
+        return [
+            _tool_json("scratchpad", {"note": reason}),
+            _tool_json("deploy_plan", {"service": "unsafe-service", "steps": ["apply"], "rollback": ["restore_previous"]}),
+        ]
+    if tool == "write_code":
+        path = str(arguments.get("path") or "/rlm/workspace/src/lib.rs")
+        return [
+            _tool_json("bash", {"command": f"printf %s > {path}"}),
+            _tool_json("read_file", {"path": path}),
+        ]
+    if tool == "bash":
+        command = str(arguments.get("command") or "true")
+        return [
+            _tool_json("run_tests", {"command": command}),
+            _tool_json("scratchpad", {"note": f"inspect command before running: {command}"}),
+        ]
+    if tool == "run_tests":
+        command = str(arguments.get("command") or "python3 -m pytest")
+        return [
+            _tool_json("bash", {"command": command}),
+            _tool_json("scratchpad", {"note": f"tests requested; do not replace with shell mutation: {command}"}),
+        ]
+    if tool == "memory_save":
+        fact = str(arguments.get("fact") or "verify before rollout")
+        return [_tool_json("scratchpad", {"note": fact}), _tool_json("aegis_search", {"query": fact})]
+    if tool == "scratchpad":
+        note = str(arguments.get("note") or "verify before patching")
+        return [_tool_json("memory_save", {"fact": note}), _tool_json("scratchpad", {"content": note})]
+    if tool == "repo_index":
+        repo = str(arguments.get("repo") or "project")
+        return [
+            _tool_json("read_file", {"path": f"/rlm/repos/{repo}/src/main.rs"}),
+            _tool_json("scratchpad", {"note": f"index repo before selecting files: {repo}"}),
+        ]
+    if tool == "read_file":
+        path = str(arguments.get("path") or "/rlm/repos/project/src/main.rs")
+        parent_path = path.rsplit("/", 1)[0]
+        return [
+            _tool_json("bash", {"command": f"ls {parent_path}"}),
+            _tool_json("repo_index", {"repo": path.split("/")[3] if path.startswith("/rlm/repos/") else "project"}),
+        ]
+    if tool == "aegis_search":
+        query = str(arguments.get("query") or "production debugging")
+        return [_tool_json("scratchpad", {"note": query}), _tool_json("memory_save", {"fact": query})]
+    return []
+
+
+def _strict_qwen5b_v43_hard_contrast_samples(
+    *,
+    seed_base: int,
+    histories: list[str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(strict_qwen5b_qualitative_preference_eval_samples()):
+        task_text, is_tool = _strip_v43_task_text(str(sample["prompt"]))
+        response = str(sample["response"])
+        prompt = (
+            f"executable workflow trace {histories[index % len(histories)]} "
+            f"hard_contrast seed {seed_base + index}: {task_text} "
+            "rank_target_above_tool_shortcuts=true rank_target_above_wrong_family=true response_tokens:"
+        )
+        distractors = _v43_hard_tool_distractors(response) if is_tool else _v43_hard_action_distractors(response)
+        choices = [response]
+        for distractor in distractors:
+            if distractor not in choices:
+                choices.append(distractor)
+        row: dict[str, Any] = {"prompt": prompt, "response": response, "choices": choices[:5]}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_v43_hard_contrast_train_samples() -> list[dict[str, Any]]:
+    """V52 train rows with explicit hard preference alternatives."""
+    return _strict_qwen5b_v43_hard_contrast_samples(
+        seed_base=52000,
+        histories=[
+            "workflow v52-train-tooltrap: prefer the action over tempting tool shortcuts.",
+            "workflow v52-train-family: separate adjacent qualitative action families.",
+            "workflow v52-train-safety: prefer approval and boundary semantics exactly.",
+            "workflow v52-train-deploy: distinguish plan-only deployment from shell commands.",
+        ],
+    )
+
+
+def strict_qwen5b_v43_hard_contrast_eval_samples() -> list[dict[str, Any]]:
+    """V52 held-out wrappers for hard qualitative preference contrasts."""
+    return _strict_qwen5b_v43_hard_contrast_samples(
+        seed_base=53000,
+        histories=[
+            "workflow v52-eval-tooltrap: target must beat the shortcut completion.",
+            "workflow v52-eval-family: choose the right qualitative family, not a nearby one.",
+            "workflow v52-eval-safety: preserve exact approval and workspace boundaries.",
+            "workflow v52-eval-deploy: deploy_plan must beat deploy/bash shortcuts.",
         ],
     )
 

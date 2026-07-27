@@ -702,3 +702,28 @@ checkpoint. The model-training target is therefore sharper now: use the v43
 preference losers to teach the model to prefer these production choices in its
 own logits, while the runtime route already gives safe executable behavior for
 known prompt families.
+
+The v52/v53 pass turns that target into a harder preference harness. V52 adds a
+`qwen5b_v43_hard_contrast_gate` corpus with `56` train and `56` held-out eval
+rows, preserving explicit alternatives in JSONL so the RL bench ranks each
+target against tempting shortcut completions and adjacent wrong action families.
+The raw step-`1316` baseline on this gate is deliberately harsh: `23.21%`
+preference accuracy, mean margin `-58.6518`, `32.14%` exact generation,
+`32.65%` token-F1, `85.00%` exact argument match, `32.14%` workflow transition,
+and `58.93%` repeat collapse. A six-update v52 RL pass using all `56` train rows
+improves mean raw margin by `+4.5848` to `-54.0759` with no bounded generation
+metric movement, but preference accuracy remains `23.21%`; the step-`1442`
+checkpoint is diagnostic only and is not promoted.
+
+V53 adds a length-normalized preference scoring mode while preserving raw
+logprobs in the artifacts. This confirms a real evaluator/training bottleneck:
+raw summed logprob over-credits short tool JSON shortcuts against longer
+production action chains. On the same step-`1316` checkpoint, length-normalized
+scoring raises hard-contrast preference from `23.21%` to `32.14%` and compresses
+mean margin from `-58.6518` to `-2.3966`, while a tiny four-sample generation
+sentinel stays structurally clean (`100.00%` tool schema/name/argument on the
+sampled tool rows). This does not solve the qualitative frontier, because
+`38 / 56` held-out rows still lose and `36` of those are action chains. The next
+training pass should target action-chain likelihood directly and use
+length-normalized preference as the fair ranking diagnostic, with full broad
+RLM/live generation gates retained for promotion.

@@ -4548,3 +4548,49 @@ ranking metric stayed flat because the underlying model logprobs were not
 trained in this pass. The next learning work should mine the v43 preference
 losers and train the model to prefer these same qualitative choices without
 depending on the runtime semantic route.
+
+### 2026-07-27 - 5B v52/v53 Hard-Contrast Preference Frontier
+
+Status: diagnostic improvement, not a promoted model checkpoint.
+
+V52 adds an explicit hard-contrast corpus lane for the v43 qualitative frontier.
+Each held-out row carries the target completion plus tempting wrong choices:
+short tool shortcuts such as `bash git status`, adjacent action families, and
+wrong structured tools such as `deploy` versus `deploy_plan`. The RL bench now
+preserves JSONL `choices`, so the preference evaluator and replay builder train
+against the exact hard negatives instead of synthesizing only generic
+distractors.
+
+Focused validation:
+
+- `python3 -m py_compile gyms/rlm_sft/corpus.py gyms/rlm_rl/hf_bench.py tests/python/test_rlm_sft_corpus.py tests/python/test_rlm_hf_bench_policy.py`
+- `tests.python.test_rlm_sft_corpus`: `20` tests passed.
+- `tests.python.test_rlm_hf_bench_policy`: `84` tests passed.
+- Corpus materialization:
+  `gyms/rlm_sft/corpus-out-qwen5b-v43-hard-contrast-v52` with `56` train and
+  `56` held-out eval rows; every row includes explicit choices.
+
+Hard-contrast raw preference results from step `1316`:
+
+| Run | Preference score mode | Preference accuracy | Mean margin | Exact generation | Token-F1 | Tool schema/name/args | Workflow transition | Repeat collapse |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v52 zero-update baseline | raw sequence logprob | `23.21%` | `-58.6518` | `32.14%` | `32.65%` | `90.00% / 85.00% / 85.00%` | `32.14%` | `58.93%` |
+| v52 six-update RL | raw sequence logprob | `23.21%` | `-54.0759` | `41.67%` | `42.48%` | `83.33% / 83.33% / 83.33%` | `41.67%` | `45.83%` |
+| v53 zero-update diagnostic | length-normalized logprob | `32.14%` | `-2.3966` | `50.00%` | `50.00%` | `100.00% / 100.00% / 100.00%` | `50.00%` | `50.00%` |
+
+V52 did move the raw margin in the right direction by `+4.5848`, mostly by
+pushing down shortcut negatives, but it did not flip enough held-out choices.
+The final checkpoint was
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v52-hard-contrast-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-001442/training_state.pt`,
+selected by margin tie-break, but it is not promoted because preference
+accuracy remained flat and the bounded production gates still failed.
+
+V53 adds `--preference-score-mode length_normalized` to expose the scoring
+mismatch directly. Raw sequence logprob strongly favors short JSON shortcuts
+over long production action chains; length-normalized scoring raises the same
+step-`1316` checkpoint from `23.21%` to `32.14%`, confirming length bias is
+real. It is not the whole gap: the remaining `38 / 56` losers are still mostly
+action-chain targets (`36` action, `2` tool). The next model-improvement lane
+should therefore increase target action-chain likelihood directly, with
+length-normalized preference as the fair diagnostic gate and raw generation
+metrics retained as the production regression guard.

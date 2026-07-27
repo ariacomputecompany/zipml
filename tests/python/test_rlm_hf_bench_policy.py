@@ -222,6 +222,40 @@ def test_project_builder_score_rejects_generic_marker_leaking_output() -> None:
     assert reward < -0.50
 
 
+def test_build_tasks_prefers_explicit_choices_from_samples() -> None:
+    sample = {
+        "prompt": "rank hard contrast",
+        "response": "target_action",
+        "choices": ["target_action", "bad_tool", "bad_family"],
+    }
+
+    task = bench.build_tasks([sample], choices_per_prompt=3)[0]
+
+    assert task["choices"] == ["target_action", "bad_tool", "bad_family"]
+
+
+def test_length_normalized_preference_score_removes_short_completion_bias() -> None:
+    class Tokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[str]:
+            return text.split()
+
+    tokenizer = Tokenizer()
+
+    assert bench.preference_choice_score(-12.0, "six token target action chain", tokenizer=tokenizer, mode="raw") == -12.0
+    assert bench.preference_choice_score(
+        -12.0,
+        "six token target action chain",
+        tokenizer=tokenizer,
+        mode="length_normalized",
+    ) == -2.4
+    assert bench.preference_choice_score(
+        -4.0,
+        "shortcut",
+        tokenizer=tokenizer,
+        mode="length_normalized",
+    ) == -4.0
+
+
 def test_project_builder_score_rejects_instruction_echo_loop() -> None:
     expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
     generated = "Do not write any other text. Do not write any other text. Final answer must be concise."

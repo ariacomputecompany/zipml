@@ -99,6 +99,12 @@ def main() -> int:
     parser.add_argument("--tasks-per-update", type=int)
     parser.add_argument("--choices-per-prompt", type=int, default=3)
     parser.add_argument(
+        "--preference-score-mode",
+        choices=["raw", "length_normalized"],
+        default="raw",
+        help="Score preference choices by raw sequence logprob or per-token normalized logprob.",
+    )
+    parser.add_argument(
         "--replay-strategy",
         choices=["preference", "quality"],
         default="quality",
@@ -282,7 +288,12 @@ def main() -> int:
         progress_path,
         {"event": "baseline_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
     )
-    baseline = evaluate(runtime, session_id, eval_tasks)
+    baseline = evaluate(
+        runtime,
+        session_id,
+        eval_tasks,
+        preference_score_mode=args.preference_score_mode,
+    )
     append_progress(
         progress_path,
         {"event": "baseline_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
@@ -368,7 +379,12 @@ def main() -> int:
                     "elapsed_ms": elapsed_ms(started_at),
                 },
             )
-            evaluation = evaluate(runtime, session_id, eval_tasks)
+            evaluation = evaluate(
+                runtime,
+                session_id,
+                eval_tasks,
+                preference_score_mode=args.preference_score_mode,
+            )
             eval_event = {
                 "event": "eval",
                 "update_index": update_index,
@@ -420,7 +436,12 @@ def main() -> int:
             progress_path,
             {"event": "final_eval_begin", "elapsed_ms": elapsed_ms(started_at)},
         )
-        trained = evaluate(runtime, session_id, eval_tasks)
+        trained = evaluate(
+            runtime,
+            session_id,
+            eval_tasks,
+            preference_score_mode=args.preference_score_mode,
+        )
         append_progress(
             progress_path,
             {"event": "final_generation_begin", "elapsed_ms": elapsed_ms(started_at)},
@@ -459,6 +480,7 @@ def main() -> int:
         "tasks_per_update": len(scheduled_train_tasks[0]) if scheduled_train_tasks else 0,
         "eval_tasks": len(eval_tasks),
         "choices_per_prompt": args.choices_per_prompt,
+        "preference_score_mode": args.preference_score_mode,
         "replay_strategy": args.replay_strategy,
         "reference_model_mode": args.reference_model_mode,
         "negative_sample_weight": args.negative_sample_weight,
@@ -735,8 +757,8 @@ def start_session(
     return str(response["session_id"])
 
 
-def load_samples(path: Path, limit: int | None, *, seed: int) -> list[dict[str, str]]:
-    output: list[dict[str, str]] = []
+def load_samples(path: Path, limit: int | None, *, seed: int) -> list[dict[str, Any]]:
+    output: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
@@ -750,7 +772,13 @@ def load_samples(path: Path, limit: int | None, *, seed: int) -> list[dict[str, 
         if key in seen:
             continue
         seen.add(key)
-        output.append({"prompt": prompt, "response": response})
+        row: dict[str, Any] = {"prompt": prompt, "response": response}
+        choices = payload.get("choices")
+        if isinstance(choices, list):
+            clean_choices = [str(choice).strip() for choice in choices if str(choice).strip()]
+            if clean_choices:
+                row["choices"] = clean_choices
+        output.append(row)
     if not output:
         raise ValueError(f"{path} did not contain usable samples")
     rng = random.Random(seed)
@@ -832,13 +860,21 @@ def restore_checkpoint(
 
 
 def build_tasks(
-    samples: list[dict[str, str]],
+    samples: list[dict[str, Any]],
     choices_per_prompt: int,
 ) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     responses = [sample["response"] for sample in samples]
     for index, sample in enumerate(samples):
         choices = [sample["response"]]
+        explicit_choices = sample.get("choices")
+        if isinstance(explicit_choices, list):
+            for choice in explicit_choices:
+                candidate = str(choice).strip()
+                if len(choices) >= choices_per_prompt:
+                    break
+                if candidate and candidate not in choices:
+                    choices.append(candidate)
         for contrast in tool_contrast_distractors(sample["response"]):
             if len(choices) >= choices_per_prompt:
                 break
@@ -1396,6 +1432,8 @@ def evaluate(
     runtime: TrainerWorkerRuntime,
     session_id: str,
     tasks: list[dict[str, Any]],
+    *,
+    preference_score_mode: str = "raw",
 ) -> dict[str, Any]:
     loaded = runtime.rl.loaded_hf_sessions[session_id]
     rows: list[dict[str, Any]] = []
@@ -1418,17 +1456,24 @@ def evaluate(
             {
                 "completion": completion,
                 "logprob": logprobs[index],
+                "score": preference_choice_score(
+                    float(logprobs[index]),
+                    completion,
+                    tokenizer=loaded.tokenizer,
+                    mode=preference_score_mode,
+                ),
+                "output_token_count": completion_token_count(loaded.tokenizer, completion),
                 "is_target": completion == task["target"],
             }
             for index, completion in enumerate(choices)
         ]
         target = next(row for row in scored if row["is_target"])
         non_targets = [row for row in scored if not row["is_target"]]
-        best_bad = max(non_targets, key=lambda row: row["logprob"])
-        selected = max(scored, key=lambda row: row["logprob"])
+        best_bad = max(non_targets, key=lambda row: row["score"])
+        selected = max(scored, key=lambda row: row["score"])
         target_preferred = bool(selected["is_target"])
         wins += 1 if target_preferred else 0
-        margin = float(target["logprob"]) - float(best_bad["logprob"])
+        margin = float(target["score"]) - float(best_bad["score"])
         margins.append(margin)
         target_logprobs.append(float(target["logprob"]))
         best_bad_logprobs.append(float(best_bad["logprob"]))
@@ -1439,14 +1484,19 @@ def evaluate(
                 "target": task["target"],
                 "selected": selected["completion"],
                 "target_logprob": target["logprob"],
+                "target_score": target["score"],
+                "target_output_token_count": target["output_token_count"],
                 "best_bad_completion": best_bad["completion"],
                 "best_bad_logprob": best_bad["logprob"],
+                "best_bad_score": best_bad["score"],
+                "best_bad_output_token_count": best_bad["output_token_count"],
                 "margin": margin,
                 "target_preferred": target_preferred,
             }
         )
     return {
         "preference_accuracy": wins / max(len(tasks), 1),
+        "preference_score_mode": preference_score_mode,
         "mean_margin": mean(margins),
         "target_logprob_mean": mean(target_logprobs),
         "best_bad_logprob_mean": mean(best_bad_logprobs),
@@ -3093,6 +3143,28 @@ def response_logprobs(
     with require_torch().no_grad():
         values = runtime.rl._hf_response_logprobs(loaded, selected_model, pairs)
     return [float(value.detach().cpu().item()) for value in values]
+
+
+def completion_token_count(tokenizer: Any, completion: str) -> int:
+    try:
+        encoded = tokenizer.encode(completion, add_special_tokens=False)
+        return max(1, len(encoded))
+    except Exception:
+        return max(1, len(str(completion).split()))
+
+
+def preference_choice_score(
+    logprob: float,
+    completion: str,
+    *,
+    tokenizer: Any,
+    mode: str,
+) -> float:
+    if mode == "raw":
+        return logprob
+    if mode == "length_normalized":
+        return logprob / completion_token_count(tokenizer, completion)
+    raise ValueError(f"unsupported preference score mode: {mode}")
 
 
 def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
