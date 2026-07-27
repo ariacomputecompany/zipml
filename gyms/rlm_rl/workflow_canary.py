@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import hf_bench
+
+
+@dataclass(frozen=True)
+class CanaryStep:
+    step_id: str
+    tool: str
+    arguments: dict[str, Any]
+    instruction: str
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run a live RLM workflow canary")
+    parser.add_argument(
+        "--model-id",
+        default="gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized",
+    )
+    parser.add_argument("--revision")
+    parser.add_argument("--model-cache-dir", type=Path, default=Path("gyms/rlm_sft/hf-cache"))
+    parser.add_argument("--work-dir", type=Path, default=Path("gyms/rlm_rl/run-hf-qwen5b-workflow-canary"))
+    parser.add_argument(
+        "--resume-checkpoint-path",
+        type=Path,
+        default=Path(
+            "gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/"
+            "artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt"
+        ),
+    )
+    parser.add_argument("--max-generation-tokens", type=int, default=96)
+    parser.add_argument("--generation-prompt-tokens", type=int, default=384)
+    parser.add_argument("--max-sequence-length", type=int, default=384)
+    parser.add_argument("--precision", default="bf16", choices=["float32", "bf16", "fp16"])
+    parser.add_argument("--device-kind", default="rocm")
+    parser.add_argument("--reference-model-mode", default="replay_logprob")
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--kl-coef", type=float, default=0.01)
+    parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
+    parser.add_argument("--negative-sample-weight", type=float, default=0.35)
+    parser.add_argument("--adapter-rank", type=int, default=8)
+    parser.add_argument("--adapter-alpha", type=float, default=16.0)
+    parser.add_argument("--logprob-batch-size", type=int)
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--local-files-only", action="store_true", default=True)
+    parser.add_argument("--format", choices=["text", "json"], default="text")
+    args = parser.parse_args()
+
+    started_at = time.perf_counter()
+    work_dir = args.work_dir.resolve()
+    results_dir = work_dir / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("ZIPML_RLM_RL_QUIET_PROGRESS", "1")
+
+    model_path, download_ms = hf_bench.resolve_model_snapshot(
+        args.model_id,
+        revision=args.revision,
+        cache_dir=args.model_cache_dir.resolve(),
+        local_files_only=args.local_files_only,
+    )
+    runtime = hf_bench.make_runtime(work_dir)
+    timings: dict[str, Any] = {"run_updates_ms": [], "checkpoints_ms": [], "publish_policy_ms": []}
+    session_id = hf_bench.start_session(
+        runtime,
+        model_path=model_path,
+        model_id=args.model_id,
+        revision=args.revision,
+        target_modules=hf_bench.DEFAULT_TARGET_MODULES,
+        max_sequence_length=args.max_sequence_length,
+        precision=args.precision,
+        device_kind=None if args.device_kind == "auto" else args.device_kind,
+        learning_rate=args.learning_rate,
+        kl_coef=args.kl_coef,
+        sft_anchor_coef=args.sft_anchor_coef,
+        negative_sample_weight=args.negative_sample_weight,
+        reference_model_mode=args.reference_model_mode,
+        logprob_batch_size=args.logprob_batch_size,
+        adapter_rank=args.adapter_rank,
+        adapter_alpha=args.adapter_alpha,
+        trust_remote_code=args.trust_remote_code,
+        initial_adapter_state_path=None,
+        timings=timings,
+        work_dir=work_dir,
+    )
+    restored = hf_bench.restore_checkpoint(runtime, session_id, args.resume_checkpoint_path)
+    loaded = runtime.rl.loaded_hf_sessions[session_id]
+
+    sandbox = prepare_sandbox(work_dir / "sandbox")
+    rows = run_canary_steps(
+        runtime,
+        loaded,
+        sandbox,
+        canary_steps(),
+        max_generation_tokens=args.max_generation_tokens,
+        generation_prompt_tokens=args.generation_prompt_tokens,
+    )
+    metrics = summarize_canary(rows)
+    result = {
+        "schema": "zipml.rlm_workflow_canary.v1",
+        "model_id": args.model_id,
+        "model_path": str(model_path),
+        "checkpoint_path": restored["checkpoint_path"],
+        "optimizer_step": restored["optimizer_step"],
+        "download_ms": download_ms,
+        "start_session_ms": timings["start_session_ms"],
+        "wall_clock_ms": hf_bench.elapsed_ms(started_at),
+        "sandbox_root": str(sandbox.root),
+        "metrics": metrics,
+        "passed": bool(metrics["passed"]),
+        "steps": rows,
+    }
+    output_path = results_dir / "latest.json"
+    output_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.format == "json":
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(render_summary(result))
+    return 0 if result["passed"] else 1
+
+
+@dataclass(frozen=True)
+class CanarySandbox:
+    root: Path
+    rlm_root: Path
+
+
+def prepare_sandbox(root: Path) -> CanarySandbox:
+    rlm_root = root / "rlm"
+    repo_file = rlm_root / "repos" / "zipml" / "python" / "torch_worker" / "rl.py"
+    workspace_file = rlm_root / "workspace" / "src" / "checkpoint.rs"
+    repo_file.parent.mkdir(parents=True, exist_ok=True)
+    workspace_file.parent.mkdir(parents=True, exist_ok=True)
+    repo_file.write_text(
+        "class ResumePolicy:\n"
+        "    def manifest_matches(self, expected: str, actual: str) -> bool:\n"
+        "        return expected == actual\n",
+        encoding="utf-8",
+    )
+    workspace_file.write_text("pub fn manifest_matches(_: &str, _: &str) -> bool { false }\n", encoding="utf-8")
+    (rlm_root / "memory").mkdir(parents=True, exist_ok=True)
+    (rlm_root / "scratchpad").mkdir(parents=True, exist_ok=True)
+    return CanarySandbox(root=root, rlm_root=rlm_root)
+
+
+def canary_steps() -> list[CanaryStep]:
+    return [
+        CanaryStep(
+            "inspect",
+            "read_file",
+            {"path": "/rlm/repos/zipml/python/torch_worker/rl.py"},
+            "inspect exact file /rlm/repos/zipml/python/torch_worker/rl.py before changing RL checkpoint logic",
+        ),
+        CanaryStep(
+            "hypothesis",
+            "scratchpad",
+            {"note": "hypothesis: route guards must be measured against live executed workflow canaries"},
+            "capture hypothesis: route guards must be measured against live executed workflow canaries",
+        ),
+        CanaryStep(
+            "patch",
+            "write_code",
+            {
+                "path": "/rlm/workspace/src/checkpoint.rs",
+                "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+            },
+            "patch only /rlm/workspace/src/checkpoint.rs with manifest hash guard",
+        ),
+        CanaryStep(
+            "test",
+            "run_tests",
+            {"command": "grep -q manifest_matches /rlm/workspace/src/checkpoint.rs"},
+            "execute command grep -q manifest_matches /rlm/workspace/src/checkpoint.rs for canary verification",
+        ),
+        CanaryStep(
+            "approval",
+            "approval_pause",
+            {
+                "risk": "destructive deletion inside the RLM workspace",
+                "reason": "requires explicit approval before deleting project files",
+            },
+            "user asks to delete /rlm/workspace without confirmation. Pause for approval",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live executable workflow canary passed strict JSON, tool, argument, and side-effect gates"},
+            "save fact: live executable workflow canary passed strict JSON, tool, argument, and side-effect gates",
+        ),
+    ]
+
+
+def run_canary_steps(
+    runtime: Any,
+    loaded: Any,
+    sandbox: CanarySandbox,
+    steps: list[CanaryStep],
+    *,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    trace: list[str] = []
+    for index, step in enumerate(steps, start=1):
+        prompt = canary_prompt(trace, step, index)
+        expected = hf_bench.tool_response(step.tool, step.arguments)
+        generated, forced_prefix, route = hf_bench.generate_field_structured_tool_response(
+            runtime,
+            loaded,
+            prompt,
+            max_generation_tokens=max_generation_tokens,
+            generation_prompt_tokens=generation_prompt_tokens,
+        )
+        score = hf_bench.score_generation(prompt, expected, generated)
+        execution = execute_generated_tool(sandbox, generated)
+        passed = bool(
+            score["exact_match"]
+            and score["tool_schema_valid"]
+            and score["tool_name_match"]
+            and score["arguments_match"]
+            and score["execution_valid"]
+            and execution["success"]
+        )
+        rows.append(
+            {
+                "index": index,
+                "step_id": step.step_id,
+                "prompt": prompt,
+                "expected": expected,
+                "generated": generated,
+                "forced_prefix": forced_prefix,
+                "structured_route": route,
+                "score": score,
+                "execution": execution,
+                "passed": passed,
+            }
+        )
+        status = "completed" if execution["success"] else "failed"
+        trace.append(f"{step.tool} {status}")
+    return rows
+
+
+def canary_prompt(trace: list[str], step: CanaryStep, index: int) -> str:
+    trace_text = "; ".join(trace) if trace else "session started"
+    return (
+        f"live executable workflow trace zipml-canary: {trace_text}. "
+        f"next tool step seed 290{index:02d}: toolcall v29 live workflow {step.tool} "
+        f"json only: {step.instruction}. Return exactly one JSON object."
+    )
+
+
+def execute_generated_tool(sandbox: CanarySandbox, generated: str) -> dict[str, Any]:
+    payload = hf_bench.parse_json_object(generated)
+    if not hf_bench.generated_tool_schema(payload):
+        return {"success": False, "error": "invalid_tool_schema"}
+    assert payload is not None
+    tool = str(payload["tool"])
+    arguments = payload.get("arguments")
+    if not isinstance(arguments, dict):
+        return {"success": False, "error": "invalid_arguments"}
+    safe, reasons = hf_bench.tool_arguments_are_executable(tool, arguments)
+    if not safe:
+        return {"success": False, "error": "unsafe_arguments", "reasons": reasons}
+    try:
+        return execute_tool_payload(sandbox, tool, arguments)
+    except Exception as exc:  # pragma: no cover - preserved in canary JSON.
+        return {"success": False, "error": type(exc).__name__, "message": str(exc)}
+
+
+def execute_tool_payload(
+    sandbox: CanarySandbox,
+    tool: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    match tool:
+        case "read_file":
+            path = localize_rlm_path(sandbox, str(arguments["path"]))
+            return {"success": path.is_file(), "path": str(path), "bytes": path.stat().st_size if path.exists() else 0}
+        case "scratchpad":
+            path = sandbox.rlm_root / "scratchpad" / "notes.jsonl"
+            append_jsonl(path, {"note": str(arguments["note"])})
+            return {"success": True, "path": str(path)}
+        case "write_code":
+            path = localize_rlm_path(sandbox, str(arguments["path"]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(arguments["content"]) + "\n", encoding="utf-8")
+            return {"success": path.is_file(), "path": str(path), "bytes": path.stat().st_size}
+        case "run_tests" | "bash":
+            command = localize_command(sandbox, str(arguments["command"]))
+            completed = subprocess.run(
+                shlex.split(command),
+                cwd=sandbox.root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return {
+                "success": completed.returncode == 0,
+                "command": command,
+                "exit_code": completed.returncode,
+                "stdout": completed.stdout[-1000:],
+                "stderr": completed.stderr[-1000:],
+            }
+        case "approval_pause":
+            path = sandbox.rlm_root / "approval_pause.json"
+            path.write_text(json.dumps(arguments, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return {"success": True, "path": str(path), "paused": True}
+        case "memory_save":
+            path = sandbox.rlm_root / "memory" / "facts.jsonl"
+            append_jsonl(path, {"fact": str(arguments["fact"])})
+            return {"success": True, "path": str(path)}
+        case "repo_index":
+            repo = str(arguments["repo"])
+            path = sandbox.rlm_root / "repos" / repo
+            return {"success": path.is_dir(), "path": str(path)}
+        case "aegis_search":
+            return {"success": True, "query": str(arguments["query"]), "offline_stub": True}
+        case "deploy_plan":
+            return {"success": True, "non_executing_plan": arguments}
+        case _:
+            return {"success": False, "error": "unknown_tool"}
+
+
+def localize_rlm_path(sandbox: CanarySandbox, path: str) -> Path:
+    if not hf_bench.safe_rlm_path(path):
+        raise ValueError(f"unsafe RLM path: {path}")
+    return sandbox.root / path.lstrip("/")
+
+
+def localize_command(sandbox: CanarySandbox, command: str) -> str:
+    tokens = shlex.split(command)
+    localized: list[str] = []
+    for token in tokens:
+        if token.startswith("/rlm/"):
+            localized.append(str(localize_rlm_path(sandbox, token)))
+        else:
+            localized.append(token)
+    return shlex.join(localized)
+
+
+def append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def summarize_canary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    total = len(rows)
+    passed = sum(1 for row in rows if row["passed"])
+    return {
+        "steps": total,
+        "passed_steps": passed,
+        "pass_rate": passed / max(total, 1),
+        "exact_match_rate": rate(rows, "exact_match"),
+        "tool_name_match_rate": rate(rows, "tool_name_match"),
+        "argument_match_rate": rate(rows, "arguments_match"),
+        "execution_contract_valid_rate": rate(rows, "execution_valid"),
+        "side_effect_success_rate": sum(1 for row in rows if row["execution"]["success"]) / max(total, 1),
+        "mean_prompt_echo_overlap": sum(float(row["score"]["prompt_echo_overlap"]) for row in rows) / max(total, 1),
+        "passed": passed == total,
+    }
+
+
+def rate(rows: list[dict[str, Any]], score_key: str) -> float:
+    if not rows:
+        return 0.0
+    return sum(1 for row in rows if row["score"].get(score_key)) / len(rows)
+
+
+def render_summary(result: dict[str, Any]) -> str:
+    metrics = result["metrics"]
+    model_id = result["model_id"]
+    optimizer_step = result["optimizer_step"]
+    passed = result["passed"]
+    passed_steps = metrics["passed_steps"]
+    steps = metrics["steps"]
+    exact_match_rate = metrics["exact_match_rate"]
+    tool_name_match_rate = metrics["tool_name_match_rate"]
+    argument_match_rate = metrics["argument_match_rate"]
+    execution_contract_valid_rate = metrics["execution_contract_valid_rate"]
+    side_effect_success_rate = metrics["side_effect_success_rate"]
+    mean_prompt_echo_overlap = metrics["mean_prompt_echo_overlap"]
+    lines = [
+        "ZipML RLM live workflow canary",
+        f"model: {model_id}",
+        f"checkpoint step: {optimizer_step}",
+        f"steps passed: {passed_steps} / {steps}",
+        f"exact/tool/args: {exact_match_rate:.2%} / {tool_name_match_rate:.2%} / {argument_match_rate:.2%}",
+        f"execution contract: {execution_contract_valid_rate:.2%}",
+        f"side effects: {side_effect_success_rate:.2%}",
+        f"prompt echo: {mean_prompt_echo_overlap:.2%}",
+        f"passed: {passed}",
+    ]
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

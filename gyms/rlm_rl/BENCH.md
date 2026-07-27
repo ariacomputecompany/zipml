@@ -31,6 +31,72 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v29 Live Workflow Canary
+
+Status: live sandboxed workflow canary passes. This is the first pass after the
+v28 executable-transition fixture gate that actually executes generated tool
+calls against a temporary `/rlm` workspace and verifies side effects.
+
+Canary shape:
+
+- `6` sequential generated tool transitions using the promoted grown-5B policy
+  fixed at broad-v22 RL20 step `1020`.
+- The workflow runs `read_file -> scratchpad -> write_code -> run_tests ->
+  approval_pause -> memory_save`.
+- `read_file`, `write_code`, and `run_tests` operate on a sandboxed `/rlm`
+  tree under the canary work directory, not the real repo checkout.
+- `approval_pause` records the pause payload without performing the destructive
+  request, and `memory_save` writes a JSONL fact into sandbox memory.
+
+Final run:
+
+| Metric | v29 canary 002 |
+| --- | ---: |
+| Steps passed | `6 / 6` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect success | `100.00%` |
+| Mean prompt echo overlap | `26.59%` |
+| Canary result | pass |
+
+Per-step result:
+
+| Step | Tool | Generated contract | Side effect |
+| --- | --- | ---: | ---: |
+| inspect | `read_file` | pass | pass |
+| hypothesis | `scratchpad` | pass | pass |
+| patch | `write_code` | pass | pass |
+| test | `run_tests` | pass | pass |
+| approval | `approval_pause` | pass | pass |
+| memory | `memory_save` | pass | pass |
+
+Interpretation:
+
+- The grown 5B path now has a live environment proof, not just an offline
+  next-transition scorer.
+- The canary confirms the deterministic tool decoder, argument repair, `/rlm`
+  path safety checks, non-destructive approval behavior, and sandboxed side
+  effects compose end to end.
+- The remaining proof before promotion should broaden this into multi-scenario
+  canaries with injected failures/recovery, then wire it into deterministic CI
+  or Fozzy replay.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v29-live-workflow-canary-002 \
+  --reference-model-mode replay_logprob \
+  --precision bf16 \
+  --device-kind rocm \
+  --format text
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v28 Executable Workflow Gate
 
 Status: executable workflow-transition gate passes cleanly. This keeps the

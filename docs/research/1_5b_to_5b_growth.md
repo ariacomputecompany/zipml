@@ -241,18 +241,27 @@ mean workflow transition score across all `56` executable workflow rows.
 Preference accuracy was `53.57%`, mean preference margin was `-1.6183`, and mean
 prompt echo overlap was `8.25%`.
 
+The v29 live workflow canary then moved from simulated transition scoring to a
+real sandboxed `/rlm` execution loop. The promoted checkpoint generated and
+executed `read_file`, `scratchpad`, `write_code`, `run_tests`, `approval_pause`,
+and `memory_save` transitions against a temporary workspace. All `6 / 6` steps
+passed exact JSON, tool-name, exact-argument, execution-contract, and side-effect
+checks. Mean prompt echo overlap was `26.59%`, driven by short prompts whose
+required facts intentionally repeat in the generated JSON payloads.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
 guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
-while beating the safe 1.5B checkpoint on preference accuracy, exact arguments,
-exact generation, token-F1, execution, and prompt echo on the newest promoted
-gate family. From the current offline gate standpoint, the 5B candidate is
-green.
+plus the v29 live sandbox canary while beating the safe 1.5B checkpoint on
+preference accuracy, exact arguments, exact generation, token-F1, execution, and
+prompt echo on the newest promoted gate family. From the current offline and
+single-scenario live-canary standpoint, the 5B candidate is green.
 
-The remaining promotion question is no longer fixture breadth. The next useful
-proof is a real environment canary that actually runs inspect/patch/test,
-recovery, approval, and memory-save transitions without relaxing the same JSON,
-tool, execution, workflow-transition, and prompt-echo invariants.
+The remaining promotion question is no longer fixture breadth or first live
+execution. The next useful proof is broader live canary coverage with injected
+failures and recovery: patch conflict, failing test, approval boundary, memory
+write, and replayable deterministic trace, without relaxing the same JSON, tool,
+execution, workflow-transition, and side-effect invariants.

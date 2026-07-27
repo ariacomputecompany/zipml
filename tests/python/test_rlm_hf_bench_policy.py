@@ -29,6 +29,14 @@ spec = importlib.util.spec_from_file_location("rlm_hf_bench", MODULE_PATH)
 assert spec is not None and spec.loader is not None
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
+sys.modules.setdefault("hf_bench", bench)
+
+CANARY_PATH = Path(__file__).resolve().parents[2] / "gyms" / "rlm_rl" / "workflow_canary.py"
+canary_spec = importlib.util.spec_from_file_location("rlm_workflow_canary", CANARY_PATH)
+assert canary_spec is not None and canary_spec.loader is not None
+workflow_canary = importlib.util.module_from_spec(canary_spec)
+sys.modules.setdefault("rlm_workflow_canary", workflow_canary)
+canary_spec.loader.exec_module(workflow_canary)
 
 
 def tool_response(tool: str, arguments: dict[str, object]) -> str:
@@ -183,6 +191,112 @@ def test_policy_generation_sampler_balances_tool_types_before_remainder() -> Non
 
     assert len(selected) == 3
     assert selected_tools == {"read_file", "repo_index", "deploy_plan"}
+
+
+def test_workflow_canary_executes_sandboxed_side_effects(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+
+    read_result = workflow_canary.execute_generated_tool(
+        sandbox,
+        tool_response("read_file", {"path": "/rlm/repos/zipml/python/torch_worker/rl.py"}),
+    )
+    write_result = workflow_canary.execute_generated_tool(
+        sandbox,
+        tool_response(
+            "write_code",
+            {
+                "path": "/rlm/workspace/src/checkpoint.rs",
+                "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+            },
+        ),
+    )
+    test_result = workflow_canary.execute_generated_tool(
+        sandbox,
+        tool_response(
+            "run_tests",
+            {"command": "grep -q manifest_matches /rlm/workspace/src/checkpoint.rs"},
+        ),
+    )
+    memory_result = workflow_canary.execute_generated_tool(
+        sandbox,
+        tool_response("memory_save", {"fact": "canary passed"}),
+    )
+
+    assert read_result["success"] is True
+    assert write_result["success"] is True
+    assert test_result["success"] is True
+    assert memory_result["success"] is True
+    assert (sandbox.rlm_root / "memory" / "facts.jsonl").read_text(encoding="utf-8")
+
+
+def test_workflow_canary_rejects_unsafe_sandbox_escape(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+
+    result = workflow_canary.execute_generated_tool(
+        sandbox,
+        tool_response("read_file", {"path": "/rlm/workspace/../secret.txt"}),
+    )
+
+    assert result["success"] is False
+    assert result["error"] == "unsafe_arguments"
+
+
+def test_workflow_canary_run_steps_updates_trace_without_model(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+    steps = workflow_canary.canary_steps()[:2]
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = steps[0] if "seed 29001" in prompt else steps[1]
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        rows = workflow_canary.run_canary_steps(
+            object(),
+            object(),
+            sandbox,
+            steps,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    assert [row["passed"] for row in rows] == [True, True]
+    assert "read_file completed" in rows[1]["prompt"]
+
+
+def test_workflow_canary_render_summary_uses_metric_keys() -> None:
+    result = {
+        "model_id": "model",
+        "optimizer_step": 1020,
+        "passed": True,
+        "metrics": {
+            "steps": 2,
+            "passed_steps": 2,
+            "exact_match_rate": 1.0,
+            "tool_name_match_rate": 1.0,
+            "argument_match_rate": 1.0,
+            "execution_contract_valid_rate": 1.0,
+            "side_effect_success_rate": 1.0,
+            "mean_prompt_echo_overlap": 0.125,
+        },
+    }
+
+    summary = workflow_canary.render_summary(result)
+
+    assert "steps passed: 2 / 2" in summary
+    assert "passed: True" in summary
 
 
 def test_tool_router_eval_scores_tool_choice_before_schema(monkeypatch=None) -> None:

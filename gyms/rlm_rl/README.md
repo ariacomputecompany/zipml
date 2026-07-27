@@ -71,6 +71,25 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_be
 
 The HF campaign runner writes `results/progress.jsonl` during the run and `results/latest.json` at completion. It also emits the same persisted progress events to stderr as a live heartbeat; use `--quiet-progress` when only final stdout output is desired. It reports both verifier-preference movement and direct greedy-generation metrics so RL changes can be judged against tangible model behavior, not only logprob shaping.
 
+Live workflow canary for the promoted grown-5B checkpoint:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-live-workflow-canary \
+  --reference-model-mode replay_logprob \
+  --precision bf16 \
+  --device-kind rocm
+```
+
+The canary uses the same field-structured tool decoder as the HF benchmark, but
+executes the generated `read_file`, `scratchpad`, `write_code`, `run_tests`,
+`approval_pause`, and `memory_save` transitions against a temporary sandboxed
+`/rlm` tree. It fails closed unless JSON/tool/argument contracts and actual
+side effects all pass.
+
 Quality-shaped HF RL campaign:
 
 ```bash
