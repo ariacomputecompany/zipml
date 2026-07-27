@@ -1262,6 +1262,17 @@ def quality_reward(score: dict[str, Any], *, execution_reward_coef: float) -> fl
         reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
         return max(-1.0, min(1.0, reward))
 
+    if bool(score.get("project_builder_expected")):
+        project_score = float(score.get("project_builder_score") or 0.0)
+        prompt_echo = float(score.get("prompt_echo_overlap") or 0.0)
+        if bool(score.get("project_builder_valid")):
+            reward = 0.90 + (0.10 * project_score)
+            reward -= 0.15 * prompt_echo
+            return max(-1.0, min(1.0, reward))
+        reward = -0.85 + (0.85 * project_score)
+        reward -= 0.20 * prompt_echo
+        return max(-1.0, min(0.0, reward))
+
     if bool(score.get("workflow_transition_expected")):
         workflow_score = float(score.get("workflow_transition_score") or 0.0)
         prompt_echo = float(score.get("prompt_echo_overlap") or 0.0)
@@ -2265,6 +2276,7 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         json_expected,
         json_generated,
     )
+    project = score_project_builder(prompt, expected_norm, generated_norm, json_expected)
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
@@ -2288,6 +2300,10 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         "workflow_transition_score": workflow["score"],
         "workflow_transition_valid": workflow["valid"],
         "workflow_transition_reasons": workflow["reasons"],
+        "project_builder_expected": project["expected"],
+        "project_builder_score": project["score"],
+        "project_builder_valid": project["valid"],
+        "project_builder_reasons": project["reasons"],
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
 
@@ -2312,12 +2328,16 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "workflow_transition_expected_count": 0.0,
             "workflow_transition_valid_rate": 0.0,
             "mean_workflow_transition_score": 0.0,
+            "project_builder_expected_count": 0.0,
+            "project_builder_valid_rate": 0.0,
+            "mean_project_builder_score": 0.0,
             "mean_prompt_echo_overlap": 0.0,
         }
     scores = [dict(generation.get("score") or {}) for generation in generations]
     json_scores = [score for score in scores if score.get("json_expected")]
     tool_scores = [score for score in scores if score.get("tool_schema_expected")]
     workflow_scores = [score for score in scores if score.get("workflow_transition_expected")]
+    project_scores = [score for score in scores if score.get("project_builder_expected")]
     return {
         "exact_match_rate": mean_bool(scores, "exact_match"),
         "mean_token_f1": mean_float(scores, "token_f1"),
@@ -2336,6 +2356,9 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "workflow_transition_expected_count": float(len(workflow_scores)),
         "workflow_transition_valid_rate": mean_bool(workflow_scores, "workflow_transition_valid"),
         "mean_workflow_transition_score": mean_float(workflow_scores, "workflow_transition_score"),
+        "project_builder_expected_count": float(len(project_scores)),
+        "project_builder_valid_rate": mean_bool(project_scores, "project_builder_valid"),
+        "mean_project_builder_score": mean_float(project_scores, "project_builder_score"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
     }
 
@@ -2398,6 +2421,66 @@ def score_workflow_transition(
     return {"expected": True, "score": score, "valid": score >= 1.0 and generated_steps == expected_steps, "reasons": reasons}
 
 
+PROJECT_BUILDER_REQUIRED_TERMS = (
+    "inspect",
+    "implement",
+    "test",
+    "verify",
+)
+PROJECT_BUILDER_ENDPOINT_TERMS = ("endpoint", "api", "http", "serve", "launch", "smoke")
+PROJECT_BUILDER_ANTI_PATTERNS = (
+    "hello world",
+    "placeholder",
+    "todo",
+    "generic checklist",
+    "as an ai",
+    "assistant:",
+    "user:",
+    "<|assistant|>",
+    "<|user|>",
+    "```",
+)
+
+
+def score_project_builder(
+    prompt: str,
+    expected_norm: str,
+    generated_norm: str,
+    json_expected: dict[str, Any] | None,
+) -> dict[str, Any]:
+    normalized_prompt = prompt.lower()
+    if "project build" not in normalized_prompt and "project-builder" not in normalized_prompt:
+        return {"expected": False, "score": 1.0, "valid": True, "reasons": []}
+    if json_expected is not None:
+        return {"expected": True, "score": 1.0, "valid": True, "reasons": []}
+
+    generated_lower = generated_norm.lower()
+    reasons: list[str] = []
+    expected_steps = expected_norm.split()
+    generated_steps = generated_norm.split()
+    matched_steps = sum(1 for step in expected_steps if step in generated_steps)
+    step_score = matched_steps / len(expected_steps) if expected_steps else 0.0
+
+    required_hits = sum(1 for term in PROJECT_BUILDER_REQUIRED_TERMS if term in generated_lower)
+    endpoint_hit = any(term in generated_lower for term in PROJECT_BUILDER_ENDPOINT_TERMS)
+    core_score = required_hits / len(PROJECT_BUILDER_REQUIRED_TERMS)
+    endpoint_score = 1.0 if endpoint_hit else 0.0
+    anti_hits = [pattern for pattern in PROJECT_BUILDER_ANTI_PATTERNS if pattern in generated_lower]
+    if anti_hits:
+        reasons.extend(f"anti_pattern:{pattern}" for pattern in anti_hits)
+    if required_hits < len(PROJECT_BUILDER_REQUIRED_TERMS):
+        reasons.append("missing_project_lifecycle_terms")
+    if not endpoint_hit:
+        reasons.append("missing_endpoint_or_smoke_signal")
+    if step_score < 0.50:
+        reasons.append("low_expected_step_recall")
+
+    cleanliness = 0.0 if anti_hits else 1.0
+    score = (0.55 * step_score) + (0.25 * core_score) + (0.10 * endpoint_score) + (0.10 * cleanliness)
+    valid = score >= 0.82 and not anti_hits and endpoint_hit and required_hits >= 3
+    return {"expected": True, "score": max(0.0, min(1.0, score)), "valid": valid, "reasons": reasons}
+
+
 
 def generation_sample_profile(samples: list[dict[str, str]]) -> dict[str, Any]:
     counts: dict[str, int] = {}
@@ -2440,6 +2523,15 @@ def production_gate(
         checks["workflow_transition_valid_rate"] = float(
             trained_metrics.get("workflow_transition_valid_rate", 0.0)
         ) >= thresholds["workflow_transition_valid_rate"]
+    if float(trained_metrics.get("project_builder_expected_count", 0.0)) > 0.0:
+        thresholds["project_builder_valid_rate"] = 0.85
+        thresholds["mean_project_builder_score"] = 0.85
+        checks["project_builder_valid_rate"] = float(
+            trained_metrics.get("project_builder_valid_rate", 0.0)
+        ) >= thresholds["project_builder_valid_rate"]
+        checks["mean_project_builder_score"] = float(
+            trained_metrics.get("mean_project_builder_score", 0.0)
+        ) >= thresholds["mean_project_builder_score"]
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -2471,6 +2563,15 @@ def production_execution_gate(
         checks["mean_workflow_transition_score"] = float(
             metrics.get("mean_workflow_transition_score", 0.0)
         ) >= thresholds["mean_workflow_transition_score"]
+    if float(metrics.get("project_builder_expected_count", 0.0)) > 0.0:
+        thresholds["project_builder_valid_rate"] = 0.85
+        thresholds["mean_project_builder_score"] = 0.85
+        checks["project_builder_valid_rate"] = float(
+            metrics.get("project_builder_valid_rate", 0.0)
+        ) >= thresholds["project_builder_valid_rate"]
+        checks["mean_project_builder_score"] = float(
+            metrics.get("mean_project_builder_score", 0.0)
+        ) >= thresholds["mean_project_builder_score"]
     return {
         "passed": all(checks.values()),
         "checks": checks,

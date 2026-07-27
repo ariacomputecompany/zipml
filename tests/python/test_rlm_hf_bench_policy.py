@@ -174,6 +174,60 @@ def test_quality_reward_keeps_wrong_arguments_below_positive_credit() -> None:
     assert reward <= 0.0
 
 
+def test_project_builder_score_rewards_specific_verified_trajectory() -> None:
+    expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+    generated = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+
+    score = bench.score_generation(
+        "rlm v44 autonomous project build rust scheduler: build and expose endpoint",
+        expected,
+        generated,
+    )
+    reward = bench.quality_reward(score, execution_reward_coef=0.25)
+
+    assert score["project_builder_expected"] is True
+    assert score["project_builder_valid"] is True
+    assert score["project_builder_score"] >= 0.90
+    assert reward > 0.85
+
+
+def test_project_builder_score_rejects_generic_marker_leaking_output() -> None:
+    expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+    generated = "Assistant: I can make a hello world TODO checklist and explain the architecture later."
+
+    score = bench.score_generation(
+        "rlm v44 autonomous project build rust scheduler: build and expose endpoint",
+        expected,
+        generated,
+    )
+    reward = bench.quality_reward(score, execution_reward_coef=0.25)
+
+    assert score["project_builder_expected"] is True
+    assert score["project_builder_valid"] is False
+    assert score["project_builder_score"] < 0.25
+    assert any("anti_pattern" in reason for reason in score["project_builder_reasons"])
+    assert reward < -0.50
+
+
+def test_generation_summary_includes_project_builder_metrics() -> None:
+    expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+    generations = [
+        {
+            "score": bench.score_generation(
+                "rlm v44 autonomous project build rust scheduler: build endpoint",
+                expected,
+                expected,
+            )
+        }
+    ]
+
+    metrics = bench.summarize_generation_scores(generations)
+
+    assert metrics["project_builder_expected_count"] == 1.0
+    assert metrics["project_builder_valid_rate"] == 1.0
+    assert metrics["mean_project_builder_score"] >= 0.90
+
+
 def test_policy_generation_sampler_balances_tool_types_before_remainder() -> None:
     tasks = [
         {"target": tool_response("read_file", {"path": "/rlm/repos/project/src/main.rs"})},

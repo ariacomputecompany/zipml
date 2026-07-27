@@ -28,8 +28,76 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
   It scores whether a trace-conditioned action/tool response is the valid next
   transition, including tool choice, arguments, execution safety, and ordered
   action-chain steps.
+- `project_builder_*`: autonomous project-building quality for v44 rows. It
+  rewards bounded inspect/implement/test/verify trajectories with endpoint or
+  smoke-test signal, and rejects generic checklist collapse, toy output, chat
+  marker leakage, and unsafe boundary handling.
 
 ## Runs
+
+### 2026-07-27 - HF Qwen 5B v3 v44 Project-Builder Gate + RL Smoke
+
+Status: project-builder training/eval plumbing is now first-class, but the
+candidate is not promoted. This pass added a fresh v44 autonomous
+project-building gate with `56` held-out rows: `36` action-chain rows spanning
+Rust services, GPU kernels, storage engines, packet parsers, async RPC,
+inference probes, container-agent safety, model serving, long tasks, research
+repo cleanup, regression repair, and creative systems projects, plus `20`
+balanced canonical tool-call rows. A weighted preservation corpus also combines
+v28 executable workflow, v43 qualitative pressure, and v44 project-builder rows
+into `224` held-out eval rows.
+
+Corpus artifacts:
+
+- `gyms/rlm_sft/corpus-out-qwen5b-project-builder-v44`
+- `gyms/rlm_sft/corpus-out-qwen5b-weighted-v40-v43-project-v44`
+
+Validation:
+
+- `python3 -m py_compile gyms/rlm_sft/corpus.py gyms/rlm_rl/hf_bench.py tests/python/test_rlm_sft_corpus.py tests/python/test_rlm_hf_bench_policy.py`
+- Direct function runner over `tests/python/test_rlm_sft_corpus.py` and
+  `tests/python/test_rlm_hf_bench_policy.py`: `87` test functions passed.
+
+Step-`1316` v44 smoke baseline:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-smoke-001`.
+- Preference accuracy: `30.36%`; mean margin: `-24.6384`.
+- Generation exact match: `25.00%`; token-F1: `0.2991`.
+- Tool schema/name/argument/execution valid: `75.00%` / `50.00%` / `50.00%` / `50.00%`.
+- Workflow transition valid: `25.00%`.
+- Project-builder valid: `0.00%`; mean project-builder score: `0.100`.
+
+Four-update v44 quality RL smoke:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-rl-001`.
+- Best eval checkpoint: `hf-rl-ckpt-step-001400` selected by
+  `preference_accuracy_then_mean_margin` from the update-4 intermediate eval.
+- Eval preference accuracy moved from `30.36%` to `32.14%` at the selected
+  intermediate eval; mean margin moved from `-24.6384` to `-22.9129`.
+- Final generation token-F1 moved from `0.2991` to `0.3221`, and prompt echo
+  moved from `0.2118` to `0.2079`.
+- Project-builder valid remained `0.00%` and mean project-builder score remained
+  `0.100`, so this is not a promotion checkpoint.
+
+Interpretation:
+
+- The new gate exposes the exact qualitative gap seen in live project testing:
+  step `1316` often routes broad project prompts into generic tools or nearby
+  solved action chains instead of holding a project-specific implementation
+  trajectory.
+- Tiny RL alone can improve margin and token overlap, but it is not enough to
+  create robust autonomous project-building behavior. The next pass should do a
+  v44 SFT warm-start on the project trajectories, then run RL with v40/v43
+  preservation mixed back in and early-stop on project-builder validity plus the
+  existing production gates.
+
+Command shape notes:
+
+- Restoring step `1316` requires the original `max_sequence_length=384` asset
+  shape. The checkpoint manifest guard correctly rejected an attempted `512`
+  restore before this run.
+- The SOCK/vLLM serve process was stopped before training because it held most
+  GPU memory; no reboot was required.
 
 ### 2026-07-27 - RL Production Export Path
 

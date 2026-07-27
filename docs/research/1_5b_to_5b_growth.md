@@ -448,6 +448,24 @@ the decisive v40 guard, landing at `41.07%` where the prior step-`1316` note was
 not more broad weighting; it is targeted contrast data mined from the v40 rows
 where step `1316` wins and v44/v45 lose.
 
+The next qualitative gap is autonomous project-building. The new v44
+project-builder gate adds held-out prompts for bounded systems projects that
+must become working vertical slices with tests, endpoint/smoke signal, safe
+workspace boundaries, and concise final reporting. It keeps exact-checkable
+action/tool rows so the existing RL harness can optimize it, but also adds a
+`project_builder_*` scorer to penalize generic checklist collapse, toy output,
+chat-marker leakage, and missing endpoint/test verification.
+
+The first step-`1316` v44 smoke baseline exposed the gap directly: generation
+project-builder validity was `0.00%` with mean project-builder score `0.100`.
+A four-update v44 RL smoke selected checkpoint `hf-rl-ckpt-step-001400` and
+improved intermediate preference accuracy from `30.36%` to `32.14%`, mean margin
+from `-24.6384` to `-22.9129`, token-F1 from `0.2991` to `0.3221`, and prompt
+echo from `0.2118` to `0.2079`. It did not improve project-builder validity, so
+it is not a promotion checkpoint. The right next move is a v44 SFT warm-start on
+the project trajectories, followed by RL that mixes v40 executable preservation,
+v43 qualitative judgment, and v44 project-builder pressure.
+
 ## Production Export Boundary
 
 The grown 5B base artifact is the serving model body: sharded HF safetensors and
