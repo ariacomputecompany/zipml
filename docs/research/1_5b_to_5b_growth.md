@@ -552,3 +552,20 @@ mean prompt echo is `11.39%`.
 This is a green v44 slice result, not a global promotion. The next step is a
 broader rerun of v40/v41/v43 plus live canaries to prove the repaired harness
 contracts preserve the older gates.
+
+The post-v44 rerun gives that proof for the promoted execution checkpoint. Step
+`1020` still passes v40 broad executable workflow and v41 OOD executable
+workflow at the full `56`-sample size with `100.00%` exact generation,
+token-F1, JSON validity, strict boundary, tool schema/name/arguments,
+execution validity, and workflow-transition validity on both gates. The full
+live canary suite also passed against step `1020`: `9 / 9` scenarios and
+`53 / 53` executed steps, including `4 / 4` expected failures, with `0`
+unexpected mutations or side-effect failures. The v43 qualitative rerun against
+step `1316` improved ranking signal versus the prior fixed-prompt note
+(`48.21%` preference accuracy, margin `-6.0692`), but free generation remains
+below promotion grade (`23.21%` exact/workflow transition, `29.72%` token-F1,
+`65.00%` exact arguments, `90.00%` tool schema/name/execution). The next model
+training target is therefore qualitative free-generation reliability: better
+tool-family choice, exact argument construction, and long action-chain stability
+under creative production prompts while preserving the step-`1020` v40/v41/live
+execution floor.

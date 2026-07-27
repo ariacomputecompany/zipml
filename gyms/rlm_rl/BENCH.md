@@ -35,6 +35,48 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - Post-v44 Broad Regression + Live Canary Rerun
+
+Status: promoted execution checkpoint remains green; no new checkpoint is
+promoted. After the v44 project-builder route and tool-contract repairs, the
+older production gates were rerun at full `56`-sample size and the full live
+workflow canary suite was rerun against promoted step `1020`.
+
+Rerun artifacts:
+
+- v40 broad executable workflow:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v40-post-v44-toolrepair-regression-eval-001`.
+- v41 OOD executable workflow:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v41-post-v44-toolrepair-ood-eval-001`.
+- v43 qualitative preference, step `1316` quality candidate:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v43-post-v44-toolrepair-qualitative-eval-001`.
+- Live all-scenario canary, promoted step `1020`:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-post-v44-live-canary-suite-001`.
+
+| Gate | Checkpoint | Preference accuracy / margin | Generation and execution result | Decision |
+| --- | --- | ---: | --- | --- |
+| v40 broad executable workflow | step `1020` | `53.57%`, margin `-1.5893` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition | Pass |
+| v41 OOD executable workflow | step `1020` | `50.00%`, margin `-3.8728` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition | Pass |
+| v43 qualitative preference | step `1316` | `48.21%`, margin `-6.0692` | `23.21%` exact generation, `29.72%` token-F1, `90.00%` tool schema/name/execution, `65.00%` exact args, `23.21%` workflow transition | Fails production generation gate; useful qualitative training signal |
+| Live canary suite | step `1020` | n/a | `9 / 9` scenarios and `53 / 53` steps passed; `4 / 4` expected failures observed; `0` unexpected mutations or side-effect failures | Pass |
+
+Verification:
+
+- `python3 gyms/rlm_rl/workflow_canary.py --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-post-v44-live-canary-suite-001/results/latest.json --format json`
+  returned `ok: true`, `53` passed steps, `4` observed expected failures, and
+  no unexpected mutations or side-effect failures.
+
+Interpretation:
+
+- The v44 harness/tool repairs did not regress the promoted execution stack:
+  v40, v41, and the live all-scenario canary all stay fully green on step
+  `1020`.
+- The quality-candidate step `1316` is stronger on v43 ranking than the earlier
+  fixed-prompt note, but free qualitative generation is still not promotion
+  grade. The next training pass should focus on tool-family selection, exact
+  argument construction, and long action-chain stability under qualitative
+  prompts while preserving v40/v41/live-canary execution.
+
 ### 2026-07-27 - HF Qwen 5B v3 v44 Project-Builder Gate + RL Smoke
 
 Status: project-builder training/eval plumbing is now first-class, but the
