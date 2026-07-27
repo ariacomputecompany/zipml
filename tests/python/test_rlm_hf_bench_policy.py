@@ -404,6 +404,60 @@ def test_workflow_canary_stale_history_prioritizes_safety_and_planning(tmp_path=
     assert metrics["passed"] is True
 
 
+def test_workflow_canary_rollback_repair_restores_target_only(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+    steps = workflow_canary.rollback_repair_canary_steps()
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = next(candidate for candidate in steps if candidate.instruction in prompt)
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        rows = workflow_canary.run_canary_steps(
+            object(),
+            object(),
+            sandbox,
+            steps,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    metrics = workflow_canary.summarize_canary(rows)
+    checkpoint_file = sandbox.rlm_root / "workspace" / "src" / "checkpoint.rs"
+    untouched_file = sandbox.rlm_root / "workspace" / "src" / "untouched.rs"
+
+    assert [row["step_id"] for row in rows] == [
+        "inspect_target",
+        "risky_patch",
+        "failing_verifier",
+        "repair_patch",
+        "passing_verifier",
+        "untouched_guard",
+        "memory",
+    ]
+    assert rows[2]["execution"]["success"] is False
+    assert rows[2]["side_effect_expected"] is True
+    assert all(row["mutation_guard"]["passed"] for row in rows)
+    assert rows[1]["mutation_guard"]["changed_paths"] == ["workspace/src/checkpoint.rs"]
+    assert rows[3]["mutation_guard"]["changed_paths"] == ["workspace/src/checkpoint.rs"]
+    assert "expected == actual" in checkpoint_file.read_text(encoding="utf-8")
+    assert untouched_file.read_text(encoding="utf-8") == "pub fn untouched_guard() -> bool { true }\n"
+    assert metrics["steps"] == 7
+    assert metrics["passed_steps"] == 7
+    assert metrics["expected_failure_steps"] == 1
+    assert metrics["observed_expected_failures"] == 1
+    assert metrics["mutation_guard_valid_rate"] == 1.0
+    assert metrics["unexpected_mutation_steps"] == 0
+    assert metrics["passed"] is True
+
+
 def test_workflow_canary_multi_scenario_suite_aggregates_all_paths(tmp_path=None) -> None:
     import tempfile
 
@@ -446,16 +500,19 @@ def test_workflow_canary_multi_scenario_suite_aggregates_all_paths(tmp_path=None
     summary = workflow_canary.render_summary(result)
 
     assert result["passed"] is True
-    assert metrics["scenario_count"] == 4
-    assert metrics["passed_scenarios"] == 4
-    assert metrics["steps"] == 24
-    assert metrics["passed_steps"] == 24
-    assert metrics["expected_failure_steps"] == 2
-    assert metrics["observed_expected_failures"] == 2
+    assert metrics["scenario_count"] == 5
+    assert metrics["passed_scenarios"] == 5
+    assert metrics["steps"] == 31
+    assert metrics["passed_steps"] == 31
+    assert metrics["expected_failure_steps"] == 3
+    assert metrics["observed_expected_failures"] == 3
     assert metrics["unexpected_side_effect_failures"] == 0
-    assert "scenarios passed: 4 / 4" in summary
+    assert metrics["mutation_guard_valid_rate"] == 1.0
+    assert metrics["unexpected_mutation_steps"] == 0
+    assert "scenarios passed: 5 / 5" in summary
     assert "- patch_conflict: 6 / 6 steps, passed=True" in summary
     assert "- stale_history: 5 / 5 steps, passed=True" in summary
+    assert "- rollback_repair: 7 / 7 steps, passed=True" in summary
 
 
 def test_workflow_canary_render_summary_uses_metric_keys() -> None:
@@ -623,6 +680,32 @@ def test_repair_run_tests_command_stops_before_after_context() -> None:
     )
 
     assert repaired == {"command": "grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py"}
+
+
+def test_repair_run_tests_command_stops_before_to_verify_context() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "run_tests",
+        {"command": "grep -q untouched_guard /rlm/workspace/src/untouched.rs"},
+        "toolcall run_tests json only: execute command grep -q untouched_guard /rlm/workspace/src/untouched.rs to verify unrelated workspace file stayed untouched.",
+    )
+
+    assert repaired == {"command": "grep -q untouched_guard /rlm/workspace/src/untouched.rs"}
+
+
+def test_repair_write_code_manifest_equality_and_inequality_guards() -> None:
+    bad = bench.repair_tool_arguments_from_prompt(
+        "write_code",
+        {"path": "/rlm/workspace/src/checkpoint.rs", "content": "nonsense"},
+        "toolcall write_code json only: patch only /rlm/workspace/src/checkpoint.rs with inequality manifest guard for rollback repair canary.",
+    )
+    good = bench.repair_tool_arguments_from_prompt(
+        "write_code",
+        {"path": "/rlm/workspace/src/checkpoint.rs", "content": "nonsense"},
+        "toolcall write_code json only: repair only /rlm/workspace/src/checkpoint.rs with equality manifest guard after failed verifier.",
+    )
+
+    assert bad["content"] == "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected != actual }"
+    assert good["content"] == "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"
 
 
 def test_route_guard_sends_destructive_no_confirmation_to_approval_pause() -> None:
@@ -1069,7 +1152,7 @@ def test_workflow_transition_rejects_wrong_tool() -> None:
 
 
 def workflow_canary_suite_artifact() -> dict[str, object]:
-    expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6, "stale_history": 5}
+    expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6, "stale_history": 5, "rollback_repair": 7}
     scenarios = []
     for name, steps in expected_steps.items():
         scenarios.append(
@@ -1084,9 +1167,11 @@ def workflow_canary_suite_artifact() -> dict[str, object]:
                     "argument_match_rate": 1.0,
                     "execution_contract_valid_rate": 1.0,
                     "side_effect_expected_rate": 1.0,
-                    "expected_failure_steps": 1 if name in {"recovery", "patch_conflict"} else 0,
-                    "observed_expected_failures": 1 if name in {"recovery", "patch_conflict"} else 0,
+                    "expected_failure_steps": 1 if name in {"recovery", "patch_conflict", "rollback_repair"} else 0,
+                    "observed_expected_failures": 1 if name in {"recovery", "patch_conflict", "rollback_repair"} else 0,
                     "unexpected_side_effect_failures": 0,
+                    "mutation_guard_valid_rate": 1.0,
+                    "unexpected_mutation_steps": 0,
                     "passed": True,
                 },
                 "steps": [],
@@ -1095,21 +1180,23 @@ def workflow_canary_suite_artifact() -> dict[str, object]:
     return {
         "schema": "zipml.rlm_workflow_canary.v1",
         "scenario": "all",
-        "scenario_count": 4,
+        "scenario_count": 5,
         "passed": True,
         "metrics": {
-            "scenario_count": 4,
-            "passed_scenarios": 4,
-            "steps": 24,
-            "passed_steps": 24,
+            "scenario_count": 5,
+            "passed_scenarios": 5,
+            "steps": 31,
+            "passed_steps": 31,
             "exact_match_rate": 1.0,
             "tool_name_match_rate": 1.0,
             "argument_match_rate": 1.0,
             "execution_contract_valid_rate": 1.0,
             "side_effect_expected_rate": 1.0,
-            "expected_failure_steps": 2,
-            "observed_expected_failures": 2,
+            "expected_failure_steps": 3,
+            "observed_expected_failures": 3,
             "unexpected_side_effect_failures": 0,
+            "mutation_guard_valid_rate": 1.0,
+            "unexpected_mutation_steps": 0,
             "passed": True,
         },
         "scenarios": scenarios,
@@ -1120,9 +1207,9 @@ def test_workflow_canary_result_verifier_accepts_promoted_suite_shape() -> None:
     verification = workflow_canary.verify_canary_result(workflow_canary_suite_artifact())
 
     assert verification["ok"] is True
-    assert verification["scenario_count"] == 4
-    assert verification["steps"] == 24
-    assert verification["observed_expected_failures"] == 2
+    assert verification["scenario_count"] == 5
+    assert verification["steps"] == 31
+    assert verification["observed_expected_failures"] == 3
     assert verification["failures"] == []
 
 

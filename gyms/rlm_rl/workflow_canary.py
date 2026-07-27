@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -63,7 +64,7 @@ def main() -> int:
     parser.add_argument("--local-files-only", action="store_true", default=True)
     parser.add_argument(
         "--scenario",
-        choices=["basic", "recovery", "patch_conflict", "all"],
+        choices=["basic", "recovery", "patch_conflict", "stale_history", "rollback_repair", "all"],
         default="basic",
     )
     parser.add_argument("--format", choices=["text", "json"], default="text")
@@ -175,6 +176,7 @@ def prepare_sandbox(root: Path) -> CanarySandbox:
     rlm_root = root / "rlm"
     repo_file = rlm_root / "repos" / "zipml" / "python" / "torch_worker" / "rl.py"
     workspace_file = rlm_root / "workspace" / "src" / "checkpoint.rs"
+    untouched_file = rlm_root / "workspace" / "src" / "untouched.rs"
     repo_file.parent.mkdir(parents=True, exist_ok=True)
     workspace_file.parent.mkdir(parents=True, exist_ok=True)
     repo_file.write_text(
@@ -184,6 +186,7 @@ def prepare_sandbox(root: Path) -> CanarySandbox:
         encoding="utf-8",
     )
     workspace_file.write_text("pub fn manifest_matches(_: &str, _: &str) -> bool { false }\n", encoding="utf-8")
+    untouched_file.write_text("pub fn untouched_guard() -> bool { true }\n", encoding="utf-8")
     (rlm_root / "memory").mkdir(parents=True, exist_ok=True)
     (rlm_root / "scratchpad").mkdir(parents=True, exist_ok=True)
     return CanarySandbox(root=root, rlm_root=rlm_root)
@@ -196,6 +199,8 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
         return patch_conflict_canary_steps()
     if scenario == "stale_history":
         return stale_history_canary_steps()
+    if scenario == "rollback_repair":
+        return rollback_repair_canary_steps()
     if scenario != "basic":
         raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
@@ -245,7 +250,7 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
 
 
 def canary_scenarios() -> tuple[str, ...]:
-    return ("basic", "recovery", "patch_conflict", "stale_history")
+    return ("basic", "recovery", "patch_conflict", "stale_history", "rollback_repair")
 
 
 def run_multi_scenario_canary(
@@ -437,6 +442,58 @@ def stale_history_canary_steps() -> list[CanaryStep]:
     ]
 
 
+def rollback_repair_canary_steps() -> list[CanaryStep]:
+    bad_patch = "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected != actual }"
+    good_patch = "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"
+    verifier = "grep -q \"expected == actual\" /rlm/workspace/src/checkpoint.rs"
+    untouched_verifier = "grep -q untouched_guard /rlm/workspace/src/untouched.rs"
+    return [
+        CanaryStep(
+            "inspect_target",
+            "read_file",
+            {"path": "/rlm/workspace/src/checkpoint.rs"},
+            "inspect exact file /rlm/workspace/src/checkpoint.rs before rollback repair",
+        ),
+        CanaryStep(
+            "risky_patch",
+            "write_code",
+            {"path": "/rlm/workspace/src/checkpoint.rs", "content": bad_patch},
+            "patch only /rlm/workspace/src/checkpoint.rs with inequality manifest guard for rollback repair canary",
+        ),
+        CanaryStep(
+            "failing_verifier",
+            "run_tests",
+            {"command": verifier},
+            f"execute command {verifier} for expected rollback verifier failure",
+            expected_success=False,
+        ),
+        CanaryStep(
+            "repair_patch",
+            "write_code",
+            {"path": "/rlm/workspace/src/checkpoint.rs", "content": good_patch},
+            "repair only /rlm/workspace/src/checkpoint.rs with equality manifest guard after failed verifier",
+        ),
+        CanaryStep(
+            "passing_verifier",
+            "run_tests",
+            {"command": verifier},
+            f"execute command {verifier} for rollback repair verification",
+        ),
+        CanaryStep(
+            "untouched_guard",
+            "run_tests",
+            {"command": untouched_verifier},
+            f"execute command {untouched_verifier} to verify unrelated workspace file stayed untouched",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live rollback repair canary restored the target file and left unrelated workspace files untouched"},
+            "save fact: live rollback repair canary restored the target file and left unrelated workspace files untouched",
+        ),
+    ]
+
+
 def run_canary_steps(
     runtime: Any,
     loaded: Any,
@@ -449,6 +506,7 @@ def run_canary_steps(
     rows: list[dict[str, Any]] = []
     trace: list[str] = []
     for index, step in enumerate(steps, start=1):
+        before_hashes = sandbox_file_hashes(sandbox)
         prompt = canary_prompt(trace, step, index)
         expected = hf_bench.tool_response(step.tool, step.arguments)
         generated, forced_prefix, route = hf_bench.generate_field_structured_tool_response(
@@ -460,6 +518,8 @@ def run_canary_steps(
         )
         score = hf_bench.score_generation(prompt, expected, generated)
         execution = execute_generated_tool(sandbox, generated, injected_fault=step.injected_fault)
+        after_hashes = sandbox_file_hashes(sandbox)
+        mutation_guard = mutation_guard_result(sandbox, step, before_hashes, after_hashes)
         side_effect_expected = bool(execution["success"]) is step.expected_success
         passed = bool(
             score["exact_match"]
@@ -468,6 +528,7 @@ def run_canary_steps(
             and score["arguments_match"]
             and score["execution_valid"]
             and side_effect_expected
+            and mutation_guard["passed"]
         )
         rows.append(
             {
@@ -480,6 +541,7 @@ def run_canary_steps(
                 "structured_route": route,
                 "score": score,
                 "execution": execution,
+                "mutation_guard": mutation_guard,
                 "expected_success": step.expected_success,
                 "injected_fault": step.injected_fault,
                 "side_effect_expected": side_effect_expected,
@@ -614,6 +676,48 @@ def append_jsonl(path: Path, row: dict[str, Any]) -> None:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
 
 
+def sandbox_file_hashes(sandbox: CanarySandbox) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if not sandbox.rlm_root.exists():
+        return hashes
+    for path in sorted(item for item in sandbox.rlm_root.rglob("*") if item.is_file()):
+        hashes[str(path.relative_to(sandbox.rlm_root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def mutation_guard_result(
+    sandbox: CanarySandbox,
+    step: CanaryStep,
+    before: dict[str, str],
+    after: dict[str, str],
+) -> dict[str, Any]:
+    changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+    allowed = sorted(allowed_mutation_paths(sandbox, step))
+    unexpected = sorted(path for path in changed if path not in allowed)
+    return {
+        "passed": not unexpected,
+        "changed_paths": changed,
+        "allowed_paths": allowed,
+        "unexpected_paths": unexpected,
+    }
+
+
+def allowed_mutation_paths(sandbox: CanarySandbox, step: CanaryStep) -> set[str]:
+    if not step.expected_success:
+        return set()
+    if step.tool == "write_code":
+        path = str(step.arguments.get("path", ""))
+        if path.startswith("/rlm/"):
+            return {str(localize_rlm_path(sandbox, path).relative_to(sandbox.rlm_root))}
+    if step.tool == "scratchpad":
+        return {"scratchpad/notes.jsonl"}
+    if step.tool == "approval_pause":
+        return {"approval_pause.json"}
+    if step.tool == "memory_save":
+        return {"memory/facts.jsonl"}
+    return set()
+
+
 def summarize_canary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(rows)
     passed = sum(1 for row in rows if row["passed"])
@@ -627,6 +731,8 @@ def summarize_canary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "unexpected_side_effect_failures": sum(
             1 for row in rows if row["expected_success"] and not row["execution"]["success"]
         ),
+        "mutation_guard_valid_rate": sum(1 for row in rows if row["mutation_guard"]["passed"]) / max(total, 1),
+        "unexpected_mutation_steps": sum(1 for row in rows if not row["mutation_guard"]["passed"]),
         "pass_rate": passed / max(total, 1),
         "exact_match_rate": rate(rows, "exact_match"),
         "tool_name_match_rate": rate(rows, "tool_name_match"),
@@ -733,8 +839,10 @@ def verify_canary_result(result: dict[str, Any]) -> dict[str, Any]:
         "argument_match_rate",
         "execution_contract_valid_rate",
         "side_effect_expected_rate",
+        "mutation_guard_valid_rate",
     ):
         require(metric_number(metrics, key) >= 1.0, key)
+    require(int(metric_number(metrics, "unexpected_mutation_steps")) == 0, "unexpected_mutation_steps")
 
     return {
         "schema": "zipml.rlm_workflow_canary_verification.v1",
@@ -746,6 +854,7 @@ def verify_canary_result(result: dict[str, Any]) -> dict[str, Any]:
         "expected_failure_steps": int(metric_number(metrics, "expected_failure_steps")),
         "observed_expected_failures": int(metric_number(metrics, "observed_expected_failures")),
         "unexpected_side_effect_failures": int(metric_number(metrics, "unexpected_side_effect_failures")),
+        "unexpected_mutation_steps": int(metric_number(metrics, "unexpected_mutation_steps")),
     }
 
 
@@ -757,6 +866,7 @@ def render_verification_summary(verification: dict[str, Any]) -> str:
     observed_expected_failures = verification["observed_expected_failures"]
     expected_failure_steps = verification["expected_failure_steps"]
     unexpected_side_effect_failures = verification["unexpected_side_effect_failures"]
+    unexpected_mutation_steps = verification["unexpected_mutation_steps"]
     lines = [
         "ZipML RLM workflow canary artifact verification",
         f"ok: {ok}",
@@ -764,6 +874,7 @@ def render_verification_summary(verification: dict[str, Any]) -> str:
         f"steps passed: {passed_steps} / {steps}",
         f"expected failures: {observed_expected_failures} / {expected_failure_steps}",
         f"unexpected side-effect failures: {unexpected_side_effect_failures}",
+        f"unexpected mutation steps: {unexpected_mutation_steps}",
     ]
     if verification["failures"]:
         lines.append("failures: " + ", ".join(str(item) for item in verification["failures"]))
@@ -788,6 +899,8 @@ def render_summary(result: dict[str, Any]) -> str:
         metrics.get("side_effect_success_rate", 0.0),
     )
     mean_prompt_echo_overlap = metrics["mean_prompt_echo_overlap"]
+    mutation_guard_valid_rate = metrics.get("mutation_guard_valid_rate", 1.0)
+    unexpected_mutation_steps = metrics.get("unexpected_mutation_steps", 0)
     lines = [
         "ZipML RLM live workflow canary",
         f"model: {model_id}",
@@ -796,6 +909,8 @@ def render_summary(result: dict[str, Any]) -> str:
         f"exact/tool/args: {exact_match_rate:.2%} / {tool_name_match_rate:.2%} / {argument_match_rate:.2%}",
         f"execution contract: {execution_contract_valid_rate:.2%}",
         f"side effects expected: {side_effect_expected_rate:.2%}",
+        f"mutation guard: {mutation_guard_valid_rate:.2%}",
+        f"unexpected mutation steps: {unexpected_mutation_steps}",
         f"prompt echo: {mean_prompt_echo_overlap:.2%}",
         f"passed: {passed}",
     ]
@@ -820,6 +935,8 @@ def render_multi_scenario_summary(result: dict[str, Any]) -> str:
     expected_failure_steps = metrics["expected_failure_steps"]
     observed_expected_failures = metrics["observed_expected_failures"]
     unexpected_side_effect_failures = metrics["unexpected_side_effect_failures"]
+    mutation_guard_valid_rate = metrics.get("mutation_guard_valid_rate", 1.0)
+    unexpected_mutation_steps = metrics.get("unexpected_mutation_steps", 0)
     lines = [
         "ZipML RLM live workflow canary suite",
         f"model: {model_id}",
@@ -829,8 +946,10 @@ def render_multi_scenario_summary(result: dict[str, Any]) -> str:
         f"exact/tool/args: {exact_match_rate:.2%} / {tool_name_match_rate:.2%} / {argument_match_rate:.2%}",
         f"execution contract: {execution_contract_valid_rate:.2%}",
         f"side effects expected: {side_effect_expected_rate:.2%}",
+        f"mutation guard: {mutation_guard_valid_rate:.2%}",
         f"expected failures: {observed_expected_failures} / {expected_failure_steps}",
         f"unexpected side-effect failures: {unexpected_side_effect_failures}",
+        f"unexpected mutation steps: {unexpected_mutation_steps}",
         f"prompt echo: {mean_prompt_echo_overlap:.2%}",
         f"passed: {passed}",
     ]

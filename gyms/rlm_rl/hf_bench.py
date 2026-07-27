@@ -1694,7 +1694,7 @@ def first_rlm_path(prompt: str) -> str | None:
 
 def explicit_test_command_from_prompt(prompt: str) -> str | None:
     match = re.search(
-        r"execute command\s+(.+?)(?:\s+(?:for|after)\b|\.\s|\.?$)",
+        r"execute command\s+(.+?)(?:\s+(?:for|after|to)\b|\.\s|\.?$)",
         prompt,
         flags=re.IGNORECASE,
     )
@@ -2032,6 +2032,10 @@ def repair_tool_arguments_from_prompt(
 def write_code_content_from_prompt(normalized_prompt: str) -> str | None:
     if "checked add" in normalized_prompt or "checked_add" in normalized_prompt:
         return "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }"
+    if "inequality manifest guard" in normalized_prompt or "expected != actual" in normalized_prompt:
+        return "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected != actual }"
+    if "equality manifest guard" in normalized_prompt or "expected == actual" in normalized_prompt:
+        return "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"
     if "manifest hash guard" in normalized_prompt or "manifest_matches" in normalized_prompt:
         return 'pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }'
     return None

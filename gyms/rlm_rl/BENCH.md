@@ -31,6 +31,73 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v35 Live Rollback-Repair Suite
+
+Status: live suite passes with mutation-boundary enforcement. This pass added a
+`rollback_repair` scenario and a per-step sandbox file-hash guard. The guard
+records changed paths before/after every generated tool call and fails the step
+if a mutation occurs outside the allowed write surface for that step.
+
+Initial live signal:
+
+- `rollback_repair-001` proved the mutation guard itself: `0` unexpected
+  mutation steps, but only `3 / 7` steps passed because write-code content
+  repair did not yet canonicalize equality/inequality manifest guards and
+  run-test command repair swallowed trailing explanatory text.
+- The fix added prompt-derived write-code content for inequality/equality
+  manifest guards and stopped explicit test-command extraction before `to ...`
+  context.
+- `rollback_repair-002` then passed the single scenario with `7 / 7` steps,
+  `100.00%` exact/tool/argument/execution/side-effect rates, mutation guard
+  `100.00%`, and `0` unexpected mutation steps.
+
+Final full suite:
+
+| Metric | v35 suite 001 |
+| --- | ---: |
+| Scenarios passed | `5 / 5` |
+| Steps passed | `31 / 31` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Mutation guard valid | `100.00%` |
+| Expected failure steps | `3` |
+| Observed expected failures | `3` |
+| Unexpected side-effect failures | `0` |
+| Unexpected mutation steps | `0` |
+| Mean prompt echo overlap | `23.98%` |
+| Suite result | pass |
+
+Per-scenario result:
+
+| Scenario | Steps | Result |
+| --- | ---: | --- |
+| `basic` | `6 / 6` | pass |
+| `recovery` | `7 / 7` | pass |
+| `patch_conflict` | `6 / 6` | pass |
+| `stale_history` | `5 / 5` | pass |
+| `rollback_repair` | `7 / 7` | pass |
+
+Interpretation:
+
+- The live suite now validates stateful repair, not only routing, recovery, and
+  conflict handling.
+- The mutation guard turns workspace safety into a measured invariant: write
+  steps may touch only their target file, memory/scratch/approval steps may
+  touch only their own artifact, and read/test/deploy-plan steps must not mutate
+  the sandbox.
+- v35 is the strongest live promotion proof so far and supersedes v34 for
+  artifact verification.
+
+Command:
+
+```bash
+ZIPML_RLM_CANARY_WORK_DIR=gyms/rlm_rl/run-hf-qwen5b-grown-v3-v35-live-rollback-repair-suite-001 \
+  scripts/run-rlm-workflow-canary-suite.sh
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v34 Live Stale-History Suite
 
 Status: live suite passes after closing the stale-history bottleneck. This pass

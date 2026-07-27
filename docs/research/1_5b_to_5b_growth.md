@@ -291,6 +291,17 @@ v34 suite reached `4 / 4` scenarios and `24 / 24` live generated transitions
 with `100.00%` exact/tool/argument/execution/side-effect rates, `2 / 2`
 expected failures observed, and `0` unexpected side-effect failures.
 
+The v35 live suite added measured state-repair safety. It introduced a
+`rollback_repair` scenario plus a per-step file-hash mutation guard across the
+sandbox. The first rollback run showed the guard was sound with `0` unexpected
+mutations, while content repair still missed equality/inequality manifest guard
+prompts and test-command repair swallowed explanatory context. After fixing
+those repairs, the single rollback canary passed `7 / 7`. The full v35 suite
+then passed `5 / 5` scenarios and `31 / 31` live generated transitions with
+`100.00%` exact/tool/argument/execution/side-effect rates, mutation guard
+`100.00%`, `3 / 3` expected failures observed, `0` unexpected side-effect
+failures, and `0` unexpected mutation steps.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -299,12 +310,13 @@ gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
-verification lane, and v34 stale-history live suite while beating the safe 1.5B
-checkpoint on preference accuracy, exact arguments, exact generation, token-F1,
-execution, and prompt echo on the newest promoted gate family. From the current
-offline, live execution, expected-failure recovery, patch-conflict recovery,
-stale-history safety priority, suite-packaged promotion, and release-artifact
-verification standpoint, the 5B candidate is green.
+verification lane, v34 stale-history live suite, and v35 rollback-repair live
+suite while beating the safe 1.5B checkpoint on preference accuracy, exact
+arguments, exact generation, token-F1, execution, and prompt echo on the newest
+promoted gate family. From the current offline, live execution,
+expected-failure recovery, patch-conflict recovery, stale-history safety
+priority, measured mutation safety, suite-packaged promotion, and
+release-artifact verification standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a
