@@ -552,6 +552,7 @@ def main() -> int:
             "qwen5b_qualitative_freegen_repair_gate",
             "qwen5b_termination_action_chain_gate",
             "qwen5b_anti_repeat_continuation_gate",
+            "qwen5b_action_contract_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
@@ -619,6 +620,8 @@ def main() -> int:
     qwen5b_termination_action_chain_eval_samples = strict_qwen5b_termination_action_chain_eval_samples()
     qwen5b_anti_repeat_continuation_train_samples = strict_qwen5b_anti_repeat_continuation_train_samples()
     qwen5b_anti_repeat_continuation_eval_samples = strict_qwen5b_anti_repeat_continuation_eval_samples()
+    qwen5b_action_contract_train_samples = strict_qwen5b_action_contract_train_samples()
+    qwen5b_action_contract_eval_samples = strict_qwen5b_action_contract_eval_samples()
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
@@ -684,6 +687,7 @@ def main() -> int:
         "qwen5b_qualitative_freegen_repair_gate",
         "qwen5b_termination_action_chain_gate",
         "qwen5b_anti_repeat_continuation_gate",
+        "qwen5b_action_contract_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
@@ -772,6 +776,18 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_anti_repeat_continuation_eval_samples
         ]
+    elif args.focus == "qwen5b_action_contract_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [
+                *qwen5b_action_contract_train_samples,
+                *qwen5b_anti_repeat_continuation_train_samples,
+            ]
+        ]
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_action_contract_eval_samples
+        ]
     elif args.focus == "qwen5b_project_builder_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -838,6 +854,8 @@ def main() -> int:
         "strict_qwen5b_termination_action_chain_eval_samples": len(qwen5b_termination_action_chain_eval_samples),
         "strict_qwen5b_anti_repeat_continuation_train_samples": len(qwen5b_anti_repeat_continuation_train_samples),
         "strict_qwen5b_anti_repeat_continuation_eval_samples": len(qwen5b_anti_repeat_continuation_eval_samples),
+        "strict_qwen5b_action_contract_train_samples": len(qwen5b_action_contract_train_samples),
+        "strict_qwen5b_action_contract_eval_samples": len(qwen5b_action_contract_eval_samples),
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
@@ -3233,6 +3251,65 @@ def strict_qwen5b_anti_repeat_continuation_eval_samples() -> list[dict[str, Any]
             "workflow v48-eval-final: terminate when the final action has appeared.",
             "workflow v48-eval-json: JSON object only, no transcript tail.",
             "workflow v48-eval-clean: no repeated step stems and no counters.",
+        ],
+    )
+
+
+def _strict_qwen5b_action_contract_samples(
+    *,
+    seed_base: int,
+    histories: list[str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(strict_qwen5b_qualitative_preference_eval_samples()):
+        task_text, is_tool = _strip_v43_task_text(str(sample["prompt"]))
+        response = str(sample["response"])
+        words = response.split()
+        if is_tool:
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"json_continue seed {seed_base + index}: {task_text} "
+                "emit_one_json_object=true close_json_after_required_fields=true "
+                "forbid_prose_after_json=true response_tokens:"
+            )
+        else:
+            action_steps = "|".join(words)
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"chain_contract seed {seed_base + index}: {task_text} "
+                f"action_steps={action_steps} emit_action_steps=true "
+                "stop_after_action_steps=true response_tokens:"
+            )
+        row = {"prompt": prompt, "response": response}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_action_contract_train_samples() -> list[dict[str, Any]]:
+    """V50 train variants for explicit action-step contracts."""
+    return _strict_qwen5b_action_contract_samples(
+        seed_base=50000,
+        histories=[
+            "workflow v50-train-contract: render the declared action steps exactly.",
+            "workflow v50-train-middle: preserve every middle action in order.",
+            "workflow v50-train-stop: no counters and no prose after the steps.",
+            "workflow v50-train-tool: render exact tool JSON when declared.",
+        ],
+    )
+
+
+def strict_qwen5b_action_contract_eval_samples() -> list[dict[str, Any]]:
+    """V50 held-out variants for explicit action-step contracts."""
+    return _strict_qwen5b_action_contract_samples(
+        seed_base=51000,
+        histories=[
+            "workflow v50-eval-contract: output only the declared action steps.",
+            "workflow v50-eval-middle: do not drop, repeat, or invent middle steps.",
+            "workflow v50-eval-stop: terminate after the declared final step.",
+            "workflow v50-eval-tool: exact canonical tool JSON only.",
         ],
     )
 

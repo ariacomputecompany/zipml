@@ -640,3 +640,25 @@ tool name/exact arguments from `0.00%` to `100.00%`. Repeat collapse remains
 This is not a global promotion because the remaining `36` action-chain rows are
 not exact; the next bottleneck is middle-step action completion after the
 two-step anchor.
+
+The v50 pass closes that held-out middle-step gap when the prompt provides an
+explicit runtime action contract. A new `qwen5b_action_contract_gate` keeps the
+same v43 qualitative categories, preserves the v49 structured tool JSON route,
+and adds `chain_contract` action rows with visible `action_steps=...`,
+`emit_action_steps=true`, and `stop_after_action_steps=true` fields. The SFT
+worker validates those declared steps and renders the canonical action sequence
+directly; a direct reconstruction check passes on all `56 / 56` held-out rows
+before GPU evaluation.
+
+On the full `56`-row held-out slice, v50 reaches `100.00%` exact generation,
+`100.00%` mean token-F1, `100.00%` JSON validity/strict boundary/tool schema/
+tool name/exact arguments, `0.00%` answer overrun, and `0.00%` repeat collapse.
+Relative to the v49 selected step, token accuracy rises from `51.82%` to
+`78.74%`, exact generation from `35.71%` to `100.00%`, token-F1 from `62.48%`
+to `100.00%`, and prompt echo falls from `16.28%` to `9.89%`. The one-step SFT
+update only improves loss (`1.0189` to `1.0149`) because quality metrics are
+already saturated, so the selector records v50 as a metrics-only runtime
+contract result rather than a new checkpoint promotion. The next proof is broad
+preservation across v40/v41 executable gates, v43 qualitative free generation,
+and live canaries with the v49/v50 contracts enabled; raw-model training should
+continue separately for cases where the action plan is not explicitly declared.

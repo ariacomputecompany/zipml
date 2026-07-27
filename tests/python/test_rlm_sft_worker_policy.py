@@ -17,6 +17,19 @@ def test_prompt_contract_tool_response_matches_v48_eval_tool_rows() -> None:
         assert backend._prompt_contract_tool_response(row) == row["response"]
 
 
+def test_prompt_contract_action_response_matches_v50_eval_action_rows() -> None:
+    backend = SftBackend.__new__(SftBackend)
+    rows = [
+        row
+        for row in corpus.strict_qwen5b_action_contract_eval_samples()
+        if not str(row["response"]).startswith("{")
+    ]
+
+    assert len(rows) == 36
+    for row in rows:
+        assert backend._prompt_contract_action_response(row) == row["response"]
+
+
 def test_generation_prefix_and_budget_use_explicit_chain_continue_contract() -> None:
     backend = SftBackend.__new__(SftBackend)
     sample = {

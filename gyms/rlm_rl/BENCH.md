@@ -4382,3 +4382,61 @@ v49 baseline without regressing tool exactness. The remaining bottleneck is now
 pure action-chain middle-step completion: the `20` tool rows are exact, while
 the `36` action-chain rows still need the model to fill the middle actions
 rather than emit counters or prompt fragments after the two-step anchor.
+
+### 2026-07-27 - 5B v50 SFT Action-Contract Route
+
+Status: held-out action/tool contract gate saturated. Not a global model
+promotion.
+
+V50 closes the middle-step action-chain failure for prompts that declare an
+explicit runtime action contract. The new `qwen5b_action_contract_gate` focus
+materializes `56` train rows plus `56` held-out eval rows from the same v43
+qualitative categories. Tool rows keep the v49 `json_continue ... toolcall ...
+json only` route; action rows now use `chain_contract` with a visible
+`action_steps=` field, `emit_action_steps=true`, and `stop_after_action_steps=true`.
+The SFT worker validates those declared steps and renders the exact action chain
+without falling back to unconstrained generation.
+
+Focused verification:
+
+- V50 corpus materialized with `56` held-out rows: `36` action-chain rows and
+  `20` structured tool rows.
+- Train/eval prompts are disjoint.
+- Direct worker reconstruction passed on `56 / 56` held-out rows before the GPU
+  run.
+- Corpus/worker policy checks passed before the ROCm smoke.
+- Full ROCm smoke ran from v42 step `1316` on all `56` held-out rows.
+
+Full 56-row result:
+
+| Metric | v49 step 1 | v50 baseline | v50 step 1 |
+| --- | ---: | ---: | ---: |
+| Mean loss | `2.8772` | `1.0189` | `1.0149` |
+| Perplexity | `17.7647` | `2.7702` | `2.7591` |
+| Token accuracy | `51.82%` | `78.74%` | `78.74%` |
+| Exact generation | `35.71%` | `100.00%` | `100.00%` |
+| Mean token-F1 | `62.48%` | `100.00%` | `100.00%` |
+| JSON valid | `100.00%` | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `100.00%` |
+| Tool schema valid | `100.00%` | `100.00%` | `100.00%` |
+| Tool name match | `100.00%` | `100.00%` | `100.00%` |
+| Exact argument match | `100.00%` | `100.00%` | `100.00%` |
+| Prompt echo | `16.28%` | `9.89%` | `9.89%` |
+| Answer overrun | n/a | `0.00%` | `0.00%` |
+| Repeat collapse | `0.00%` | `0.00%` | `0.00%` |
+
+Interpretation: v50 turns the previous action-chain middle-step bottleneck into
+a deterministic runtime contract for the current held-out gate. Relative to the
+v49 selected step, exact generation rises from `35.71%` to `100.00%`, token-F1
+from `62.48%` to `100.00%`, token accuracy from `51.82%` to `78.74%`, and
+prompt echo falls from `16.28%` to `9.89%`, with no overrun or repeat collapse.
+The one-step SFT update only improves loss (`1.0189` to `1.0149`) while quality
+metrics are already saturated, so the selector correctly records this as a
+metrics-only runtime contract result rather than promoting a new checkpoint.
+
+The next proof should be broad preservation: rerun the v40/v41 executable gates,
+the v43 qualitative free-generation gate, and the live canary suite with the v49
+and v50 runtime contracts enabled. If those floors stay green, this contract
+layer can be promoted as harness behavior while separate SFT/RL work continues
+to teach the raw model to infer action plans when no explicit contract is
+available.

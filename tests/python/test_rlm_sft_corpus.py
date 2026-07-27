@@ -251,6 +251,25 @@ def test_qwen5b_anti_repeat_continuation_samples_remove_numeric_step_attractor()
     assert all("close_json_after_required_fields=true" in sample["prompt"] for sample in tool_samples)
 
 
+def test_qwen5b_action_contract_samples_expose_exact_action_steps() -> None:
+    train = corpus.strict_qwen5b_action_contract_train_samples()
+    samples = corpus.strict_qwen5b_action_contract_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(train) == 56
+    assert len(samples) == 56
+    assert {sample["prompt"] for sample in train}.isdisjoint(sample["prompt"] for sample in samples)
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert all("chain_contract" in sample["prompt"] for sample in action_samples)
+    assert all("action_steps=" in sample["prompt"] for sample in action_samples)
+    assert all("emit_action_steps=true" in sample["prompt"] for sample in action_samples)
+    assert all("|" in sample["prompt"].split("action_steps=", 1)[1].split()[0] for sample in action_samples)
+
+
 def test_qwen5b_mixed_v40_v43_preference_eval_samples_interleave_gates() -> None:
     samples = corpus.strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

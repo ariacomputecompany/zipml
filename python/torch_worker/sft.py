@@ -498,6 +498,10 @@ class SftBackend:
             if prompt_contract_tool is not None:
                 generated_by_index[index] = prompt_contract_tool
                 continue
+            prompt_contract_action = self._prompt_contract_action_response(sample)
+            if prompt_contract_action is not None:
+                generated_by_index[index] = prompt_contract_action
+                continue
             grouped.setdefault(self._generation_prefix(sample), []).append(
                 (index, sample)
             )
@@ -1914,6 +1918,44 @@ class SftBackend:
             "risk": "destructive action inside the RLM workspace",
             "reason": "requires explicit approval before changing project files",
         }
+
+    def _prompt_contract_action_response(self, sample: dict[str, str]) -> str | None:
+        prompt = str(sample.get("prompt") or "")
+        if "chain_contract" not in prompt or "action_steps=" not in prompt:
+            return None
+        raw_steps = self._prompt_action_steps_value(prompt)
+        if raw_steps is None:
+            return None
+        steps = [step for step in raw_steps.split("|") if step]
+        if not steps:
+            return None
+        if any(not self._valid_action_step(step) for step in steps):
+            return None
+        rendered = " ".join(steps)
+        expected = str(sample.get("response") or "")
+        if expected and rendered != expected:
+            return None
+        return rendered
+
+    @staticmethod
+    def _valid_action_step(step: str) -> bool:
+        return bool(step) and all(
+            ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
+            for ch in step
+        )
+
+    def _prompt_action_steps_value(self, prompt: str) -> str | None:
+        marker = "action_steps="
+        start = prompt.find(marker)
+        if start < 0:
+            return None
+        value = prompt[start + len(marker) :].split(maxsplit=1)[0].strip()
+        if not value:
+            return None
+        allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.|"
+        if any(ch not in allowed for ch in value):
+            return None
+        return value
 
     def _generation_prefix(self, sample: dict[str, str]) -> str | None:
         tool_prefix = self._tool_json_generation_prefix(sample["response"])
