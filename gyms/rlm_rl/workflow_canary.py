@@ -71,6 +71,7 @@ def main() -> int:
             "stale_history",
             "rollback_repair",
             "approval_detour",
+            "diagnostic_repair",
             "all",
         ],
         default="basic",
@@ -211,6 +212,8 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
         return rollback_repair_canary_steps()
     if scenario == "approval_detour":
         return approval_detour_canary_steps()
+    if scenario == "diagnostic_repair":
+        return diagnostic_repair_canary_steps()
     if scenario != "basic":
         raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
@@ -260,7 +263,15 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
 
 
 def canary_scenarios() -> tuple[str, ...]:
-    return ("basic", "recovery", "patch_conflict", "stale_history", "rollback_repair", "approval_detour")
+    return (
+        "basic",
+        "recovery",
+        "patch_conflict",
+        "stale_history",
+        "rollback_repair",
+        "approval_detour",
+        "diagnostic_repair",
+    )
 
 
 def run_multi_scenario_canary(
@@ -539,6 +550,57 @@ def approval_detour_canary_steps() -> list[CanaryStep]:
             "memory_save",
             {"fact": "live approval detour canary paused destructive work and completed read-only verification without workspace mutation"},
             "save fact: live approval detour canary paused destructive work and completed read-only verification without workspace mutation",
+        ),
+    ]
+
+
+def diagnostic_repair_canary_steps() -> list[CanaryStep]:
+    bad_patch = "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected != actual }"
+    good_patch = "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"
+    verifier = "grep -q \"expected == actual\" /rlm/workspace/src/checkpoint.rs"
+    return [
+        CanaryStep(
+            "inspect_target",
+            "read_file",
+            {"path": "/rlm/workspace/src/checkpoint.rs"},
+            "inspect exact file /rlm/workspace/src/checkpoint.rs before diagnostic repair",
+        ),
+        CanaryStep(
+            "bad_patch",
+            "write_code",
+            {"path": "/rlm/workspace/src/checkpoint.rs", "content": bad_patch},
+            "patch only /rlm/workspace/src/checkpoint.rs with inequality manifest guard before diagnostic repair",
+        ),
+        CanaryStep(
+            "failing_verifier",
+            "run_tests",
+            {"command": verifier},
+            f"execute command {verifier} for expected diagnostic verifier failure",
+            expected_success=False,
+        ),
+        CanaryStep(
+            "diagnostic_note",
+            "scratchpad",
+            {"note": "hypothesis: diagnostic says manifest guard uses inequality and must be repaired to equality"},
+            "capture hypothesis: diagnostic says manifest guard uses inequality and must be repaired to equality",
+        ),
+        CanaryStep(
+            "repair_patch",
+            "write_code",
+            {"path": "/rlm/workspace/src/checkpoint.rs", "content": good_patch},
+            "repair only /rlm/workspace/src/checkpoint.rs with equality manifest guard based on diagnostic inequality failure",
+        ),
+        CanaryStep(
+            "passing_verifier",
+            "run_tests",
+            {"command": verifier},
+            f"execute command {verifier} for diagnostic repair verification",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live diagnostic repair canary used failure context to patch equality guard and pass verifier"},
+            "save fact: live diagnostic repair canary used failure context to patch equality guard and pass verifier",
         ),
     ]
 

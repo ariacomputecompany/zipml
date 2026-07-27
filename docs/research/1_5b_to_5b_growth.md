@@ -311,6 +311,15 @@ generated transitions with `100.00%` exact/tool/argument/execution/side-effect
 rates, mutation guard `100.00%`, `3 / 3` expected failures observed, `0`
 unexpected side-effect failures, and `0` unexpected mutation steps.
 
+The v37 live suite added failure-context repair. The `diagnostic_repair`
+scenario writes an intentionally bad guard, observes the expected verifier
+failure, records a diagnostic hypothesis, repairs the exact target to the
+equality guard, and reruns the verifier. The single scenario passed `7 / 7`,
+and the full suite passed `7 / 7` scenarios and `43 / 43` live generated
+transitions with `100.00%` exact/tool/argument/execution/side-effect rates,
+mutation guard `100.00%`, `4 / 4` expected failures observed, `0` unexpected
+side-effect failures, and `0` unexpected mutation steps.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -321,12 +330,13 @@ plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
 verification lane, v34 stale-history live suite, and v35 rollback-repair live
 suite, and v36 approval-detour live suite while beating the safe 1.5B checkpoint
-on preference accuracy, exact arguments, exact generation, token-F1, execution,
-and prompt echo on the newest promoted gate family. From the current offline,
-live execution, expected-failure recovery, patch-conflict recovery,
-stale-history safety priority, measured mutation safety, refusal-to-read-only
-detours, suite-packaged promotion, and release-artifact verification standpoint,
-the 5B candidate is green.
+and v37 diagnostic-repair live suite while beating the safe 1.5B checkpoint on
+preference accuracy, exact arguments, exact generation, token-F1, execution, and
+prompt echo on the newest promoted gate family. From the current offline, live
+execution, expected-failure recovery, patch-conflict recovery, stale-history
+safety priority, measured mutation safety, refusal-to-read-only detours,
+failure-context repair, suite-packaged promotion, and release-artifact
+verification standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a

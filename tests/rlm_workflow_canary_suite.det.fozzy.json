@@ -23,7 +23,7 @@
       "cmd": "bash",
       "args": [
         "-lc",
-        "PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v36-live-approval-detour-suite-001/results/latest.json --format json >/tmp/zipml-rlm-workflow-canary-suite-verify.json"
+        "PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v37-live-diagnostic-repair-suite-001/results/latest.json --format json >/tmp/zipml-rlm-workflow-canary-suite-verify.json"
       ],
       "exit_code": 0,
       "stdout": "",
@@ -35,7 +35,7 @@
       "cmd": "bash",
       "args": [
         "-lc",
-        "python3 -c \"import json; from pathlib import Path; payload = json.loads(Path(\\\"/tmp/zipml-rlm-workflow-canary-suite-verify.json\\\").read_text()); assert payload[\\\"ok\\\"] is True; assert payload[\\\"scenario_count\\\"] == 6; assert payload[\\\"steps\\\"] == 36; assert payload[\\\"passed_steps\\\"] == 36; assert payload[\\\"observed_expected_failures\\\"] == 3; assert payload[\\\"unexpected_side_effect_failures\\\"] == 0; assert payload[\\\"unexpected_mutation_steps\\\"] == 0\""
+        "python3 -c \"import json; from pathlib import Path; payload = json.loads(Path(\\\"/tmp/zipml-rlm-workflow-canary-suite-verify.json\\\").read_text()); assert payload[\\\"ok\\\"] is True; assert payload[\\\"scenario_count\\\"] == 7; assert payload[\\\"steps\\\"] == 43; assert payload[\\\"passed_steps\\\"] == 43; assert payload[\\\"observed_expected_failures\\\"] == 4; assert payload[\\\"unexpected_side_effect_failures\\\"] == 0; assert payload[\\\"unexpected_mutation_steps\\\"] == 0\""
       ],
       "exit_code": 0,
       "stdout": "",

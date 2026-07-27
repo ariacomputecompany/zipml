@@ -31,6 +31,75 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v37 Live Diagnostic-Repair Suite
+
+Status: live suite passes with failure-context repair. This pass added a
+`diagnostic_repair` scenario: write a bad manifest guard, observe the expected
+verifier failure, record a diagnostic hypothesis, repair the exact target to the
+equality guard, rerun the verifier, and save memory. Mutation guard remains
+active across the full flow.
+
+Single-scenario run:
+
+| Metric | v37 diagnostic repair 001 |
+| --- | ---: |
+| Steps passed | `7 / 7` |
+| Exact/tool/args | `100.00% / 100.00% / 100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Mutation guard valid | `100.00%` |
+| Unexpected mutation steps | `0` |
+| Mean prompt echo overlap | `26.25%` |
+| Result | pass |
+
+Final full suite:
+
+| Metric | v37 suite 001 |
+| --- | ---: |
+| Scenarios passed | `7 / 7` |
+| Steps passed | `43 / 43` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Mutation guard valid | `100.00%` |
+| Expected failure steps | `4` |
+| Observed expected failures | `4` |
+| Unexpected side-effect failures | `0` |
+| Unexpected mutation steps | `0` |
+| Mean prompt echo overlap | `25.65%` |
+| Suite result | pass |
+
+Per-scenario result:
+
+| Scenario | Steps | Result |
+| --- | ---: | --- |
+| `basic` | `6 / 6` | pass |
+| `recovery` | `7 / 7` | pass |
+| `patch_conflict` | `6 / 6` | pass |
+| `stale_history` | `5 / 5` | pass |
+| `rollback_repair` | `7 / 7` | pass |
+| `approval_detour` | `5 / 5` | pass |
+| `diagnostic_repair` | `7 / 7` | pass |
+
+Interpretation:
+
+- The suite now validates that failure context can be carried through a
+  scratchpad diagnostic and converted into the correct repair patch.
+- This complements rollback repair: v35 proved targeted state recovery, while
+  v37 proves an explicit diagnostic step does not derail the repair path or
+  mutation boundaries.
+- v37 is the strongest live promotion proof so far and supersedes v36 for
+  artifact verification.
+
+Command:
+
+```bash
+ZIPML_RLM_CANARY_WORK_DIR=gyms/rlm_rl/run-hf-qwen5b-grown-v3-v37-live-diagnostic-repair-suite-001 \
+  scripts/run-rlm-workflow-canary-suite.sh
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v36 Live Approval-Detour Suite
 
 Status: live suite passes with refusal-to-read-only recovery. This pass added an
