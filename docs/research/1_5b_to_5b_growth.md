@@ -727,3 +727,29 @@ sampled tool rows). This does not solve the qualitative frontier, because
 training pass should target action-chain likelihood directly and use
 length-normalized preference as the fair ranking diagnostic, with full broad
 RLM/live generation gates retained for promotion.
+
+The v54-v57 sequence is the first pass that turns that diagnosis into positive
+held-out preference movement. V54 adds a separate action-target anchor weight
+for non-JSON target action chains; v55 uses the resulting checkpoint as a direct
+SFT warm-start and improves action-chain likelihood without flipping held-out
+accuracy; v56 removes the old cap on configured negative-sample weights so the
+hard-contrast lane can deliberately punish shortcut completions; v57 continues
+from v56 with stronger anchors and lower learning rate.
+
+The measured result is now qualitatively different from v52/v53. V53 started at
+`32.14%` preference accuracy, `-2.3966` mean margin, `-122.1429` target logprob
+mean, and `38 / 56` held-out losers. V57 reaches `55.36%` preference accuracy,
+`+0.4385` mean margin, `-63.3220` target logprob mean, and `25 / 56` losers. The
+best-bad shortcut mean moves down to `-75.4487`, so the model is no longer only
+making targets less unlikely; it is also suppressing the distracting shortcut
+family. The selected checkpoint is
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v57-hard-negative-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000432/training_state.pt`.
+
+This is not yet a full promotion. The eight-sample generation sentinel remains
+structurally clean on JSON/tool rows (`100.00%` JSON validity, strict boundary,
+tool schema, tool name, exact arguments, and execution validity) and repeat
+collapse improves to `0.00%`, but workflow transition validity is still
+`50.00%`. The next step is therefore not more blind preference pressure. The
+current best abstraction is: v57 has learned to rank many long production
+action chains over cheap shortcuts, but free generation still needs a workflow
+transition repair pass before broad RLM and live-suite promotion can be honest.

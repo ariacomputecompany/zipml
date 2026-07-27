@@ -4594,3 +4594,58 @@ action-chain targets (`36` action, `2` tool). The next model-improvement lane
 should therefore increase target action-chain likelihood directly, with
 length-normalized preference as the fair diagnostic gate and raw generation
 metrics retained as the production regression guard.
+
+### 2026-07-27 - 5B v54-v57 Action-Anchor Hard-Negative RL
+
+Status: hard-contrast preference frontier flipped positive; not yet a broad
+model promotion because the small generation sentinel still fails the workflow
+transition floor.
+
+V54 adds `--action-target-anchor-weight` for non-JSON target action-chain rows.
+This lets the RL replay keep normal structured-tool targets at weight `1.0`
+while giving long production action plans extra supervised anchor pressure.
+V56 then removes the old `1.0` cap on configured negative sample weights, so a
+hard-contrast run can intentionally punish tempting shortcut completions more
+than ordinary rejected samples when the experiment asks for it. The default
+negative weight is unchanged.
+
+Focused validation:
+
+- `python3 -m py_compile gyms/rlm_rl/hf_bench.py tests/python/test_rlm_hf_bench_policy.py`
+- `tests.python.test_rlm_hf_bench_policy`: `85` tests passed.
+- V54 action-anchor RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v54-action-anchor-pref-rl-001`.
+- V55 action-chain SFT warm-start:
+  `gyms/rlm_sft/run-hf-qwen5b-grown-v3-v55-hard-action-sft-001`.
+- V56 hard-negative RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v56-hard-negative-pref-rl-001`.
+- V57 hard-negative continuation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v57-hard-negative-pref-rl-001`.
+
+Hard-contrast preference results:
+
+| Run | Seed checkpoint | Preference accuracy | Mean margin | Target logprob mean | Best-bad logprob mean | Held-out losers |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| v53 diagnostic baseline | step `1316` | `32.14%` | `-2.3966` | `-122.1429` | `-67.0848` | `38 / 56` |
+| v54 action-anchor RL | step `1316` | `32.14%` | `-2.1374` | `-118.3884` | `-69.2188` | `38 / 56` |
+| v55 SFT warm-start eval | v54 step `1564` | `32.14%` | `-2.2017` | `-110.5826` | `-59.3304` | `38 / 56` |
+| v56 hard-negative RL | v55 step `12` | `35.71%` | `-0.2759` | `-75.6574` | `-70.5714` | `36 / 56` |
+| v57 continuation | v56 step `288` | `55.36%` | `+0.4385` | `-63.3220` | `-75.4487` | `25 / 56` |
+
+V57 selected
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v57-hard-negative-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000432/training_state.pt`
+by held-out preference accuracy, then margin. Relative to the v53 diagnostic
+baseline, it raises preference accuracy by `+23.21` absolute points, moves mean
+margin by about `+2.835`, improves target logprob by about `+58.82`, and pushes
+shortcut negatives down by about `-8.36`. Relative to the v56 seed, it raises
+preference accuracy by `+55.00%` relative, moves margin by `+0.7074`, and flips
+`11` additional held-out rows.
+
+Generation sentinel result for v57 stayed structurally clean: JSON validity,
+strict JSON boundary, tool schema validity, tool-name match, exact arguments,
+and execution validity were all `100.00%`; repeat collapse improved from
+`12.50%` to `0.00%`. The unresolved blocker is workflow transition validity,
+which remained `50.00%` on the eight-sample sentinel. So v57 is the current best
+hard-contrast checkpoint and a strong next seed, but broad promotion still
+requires a workflow-generation repair pass and then the standard broad RLM/live
+suite.

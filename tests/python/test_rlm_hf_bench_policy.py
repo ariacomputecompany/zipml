@@ -256,6 +256,45 @@ def test_length_normalized_preference_score_removes_short_completion_bias() -> N
     ) == -4.0
 
 
+def test_candidate_loss_weight_boosts_action_target_anchors_only() -> None:
+    action_target = {
+        "source": "target",
+        "completion": "inspect_state patch_core run_tests",
+        "reward": 1.0,
+    }
+    tool_target = {
+        "source": "target",
+        "completion": bench.tool_response("bash", {"command": "git status --short"}),
+        "reward": 1.0,
+    }
+    negative = {
+        "source": "distractor",
+        "completion": "wrong shortcut",
+        "reward": -1.0,
+    }
+
+    assert bench.candidate_loss_weight(
+        action_target,
+        0.35,
+        action_target_anchor_weight=4.0,
+    ) == 4.0
+    assert bench.candidate_loss_weight(
+        tool_target,
+        0.35,
+        action_target_anchor_weight=4.0,
+    ) == 1.0
+    assert bench.candidate_loss_weight(
+        negative,
+        0.35,
+        action_target_anchor_weight=4.0,
+    ) == 0.35
+    assert bench.candidate_loss_weight(
+        negative,
+        2.5,
+        action_target_anchor_weight=4.0,
+    ) == 2.5
+
+
 def test_project_builder_score_rejects_instruction_echo_loop() -> None:
     expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
     generated = "Do not write any other text. Do not write any other text. Final answer must be concise."

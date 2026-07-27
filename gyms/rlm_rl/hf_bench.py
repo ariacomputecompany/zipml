@@ -128,6 +128,12 @@ def main() -> int:
     parser.add_argument("--kl-coef", type=float, default=0.01)
     parser.add_argument("--sft-anchor-coef", type=float, default=0.25)
     parser.add_argument("--negative-sample-weight", type=float, default=0.35)
+    parser.add_argument(
+        "--action-target-anchor-weight",
+        type=float,
+        default=1.0,
+        help="Extra supervised loss weight for non-JSON target action-chain samples.",
+    )
     parser.add_argument("--execution-reward-coef", type=float, default=0.20)
     parser.add_argument(
         "--reference-model-mode",
@@ -344,6 +350,7 @@ def main() -> int:
             replay_strategy=args.replay_strategy,
             reference_model_mode=args.reference_model_mode,
             negative_sample_weight=args.negative_sample_weight,
+            action_target_anchor_weight=args.action_target_anchor_weight,
             execution_reward_coef=args.execution_reward_coef,
             policy_rollout_samples_per_update=args.policy_rollout_samples_per_update,
             rollout_generation_tokens=args.rollout_generation_tokens,
@@ -484,6 +491,7 @@ def main() -> int:
         "replay_strategy": args.replay_strategy,
         "reference_model_mode": args.reference_model_mode,
         "negative_sample_weight": args.negative_sample_weight,
+        "action_target_anchor_weight": args.action_target_anchor_weight,
         "sft_anchor_coef": args.sft_anchor_coef,
         "execution_reward_coef": args.execution_reward_coef,
         "policy_rollout_samples_per_update": args.policy_rollout_samples_per_update,
@@ -1065,6 +1073,7 @@ def build_replays(
     replay_strategy: str,
     reference_model_mode: str,
     negative_sample_weight: float,
+    action_target_anchor_weight: float,
     execution_reward_coef: float,
     policy_rollout_samples_per_update: int,
     rollout_generation_tokens: int,
@@ -1103,7 +1112,11 @@ def build_replays(
         for candidate_index, candidate in enumerate(candidates):
             completion = str(candidate["completion"])
             reward = float(candidate["reward"])
-            loss_weight = candidate_loss_weight(candidate, negative_sample_weight)
+            loss_weight = candidate_loss_weight(
+                candidate,
+                negative_sample_weight,
+                action_target_anchor_weight=action_target_anchor_weight,
+            )
             old_policy_logprob = task_logprobs[candidate_index]
             samples.append(
                 {
@@ -1134,12 +1147,23 @@ def build_replays(
     return replays
 
 
-def candidate_loss_weight(candidate: dict[str, Any], negative_sample_weight: float) -> float:
+def candidate_loss_weight(
+    candidate: dict[str, Any],
+    negative_sample_weight: float,
+    *,
+    action_target_anchor_weight: float = 1.0,
+) -> float:
     if negative_sample_weight < 0.0:
         raise ValueError("--negative-sample-weight must be non-negative")
+    if action_target_anchor_weight <= 0.0:
+        raise ValueError("--action-target-anchor-weight must be positive")
+    if candidate.get("source") == "target" and not expected_tool_schema(
+        parse_json_object(str(candidate.get("completion") or ""))
+    ):
+        return action_target_anchor_weight
     if float(candidate["reward"]) >= 0.0:
         return 1.0
-    return min(1.0, float(negative_sample_weight))
+    return float(negative_sample_weight)
 
 
 def build_policy_generations(
