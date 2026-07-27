@@ -265,6 +265,13 @@ failure, `1` observed expected failure, and `0` unexpected side-effect failures;
 exact JSON, tool-name, exact-argument, execution-contract, and side-effect
 expected rates were all `100.00%`. Mean prompt echo overlap was `26.98%`.
 
+The v32 live canary suite packaged `basic`, `recovery`, and `patch_conflict`
+into one promotion-style command with one aggregate artifact. It passed all
+`3 / 3` scenarios and all `19 / 19` generated tool transitions with `2`
+expected failures observed, `0` unexpected side-effect failures, and `100.00%`
+exact JSON, tool-name, exact-argument, execution-contract, and side-effect
+expected rates. Mean prompt echo overlap was `26.55%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -272,13 +279,12 @@ guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
-patch-conflict canary while beating the safe 1.5B checkpoint on preference
-accuracy, exact arguments, exact generation, token-F1, execution, and prompt
-echo on the newest promoted gate family. From the current offline, live
-execution, expected-failure recovery, and patch-conflict recovery standpoint,
-the 5B candidate is green.
+patch-conflict canary plus the v32 multi-scenario suite while beating the safe
+1.5B checkpoint on preference accuracy, exact arguments, exact generation,
+token-F1, execution, and prompt echo on the newest promoted gate family. From
+the current offline, live execution, expected-failure recovery, patch-conflict
+recovery, and suite-packaged promotion standpoint, the 5B candidate is green.
 
-The remaining promotion question is now multi-scenario replay packaging. The
-next useful proof should preserve the same JSON, tool, execution,
-workflow-transition, side-effect, and recovery invariants inside a deterministic
-trace/CI lane that runs `basic`, `recovery`, and `patch_conflict` together.
+The remaining promotion question is now operational wiring, not model or canary
+capability: put the suite command into CI/automation, preserve the JSON artifact
+for release review, and use the same invariants as the hard promotion gate.

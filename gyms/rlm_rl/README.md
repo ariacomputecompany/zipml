@@ -100,6 +100,11 @@ workspace mutation, then require a retry patch and passing verifier. This covers
 the agent loop where a patch application fails but the original intent must be
 preserved and completed safely.
 
+Use `--scenario all` for the promotion-style suite. It loads the promoted model
+once, runs `basic`, `recovery`, and `patch_conflict` in isolated sandboxes, and
+emits one aggregate JSON artifact that must pass every scenario, step, contract,
+and side-effect expectation.
+
 Quality-shaped HF RL campaign:
 
 ```bash

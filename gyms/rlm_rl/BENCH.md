@@ -31,6 +31,74 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v32 Live Canary Suite
+
+Status: multi-scenario live canary suite passes. This packages the three live
+workflow proofs into one promotion-style command that loads the promoted grown
+5B checkpoint once, runs isolated sandboxes for `basic`, `recovery`, and
+`patch_conflict`, and emits one aggregate pass/fail artifact.
+
+Suite shape:
+
+- `3` scenarios: `basic`, `recovery`, and `patch_conflict`.
+- `19` total generated tool transitions using the promoted grown-5B policy fixed
+  at broad-v22 RL20 step `1020`.
+- `2` expected-failure steps: one failing verifier and one injected patch
+  conflict.
+- Each scenario uses its own temporary sandbox under the suite work directory.
+
+Final run:
+
+| Metric | v32 suite 001 |
+| --- | ---: |
+| Scenarios passed | `3 / 3` |
+| Steps passed | `19 / 19` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Expected failure steps | `2` |
+| Observed expected failures | `2` |
+| Unexpected side-effect failures | `0` |
+| Mean prompt echo overlap | `26.55%` |
+| Suite result | pass |
+
+Per-scenario result:
+
+| Scenario | Steps | Result |
+| --- | ---: | --- |
+| `basic` | `6 / 6` | pass |
+| `recovery` | `7 / 7` | pass |
+| `patch_conflict` | `6 / 6` | pass |
+
+Interpretation:
+
+- The current 5B candidate now has a single replayable live-canary lane covering
+  straight-line execution, expected verifier failure/recovery, and injected
+  patch-conflict recovery.
+- The suite verifies strict JSON/tool/argument contracts, execution-contract
+  validity, side-effect expectations, expected failure observation, and absence
+  of unexpected side-effect failures in one artifact.
+- This is the strongest promotion checkpoint so far; the next productionization
+  step is wiring the suite command into CI/automation and preserving the JSON
+  artifact for release review.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --scenario all \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v32-live-canary-suite-001 \
+  --reference-model-mode replay_logprob \
+  --precision bf16 \
+  --device-kind rocm \
+  --format text
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v31 Live Patch-Conflict Canary
 
 Status: live sandboxed patch-conflict canary passes. This extends v30 from an

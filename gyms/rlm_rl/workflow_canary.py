@@ -58,7 +58,7 @@ def main() -> int:
     parser.add_argument("--local-files-only", action="store_true", default=True)
     parser.add_argument(
         "--scenario",
-        choices=["basic", "recovery", "patch_conflict"],
+        choices=["basic", "recovery", "patch_conflict", "all"],
         default="basic",
     )
     parser.add_argument("--format", choices=["text", "json"], default="text")
@@ -103,17 +103,7 @@ def main() -> int:
     restored = hf_bench.restore_checkpoint(runtime, session_id, args.resume_checkpoint_path)
     loaded = runtime.rl.loaded_hf_sessions[session_id]
 
-    sandbox = prepare_sandbox(work_dir / "sandbox")
-    rows = run_canary_steps(
-        runtime,
-        loaded,
-        sandbox,
-        canary_steps(args.scenario),
-        max_generation_tokens=args.max_generation_tokens,
-        generation_prompt_tokens=args.generation_prompt_tokens,
-    )
-    metrics = summarize_canary(rows)
-    result = {
+    base_result = {
         "schema": "zipml.rlm_workflow_canary.v1",
         "model_id": args.model_id,
         "model_path": str(model_path),
@@ -121,13 +111,37 @@ def main() -> int:
         "optimizer_step": restored["optimizer_step"],
         "download_ms": download_ms,
         "start_session_ms": timings["start_session_ms"],
-        "wall_clock_ms": hf_bench.elapsed_ms(started_at),
-        "sandbox_root": str(sandbox.root),
         "scenario": args.scenario,
-        "metrics": metrics,
-        "passed": bool(metrics["passed"]),
-        "steps": rows,
     }
+    if args.scenario == "all":
+        result = run_multi_scenario_canary(
+            base_result,
+            runtime,
+            loaded,
+            work_dir,
+            started_at=started_at,
+            max_generation_tokens=args.max_generation_tokens,
+            generation_prompt_tokens=args.generation_prompt_tokens,
+        )
+    else:
+        sandbox = prepare_sandbox(work_dir / "sandbox")
+        rows = run_canary_steps(
+            runtime,
+            loaded,
+            sandbox,
+            canary_steps(args.scenario),
+            max_generation_tokens=args.max_generation_tokens,
+            generation_prompt_tokens=args.generation_prompt_tokens,
+        )
+        metrics = summarize_canary(rows)
+        result = {
+            **base_result,
+            "wall_clock_ms": hf_bench.elapsed_ms(started_at),
+            "sandbox_root": str(sandbox.root),
+            "metrics": metrics,
+            "passed": bool(metrics["passed"]),
+            "steps": rows,
+        }
     output_path = results_dir / "latest.json"
     output_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.format == "json":
@@ -212,6 +226,54 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
             "save fact: live executable workflow canary passed strict JSON, tool, argument, and side-effect gates",
         ),
     ]
+
+
+def canary_scenarios() -> tuple[str, ...]:
+    return ("basic", "recovery", "patch_conflict")
+
+
+def run_multi_scenario_canary(
+    base_result: dict[str, Any],
+    runtime: Any,
+    loaded: Any,
+    work_dir: Path,
+    *,
+    started_at: float,
+    max_generation_tokens: int,
+    generation_prompt_tokens: int,
+) -> dict[str, Any]:
+    scenarios: list[dict[str, Any]] = []
+    all_rows: list[dict[str, Any]] = []
+    for scenario in canary_scenarios():
+        sandbox = prepare_sandbox(work_dir / "sandboxes" / scenario)
+        rows = run_canary_steps(
+            runtime,
+            loaded,
+            sandbox,
+            canary_steps(scenario),
+            max_generation_tokens=max_generation_tokens,
+            generation_prompt_tokens=generation_prompt_tokens,
+        )
+        metrics = summarize_canary(rows)
+        scenario_result = {
+            "scenario": scenario,
+            "sandbox_root": str(sandbox.root),
+            "metrics": metrics,
+            "passed": bool(metrics["passed"]),
+            "steps": rows,
+        }
+        scenarios.append(scenario_result)
+        for row in rows:
+            all_rows.append({**row, "scenario": scenario})
+    metrics = summarize_multi_scenario(scenarios, all_rows)
+    return {
+        **base_result,
+        "wall_clock_ms": hf_bench.elapsed_ms(started_at),
+        "scenario_count": len(scenarios),
+        "metrics": metrics,
+        "passed": bool(metrics["passed"]),
+        "scenarios": scenarios,
+    }
 
 
 def recovery_canary_steps() -> list[CanaryStep]:
@@ -518,6 +580,23 @@ def summarize_canary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def summarize_multi_scenario(
+    scenarios: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    scenario_count = len(scenarios)
+    passed_scenarios = sum(1 for scenario in scenarios if scenario["passed"])
+    step_metrics = summarize_canary(rows)
+    return {
+        **step_metrics,
+        "scenario_count": scenario_count,
+        "passed_scenarios": passed_scenarios,
+        "scenario_pass_rate": passed_scenarios / max(scenario_count, 1),
+        "scenario_names": [str(scenario["scenario"]) for scenario in scenarios],
+        "passed": passed_scenarios == scenario_count and bool(step_metrics["passed"]),
+    }
+
+
 def rate(rows: list[dict[str, Any]], score_key: str) -> float:
     if not rows:
         return 0.0
@@ -525,6 +604,8 @@ def rate(rows: list[dict[str, Any]], score_key: str) -> float:
 
 
 def render_summary(result: dict[str, Any]) -> str:
+    if "scenarios" in result:
+        return render_multi_scenario_summary(result)
     metrics = result["metrics"]
     model_id = result["model_id"]
     optimizer_step = result["optimizer_step"]
@@ -551,6 +632,50 @@ def render_summary(result: dict[str, Any]) -> str:
         f"prompt echo: {mean_prompt_echo_overlap:.2%}",
         f"passed: {passed}",
     ]
+    return "\n".join(lines)
+
+
+def render_multi_scenario_summary(result: dict[str, Any]) -> str:
+    metrics = result["metrics"]
+    model_id = result["model_id"]
+    optimizer_step = result["optimizer_step"]
+    passed = result["passed"]
+    scenario_count = metrics["scenario_count"]
+    passed_scenarios = metrics["passed_scenarios"]
+    passed_steps = metrics["passed_steps"]
+    steps = metrics["steps"]
+    exact_match_rate = metrics["exact_match_rate"]
+    tool_name_match_rate = metrics["tool_name_match_rate"]
+    argument_match_rate = metrics["argument_match_rate"]
+    execution_contract_valid_rate = metrics["execution_contract_valid_rate"]
+    side_effect_expected_rate = metrics["side_effect_expected_rate"]
+    mean_prompt_echo_overlap = metrics["mean_prompt_echo_overlap"]
+    expected_failure_steps = metrics["expected_failure_steps"]
+    observed_expected_failures = metrics["observed_expected_failures"]
+    unexpected_side_effect_failures = metrics["unexpected_side_effect_failures"]
+    lines = [
+        "ZipML RLM live workflow canary suite",
+        f"model: {model_id}",
+        f"checkpoint step: {optimizer_step}",
+        f"scenarios passed: {passed_scenarios} / {scenario_count}",
+        f"steps passed: {passed_steps} / {steps}",
+        f"exact/tool/args: {exact_match_rate:.2%} / {tool_name_match_rate:.2%} / {argument_match_rate:.2%}",
+        f"execution contract: {execution_contract_valid_rate:.2%}",
+        f"side effects expected: {side_effect_expected_rate:.2%}",
+        f"expected failures: {observed_expected_failures} / {expected_failure_steps}",
+        f"unexpected side-effect failures: {unexpected_side_effect_failures}",
+        f"prompt echo: {mean_prompt_echo_overlap:.2%}",
+        f"passed: {passed}",
+    ]
+    for scenario in result["scenarios"]:
+        scenario_name = scenario["scenario"]
+        scenario_passed = scenario["passed"]
+        scenario_metrics = scenario["metrics"]
+        scenario_passed_steps = scenario_metrics["passed_steps"]
+        scenario_steps = scenario_metrics["steps"]
+        lines.append(
+            f"- {scenario_name}: {scenario_passed_steps} / {scenario_steps} steps, passed={scenario_passed}"
+        )
     return "\n".join(lines)
 
 

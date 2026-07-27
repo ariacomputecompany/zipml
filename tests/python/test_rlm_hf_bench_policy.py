@@ -361,6 +361,59 @@ def test_workflow_canary_patch_conflict_retries_after_injected_fault(tmp_path=No
     assert metrics["passed"] is True
 
 
+def test_workflow_canary_multi_scenario_suite_aggregates_all_paths(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    all_steps = [
+        step
+        for scenario in workflow_canary.canary_scenarios()
+        for step in workflow_canary.canary_steps(scenario)
+    ]
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = next(candidate for candidate in all_steps if candidate.instruction in prompt)
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        result = workflow_canary.run_multi_scenario_canary(
+            {
+                "schema": "zipml.rlm_workflow_canary.v1",
+                "model_id": "model",
+                "model_path": "model",
+                "checkpoint_path": "checkpoint",
+                "optimizer_step": 1020,
+                "download_ms": 0.0,
+                "start_session_ms": 0.0,
+                "scenario": "all",
+            },
+            object(),
+            object(),
+            root / "suite",
+            started_at=0.0,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    metrics = result["metrics"]
+    summary = workflow_canary.render_summary(result)
+
+    assert result["passed"] is True
+    assert metrics["scenario_count"] == 3
+    assert metrics["passed_scenarios"] == 3
+    assert metrics["steps"] == 19
+    assert metrics["passed_steps"] == 19
+    assert metrics["expected_failure_steps"] == 2
+    assert metrics["observed_expected_failures"] == 2
+    assert metrics["unexpected_side_effect_failures"] == 0
+    assert "scenarios passed: 3 / 3" in summary
+    assert "- patch_conflict: 6 / 6 steps, passed=True" in summary
+
+
 def test_workflow_canary_render_summary_uses_metric_keys() -> None:
     result = {
         "model_id": "model",
