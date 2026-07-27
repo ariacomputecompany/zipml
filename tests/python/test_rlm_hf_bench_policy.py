@@ -1372,6 +1372,84 @@ def test_quality_reward_penalizes_partial_workflow_overlap() -> None:
     assert bench.quality_reward(score, execution_reward_coef=0.25) < 0.0
 
 
+def test_best_eval_checkpoint_prefers_accuracy_before_margin() -> None:
+    selected = bench.select_best_eval_checkpoint(
+        [
+            {
+                "event": "eval",
+                "update_index": 8,
+                "optimizer_step": 1316,
+                "metrics": {
+                    "preference_accuracy": 0.42857142857142855,
+                    "mean_margin": -10.517857142857142,
+                    "target_logprob_mean": -102.90625,
+                    "best_bad_logprob_mean": -92.38839285714286,
+                },
+            }
+        ],
+        final_metrics={
+            "preference_accuracy": 0.39285714285714285,
+            "mean_margin": -9.529017857142858,
+            "target_logprob_mean": -102.86964285714286,
+            "best_bad_logprob_mean": -93.340625,
+        },
+        final_checkpoint_path="/tmp/artifacts/checkpoints/hf-rl-ckpt-step-001464/training_state.pt",
+        checkpoint_paths_by_step={
+            1316: "/tmp/artifacts/checkpoints/hf-rl-ckpt-step-001316/training_state.pt",
+        },
+    )
+
+    assert selected is not None
+    assert selected["selection_policy"] == "preference_accuracy_then_mean_margin"
+    assert selected["selected"]["optimizer_step"] == 1316
+    assert selected["selected"]["checkpoint_path"].endswith("step-001316/training_state.pt")
+
+
+def test_best_eval_checkpoint_infers_missing_intermediate_path() -> None:
+    selected = bench.select_best_eval_checkpoint(
+        [
+            {
+                "event": "eval",
+                "update_index": 8,
+                "optimizer_step": 1316,
+                "metrics": {
+                    "preference_accuracy": 0.42857142857142855,
+                    "mean_margin": -10.517857142857142,
+                    "target_logprob_mean": -102.90625,
+                    "best_bad_logprob_mean": -92.38839285714286,
+                },
+            }
+        ],
+        final_metrics={
+            "preference_accuracy": 0.39285714285714285,
+            "mean_margin": -9.529017857142858,
+            "target_logprob_mean": -102.86964285714286,
+            "best_bad_logprob_mean": -93.340625,
+        },
+        final_checkpoint_path=(
+            "/tmp/run/artifacts/checkpoints/"
+            "hf-rl-ckpt-step-001464/training_state.pt"
+        ),
+        checkpoint_paths_by_step={},
+    )
+
+    assert selected is not None
+    assert selected["selected"]["optimizer_step"] == 1316
+    assert selected["selected"]["checkpoint_path"] == (
+        "/tmp/run/artifacts/checkpoints/"
+        "hf-rl-ckpt-step-001316/training_state.pt"
+    )
+
+
+def test_optimizer_step_from_checkpoint_path_parses_padded_step() -> None:
+    assert (
+        bench.optimizer_step_from_checkpoint_path(
+            "/tmp/artifacts/checkpoints/hf-rl-ckpt-step-001316/training_state.pt"
+        )
+        == 1316
+    )
+
+
 def test_workflow_transition_rejects_wrong_tool() -> None:
     expected = tool_response(
         "approval_pause",

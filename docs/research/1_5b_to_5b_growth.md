@@ -382,6 +382,12 @@ execution validity, and workflow transition validity. The later step `1464`
 improved margin further to `-9.5290` but regressed preference accuracy to
 `39.29%`, so it is not promoted.
 
+The harness now records `artifacts.best_eval_checkpoint` for HF RLM runs using
+the policy `preference_accuracy_then_mean_margin`. That keeps candidates such as
+v42 step `1316` discoverable even when the final checkpoint is not the best
+quality checkpoint. This is checkpoint selection only; promotion still depends
+on the broader generation, execution, workflow, and live validation gates.
+
 ## Current Checkpoint
 
 The promoted grown path is still v3 broad-v22 RL20 step `1020` plus

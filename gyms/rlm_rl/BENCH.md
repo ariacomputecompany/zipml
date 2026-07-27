@@ -31,6 +31,33 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF RLM Best Eval Checkpoint Selector
+
+Status: harness cleanup only; no new model run. The HF RLM result artifact now
+records `artifacts.best_eval_checkpoint` so long continuation runs do not hide
+the best held-out candidate behind the final checkpoint.
+
+Code changes:
+
+- Added a best-eval checkpoint selector to `gyms/rlm_rl/hf_bench.py`.
+- Selection policy is `preference_accuracy_then_mean_margin`, matching the v42
+  lesson that a later checkpoint can improve margin while regressing held-out
+  preference accuracy.
+- The selector records all eval candidates, the selected candidate, the selected
+  checkpoint path, and can infer an intermediate checkpoint path from the final
+  checkpoint artifact layout when older progress rows do not carry the explicit
+  path map.
+- Added policy tests for accuracy-before-margin selection, inferred checkpoint
+  paths, and padded step parsing.
+
+Interpretation:
+
+- Future RL runs should read `artifacts.best_eval_checkpoint.selected` before
+  deciding which checkpoint to validate next.
+- Promotion still requires the generation, execution, workflow, and live-suite
+  gates. This selector only chooses the strongest held-out ranking candidate for
+  the next validation pass.
+
 ### 2026-07-27 - HF Qwen 5B v3 v42 Workflow Quality Reward Continuation
 
 Status: workflow-aware quality reward is now aligned with the executable

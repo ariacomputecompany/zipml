@@ -314,6 +314,7 @@ def main() -> int:
     progress: list[dict[str, Any]] = [baseline_event]
     append_progress(progress_path, baseline_event)
     last_checkpoint: dict[str, Any] | None = None
+    checkpoint_paths_by_step: dict[int, str] = {}
     for update_index in range(1, args.updates + 1):
         append_progress(
             progress_path,
@@ -388,6 +389,9 @@ def main() -> int:
                 backend_state_reference=str(update["backend_state_reference"]),
                 timings=timings,
             )
+            checkpoint_paths_by_step[int(update["committed_step"])] = str(
+                last_checkpoint["checkpoint_path"]
+            )
             append_progress(
                 progress_path,
                 {
@@ -438,6 +442,13 @@ def main() -> int:
             generation_eval_tool_samples,
         )
     publication = publish_policy(runtime, session_id, args.updates, timings)
+    latest_checkpoint_path = None if last_checkpoint is None else str(last_checkpoint["checkpoint_path"])
+    best_eval_checkpoint = select_best_eval_checkpoint(
+        progress,
+        final_metrics=summarize_eval(trained),
+        final_checkpoint_path=latest_checkpoint_path,
+        checkpoint_paths_by_step=checkpoint_paths_by_step,
+    )
     result = {
         "schema": "zipml.rlm_hf_rl_bench.v1",
         "model_id": args.model_id,
@@ -549,9 +560,8 @@ def main() -> int:
             "publish_policy": mean(timings["publish_policy_ms"]),
         },
         "artifacts": {
-            "latest_checkpoint_path": (
-                None if last_checkpoint is None else last_checkpoint["checkpoint_path"]
-            ),
+            "latest_checkpoint_path": latest_checkpoint_path,
+            "best_eval_checkpoint": best_eval_checkpoint,
             "publication_id": publication["publication_id"],
         },
     }
@@ -2775,6 +2785,91 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
         "target_logprob_mean": float(evaluation["target_logprob_mean"]),
         "best_bad_logprob_mean": float(evaluation["best_bad_logprob_mean"]),
     }
+
+
+def select_best_eval_checkpoint(
+    progress: list[dict[str, Any]],
+    *,
+    final_metrics: dict[str, float],
+    final_checkpoint_path: str | None,
+    checkpoint_paths_by_step: dict[int, str],
+) -> dict[str, Any] | None:
+    """Select the best checkpoint by held-out preference, then margin.
+
+    Mid-run evals can beat the final step. Keep this selector deliberately tied
+    to held-out ranking metrics; generation/prod gates still decide promotion.
+    """
+    candidates: list[dict[str, Any]] = []
+    for row in progress:
+        if row.get("event") != "eval":
+            continue
+        metrics = row.get("metrics")
+        optimizer_step = row.get("optimizer_step")
+        if not isinstance(metrics, dict) or not isinstance(optimizer_step, int):
+            continue
+        checkpoint_path = checkpoint_paths_by_step.get(
+            optimizer_step
+        ) or infer_checkpoint_path_from_reference(final_checkpoint_path, optimizer_step)
+        candidates.append(
+            {
+                "source": "intermediate_eval",
+                "update_index": row.get("update_index"),
+                "optimizer_step": optimizer_step,
+                "checkpoint_path": checkpoint_path,
+                "metrics": {
+                    "preference_accuracy": float(metrics.get("preference_accuracy") or 0.0),
+                    "mean_margin": float(metrics.get("mean_margin") or 0.0),
+                    "target_logprob_mean": float(metrics.get("target_logprob_mean") or 0.0),
+                    "best_bad_logprob_mean": float(metrics.get("best_bad_logprob_mean") or 0.0),
+                },
+            }
+        )
+    if final_checkpoint_path is not None:
+        candidates.append(
+            {
+                "source": "final_eval",
+                "update_index": None,
+                "optimizer_step": optimizer_step_from_checkpoint_path(final_checkpoint_path),
+                "checkpoint_path": final_checkpoint_path,
+                "metrics": dict(final_metrics),
+            }
+        )
+    if not candidates:
+        return None
+    best = max(
+        candidates,
+        key=lambda candidate: (
+            float(candidate["metrics"].get("preference_accuracy") or 0.0),
+            float(candidate["metrics"].get("mean_margin") or 0.0),
+        ),
+    )
+    return {
+        "selection_policy": "preference_accuracy_then_mean_margin",
+        "selected": best,
+        "candidates": candidates,
+    }
+
+
+def optimizer_step_from_checkpoint_path(path: str) -> int | None:
+    match = re.search(r"step-0*([0-9]+)", path)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def infer_checkpoint_path_from_reference(
+    reference_checkpoint_path: str | None, optimizer_step: int
+) -> str | None:
+    if reference_checkpoint_path is None:
+        return None
+    marker = "/artifacts/checkpoints/"
+    if marker not in reference_checkpoint_path:
+        return None
+    artifact_root = reference_checkpoint_path.split(marker, maxsplit=1)[0]
+    return (
+        f"{artifact_root}{marker}"
+        f"hf-rl-ckpt-step-{optimizer_step:06d}/training_state.pt"
+    )
 
 
 def timed_request(
