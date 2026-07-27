@@ -569,3 +569,18 @@ training target is therefore qualitative free-generation reliability: better
 tool-family choice, exact argument construction, and long action-chain stability
 under creative production prompts while preserving the step-`1020` v40/v41/live
 execution floor.
+
+The v46 free-generation repair pass narrowed that target. A new v46 corpus kept
+the same qualitative categories but replaced the echo-prone final instruction
+tail with a compact `response_tokens:` boundary and separated train/eval prompt
+wrappers. Against step `1316`, the corrected v46 baseline removed the repeated
+instruction-tail collapse (`0 / 56` repeats) and improved preference accuracy to
+`53.57%`, but exact free workflow generation stayed at `23.21%`. Four
+conservative RL updates improved margin only slightly (`-4.5759` to `-4.5268`)
+and did not move exact generation, token-F1, exact arguments, execution, or
+workflow-transition validity. A supervised step-`5` smoke improved loss and JSON
+validity (`25.00%` to `40.00%`) but worsened token-F1 and prompt echo, so it was
+stopped rather than extended blindly. The next modeling lever is a smaller
+supervised curriculum with explicit termination/length discipline and
+per-sample generation diagnostics, followed by guarded v40/v41/live canary
+checks if it actually improves free-generation behavior.

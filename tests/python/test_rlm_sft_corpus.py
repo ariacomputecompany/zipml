@@ -185,6 +185,29 @@ def test_qwen5b_qualitative_preference_eval_samples_are_balanced() -> None:
     assert any("model promotion" in sample["prompt"] for sample in action_samples)
 
 
+def test_qwen5b_qualitative_freegen_repair_eval_samples_target_echo_collapse() -> None:
+    samples = corpus.strict_qwen5b_qualitative_freegen_repair_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 56
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 2 for count in report["tool_counts"].values())
+    assert all("response_tokens:" in sample["prompt"] for sample in samples)
+    assert all("executable workflow trace" in sample["prompt"] for sample in samples)
+    assert all("Final answer must" not in sample["prompt"] for sample in samples)
+    assert all("Do not write" not in sample["prompt"] for sample in samples)
+    assert any("answer_style=snake_case_steps" in sample["prompt"] for sample in action_samples)
+    assert any("answer_style=json_object" in sample["prompt"] for sample in tool_samples)
+    assert any("contract drift" in sample["prompt"] for sample in action_samples)
+    assert any("inference speed" in sample["prompt"] for sample in action_samples)
+    assert any("model promotion" in sample["prompt"] for sample in action_samples)
+
+
 def test_qwen5b_mixed_v40_v43_preference_eval_samples_interleave_gates() -> None:
     samples = corpus.strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

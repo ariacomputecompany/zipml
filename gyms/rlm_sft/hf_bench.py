@@ -239,6 +239,17 @@ def main() -> int:
                 args.export_every_steps,
             ],
         )
+        append_progress(
+            progress_path,
+            {
+                "event": "train_window_begin",
+                "optimizer_step": optimizer_step,
+                "target_optimizer_step": optimizer_step + window_steps,
+                "elapsed_ms": elapsed_ms(started_at),
+                "window_steps": window_steps,
+                "start_sample": next_start_sample,
+            },
+        )
         window = timed_request(
             runtime,
             {
@@ -284,6 +295,14 @@ def main() -> int:
                 },
             )
         if should_snapshot(optimizer_step, args.eval_every_steps, target_optimizer_steps):
+            append_progress(
+                progress_path,
+                {
+                    "event": "eval_begin",
+                    "optimizer_step": optimizer_step,
+                    "elapsed_ms": elapsed_ms(started_at),
+                },
+            )
             snapshot = evaluate(
                 runtime,
                 session_id,
@@ -341,6 +360,14 @@ def main() -> int:
                 },
             )
 
+    append_progress(
+        progress_path,
+        {
+            "event": "final_eval_begin",
+            "optimizer_step": optimizer_step,
+            "elapsed_ms": elapsed_ms(started_at),
+        },
+    )
     trained = evaluate(
         runtime,
         session_id,

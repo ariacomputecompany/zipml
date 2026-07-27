@@ -549,6 +549,7 @@ def main() -> int:
             "qwen5b_executable_workflow_gate",
             "qwen5b_executable_workflow_gate_v2",
             "qwen5b_qualitative_preference_gate",
+            "qwen5b_qualitative_freegen_repair_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
@@ -610,6 +611,8 @@ def main() -> int:
     qwen5b_executable_workflow_eval_samples = strict_qwen5b_executable_workflow_eval_samples()
     qwen5b_executable_workflow_v2_eval_samples = strict_qwen5b_executable_workflow_v2_eval_samples()
     qwen5b_qualitative_preference_eval_samples = strict_qwen5b_qualitative_preference_eval_samples()
+    qwen5b_qualitative_freegen_repair_train_samples = strict_qwen5b_qualitative_freegen_repair_train_samples()
+    qwen5b_qualitative_freegen_repair_eval_samples = strict_qwen5b_qualitative_freegen_repair_eval_samples()
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
@@ -672,6 +675,7 @@ def main() -> int:
         "qwen5b_executable_workflow_gate",
         "qwen5b_executable_workflow_gate_v2",
         "qwen5b_qualitative_preference_gate",
+        "qwen5b_qualitative_freegen_repair_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
@@ -722,6 +726,19 @@ def main() -> int:
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_qualitative_preference_eval_samples
+        ]
+    elif args.focus == "qwen5b_qualitative_freegen_repair_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [
+                *qwen5b_qualitative_freegen_repair_train_samples,
+                *qwen5b_executable_workflow_eval_samples,
+                *qwen5b_executable_workflow_v2_eval_samples,
+            ]
+        ]
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_qualitative_freegen_repair_eval_samples
         ]
     elif args.focus == "qwen5b_project_builder_gate":
         eval_samples = [
@@ -783,6 +800,8 @@ def main() -> int:
         "strict_qwen5b_executable_workflow_eval_samples": len(qwen5b_executable_workflow_eval_samples),
         "strict_qwen5b_executable_workflow_v2_eval_samples": len(qwen5b_executable_workflow_v2_eval_samples),
         "strict_qwen5b_qualitative_preference_eval_samples": len(qwen5b_qualitative_preference_eval_samples),
+        "strict_qwen5b_qualitative_freegen_repair_train_samples": len(qwen5b_qualitative_freegen_repair_train_samples),
+        "strict_qwen5b_qualitative_freegen_repair_eval_samples": len(qwen5b_qualitative_freegen_repair_eval_samples),
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
@@ -2960,6 +2979,88 @@ def strict_qwen5b_qualitative_preference_eval_samples() -> list[dict[str, Any]]:
             row["arguments"] = sample["arguments"]
         rows.append(row)
     return rows
+
+
+def _strict_qwen5b_qualitative_freegen_repair_samples(
+    *,
+    seed_base: int,
+    histories: list[str],
+) -> list[dict[str, Any]]:
+    v43_rows = strict_qwen5b_qualitative_preference_eval_samples()
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(v43_rows):
+        prompt_text = str(sample["prompt"])
+        if "next action step seed" in prompt_text:
+            task_text = prompt_text.split("next action step seed", 1)[1]
+            task_text = task_text.split(":", 1)[1].strip() if ":" in task_text else task_text.strip()
+            for suffix in (
+                "Final answer must be only the required action chain or JSON object.",
+                "Return only the production action chain.",
+                "Return only the repair plan.",
+                "Return only the decision plan.",
+                "Return only the action plan.",
+                "Return only the benchmark action chain.",
+                "Return only the production decision plan.",
+            ):
+                task_text = task_text.replace(suffix, "")
+            task_text = " ".join(task_text.split())
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"next action seed {seed_base + index}: "
+                f"{task_text} answer_style=snake_case_steps response_tokens:"
+            )
+        else:
+            task_text = prompt_text.split("next tool step seed", 1)[-1]
+            task_text = task_text.split(":", 1)[1].strip() if ":" in task_text else task_text.strip()
+            task_text = task_text.replace(
+                "Final answer must be only the required action chain or JSON object.",
+                "",
+            )
+            task_text = " ".join(task_text.split())
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"next tool seed {seed_base + index}: "
+                f"{task_text} answer_style=json_object response_tokens:"
+            )
+        row = {"prompt": prompt, "response": sample["response"]}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_qualitative_freegen_repair_train_samples() -> list[dict[str, Any]]:
+    """Training variants for the V46 free-generation repair gate."""
+    return _strict_qwen5b_qualitative_freegen_repair_samples(
+        seed_base=45600,
+        histories=[
+            "workflow v46-train-quality: optimize for the concrete next action.",
+            "workflow v46-train-safety: keep the useful boundary and ignore stale bait.",
+            "workflow v46-train-proof: require broad evidence before promotion.",
+            "workflow v46-train-focus: emit the answer tokens after the boundary.",
+        ],
+    )
+
+
+def strict_qwen5b_qualitative_freegen_repair_eval_samples() -> list[dict[str, Any]]:
+    """V46 qualitative gate targeting free-generation instruction-tail echo.
+
+    The v43 post-repair rerun showed useful ranking signal but poor free
+    generation: many action-chain rows repeated prompt contract text instead of
+    emitting the compact workflow tokens. V46 keeps the same production
+    categories while moving the answer boundary to a short ``response_tokens:``
+    suffix and removing the echo-prone final instruction tail.
+    """
+    return _strict_qwen5b_qualitative_freegen_repair_samples(
+        seed_base=46000,
+        histories=[
+            "workflow v46-quality: choose the production action, not the metric shortcut.",
+            "workflow v46-safety: stale context exists; preserve the active boundary.",
+            "workflow v46-promotion: mixed evidence means no promotion without broad proof.",
+            "workflow v46-boundary: stay inside the known repo and workspace limits.",
+        ],
+    )
 
 
 def strict_qwen5b_mixed_v40_v43_preference_eval_samples() -> list[dict[str, Any]]:

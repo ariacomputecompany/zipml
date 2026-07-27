@@ -35,6 +35,60 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v46 Qualitative Free-Generation Repair
+
+Status: targeted corpus and diagnostics added; no promotion. The post-v44 v43
+rerun showed that the old qualitative prompt shape produced repeated
+instruction-tail text on many action-chain rows. V46 keeps the same qualitative
+categories but uses a shorter `response_tokens:` answer boundary, separate
+train/eval prompt wrappers, and v40/v41 preservation rows in the train split.
+
+Code/data changes:
+
+- Added `qwen5b_qualitative_freegen_repair_gate` to `gyms/rlm_sft/corpus.py`.
+- Materialized `gyms/rlm_sft/corpus-out-qwen5b-qualitative-freegen-repair-v46`.
+- Added corpus tests proving the v46 gate has `56` eval rows, `36` action rows,
+  `20` balanced canonical tool rows, `0` prompt overlap between train and eval,
+  the workflow marker required by the scorer, and no echo-prone final answer
+  tail.
+- Added SFT progress events around long training/eval windows in
+  `gyms/rlm_sft/hf_bench.py` so future runs expose whether time is spent in
+  training or generation.
+
+V46 RL repair run:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v46-freegen-repair-rl-002`.
+- Started from quality-candidate step `1316` and ran `4` conservative RL
+  updates with lower LR, stronger SFT anchor, and stronger negative pressure.
+- Baseline prompt-tail repeats fell to `0 / 56`, and mean prompt echo improved
+  versus the v43 rerun (`17.20%` to `11.43%`). This proves the prompt-boundary
+  repair removed the instruction-tail collapse.
+- Preference accuracy held at `53.57%`; mean margin moved only from `-4.5759`
+  to `-4.5268`.
+- Free generation did not move: exact match stayed `23.21%`, token-F1 stayed
+  `29.54%`, exact args stayed `65.00%`, tool schema/name/execution stayed
+  `90.00%`, and workflow transition stayed `23.21%`.
+
+V46 SFT smoke:
+
+- Work dir: `gyms/rlm_sft/run-hf-qwen5b-grown-v3-v46-freegen-repair-sft020-001`.
+- Started from step `1316`; stopped after the step-`5` checkpoint because the
+  direction was not yet good enough to justify a long opaque run.
+- Baseline SFT eval: loss `4.1427`, token accuracy `37.61%`, exact generation
+  `0.00%`, token-F1 `8.37%`, JSON valid `25.00%`, prompt echo `7.83%`.
+- Step `5`: loss improved to `4.1248`, token accuracy to `37.86%`, and JSON
+  validity to `40.00%`, but token-F1 fell to `7.57%` and prompt echo rose to
+  `10.82%`.
+
+Interpretation:
+
+- V46 cleaned the prompt artifact, but short RL did not improve exact
+  qualitative action-chain generation.
+- The next pass should be a smaller supervised curriculum with explicit
+  termination/length discipline and per-sample generation diagnostics before a
+  longer SFT or RL continuation. The promoted production checkpoint remains
+  step `1020`; step `1316` remains a quality candidate only.
+
 ### 2026-07-27 - Post-v44 Broad Regression + Live Canary Rerun
 
 Status: promoted execution checkpoint remains green; no new checkpoint is
