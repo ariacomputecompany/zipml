@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "name": "rlm-workflow-canary-suite-artifact",
+  "steps": [
+    {
+      "type": "trace_event",
+      "name": "rlm-workflow-canary-suite-start"
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "python3 -m py_compile gyms/rlm_rl/workflow_canary.py tests/python/test_rlm_hf_bench_policy.py >/dev/null 2>/dev/null"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v32-live-canary-suite-001/results/latest.json --format json >/tmp/zipml-rlm-workflow-canary-suite-verify.json"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    },
+    {
+      "type": "proc_when",
+      "cmd": "bash",
+      "args": [
+        "-lc",
+        "python3 -c \"import json; from pathlib import Path; payload = json.loads(Path(\\\"/tmp/zipml-rlm-workflow-canary-suite-verify.json\\\").read_text()); assert payload[\\\"ok\\\"] is True; assert payload[\\\"scenario_count\\\"] == 3; assert payload[\\\"steps\\\"] == 19; assert payload[\\\"passed_steps\\\"] == 19; assert payload[\\\"observed_expected_failures\\\"] == 2; assert payload[\\\"unexpected_side_effect_failures\\\"] == 0\""
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "times": 1
+    }
+  ]
+}

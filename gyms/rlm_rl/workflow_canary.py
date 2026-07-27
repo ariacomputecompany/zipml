@@ -27,6 +27,11 @@ class CanaryStep:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run a live RLM workflow canary")
     parser.add_argument(
+        "--verify-result",
+        type=Path,
+        help="Verify an existing workflow-canary JSON artifact without loading a model.",
+    )
+    parser.add_argument(
         "--model-id",
         default="gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized",
     )
@@ -63,6 +68,15 @@ def main() -> int:
     )
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
+
+    if args.verify_result is not None:
+        result = json.loads(args.verify_result.read_text(encoding="utf-8"))
+        verification = verify_canary_result(result)
+        if args.format == "json":
+            print(json.dumps(verification, indent=2, sort_keys=True))
+        else:
+            print(render_verification_summary(verification))
+        return 0 if verification["ok"] else 1
 
     started_at = time.perf_counter()
     work_dir = args.work_dir.resolve()
@@ -601,6 +615,104 @@ def rate(rows: list[dict[str, Any]], score_key: str) -> float:
     if not rows:
         return 0.0
     return sum(1 for row in rows if row["score"].get(score_key)) / len(rows)
+
+
+def verify_canary_result(result: dict[str, Any]) -> dict[str, Any]:
+    failures: list[str] = []
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            failures.append(message)
+
+    def metric_number(metrics: dict[str, Any], key: str, default: float = 0.0) -> float:
+        value = metrics.get(key, default)
+        return float(value) if isinstance(value, (int, float)) else default
+
+    metrics = result.get("metrics")
+    require(isinstance(metrics, dict), "missing_metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    require(result.get("schema") == "zipml.rlm_workflow_canary.v1", "unexpected_schema")
+    require(result.get("passed") is True, "result_not_passed")
+
+    scenarios = result.get("scenarios")
+    if isinstance(scenarios, list):
+        expected_names = list(canary_scenarios())
+        expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6}
+        observed_names = [str(item.get("scenario")) for item in scenarios if isinstance(item, dict)]
+        require(observed_names == expected_names, f"scenario_order:{observed_names}")
+        require(int(metric_number(metrics, "scenario_count")) == len(expected_names), "scenario_count")
+        require(int(metric_number(metrics, "passed_scenarios")) == len(expected_names), "passed_scenarios")
+        require(int(metric_number(metrics, "steps")) == sum(expected_steps.values()), "suite_steps")
+        require(int(metric_number(metrics, "passed_steps")) == sum(expected_steps.values()), "suite_passed_steps")
+        require(int(metric_number(metrics, "expected_failure_steps")) == 2, "expected_failure_steps")
+        require(int(metric_number(metrics, "observed_expected_failures")) == 2, "observed_expected_failures")
+        require(int(metric_number(metrics, "unexpected_side_effect_failures")) == 0, "unexpected_side_effect_failures")
+        for scenario in scenarios:
+            if not isinstance(scenario, dict):
+                failures.append("scenario_not_object")
+                continue
+            name = str(scenario.get("scenario"))
+            scenario_metrics = scenario.get("metrics")
+            if not isinstance(scenario_metrics, dict):
+                failures.append(f"{name}:missing_metrics")
+                continue
+            require(scenario.get("passed") is True, f"{name}:not_passed")
+            require(
+                int(metric_number(scenario_metrics, "steps")) == expected_steps.get(name, -1),
+                f"{name}:steps",
+            )
+            require(
+                int(metric_number(scenario_metrics, "passed_steps")) == expected_steps.get(name, -1),
+                f"{name}:passed_steps",
+            )
+    else:
+        steps = int(metric_number(metrics, "steps"))
+        require(result.get("scenario") in canary_scenarios(), "unknown_scenario")
+        require(steps > 0, "empty_single_scenario")
+        require(int(metric_number(metrics, "passed_steps")) == steps, "single_scenario_passed_steps")
+        require(int(metric_number(metrics, "unexpected_side_effect_failures")) == 0, "single_unexpected_side_effect_failures")
+
+    for key in (
+        "exact_match_rate",
+        "tool_name_match_rate",
+        "argument_match_rate",
+        "execution_contract_valid_rate",
+        "side_effect_expected_rate",
+    ):
+        require(metric_number(metrics, key) >= 1.0, key)
+
+    return {
+        "schema": "zipml.rlm_workflow_canary_verification.v1",
+        "ok": not failures,
+        "failures": failures,
+        "scenario_count": int(metric_number(metrics, "scenario_count", 1.0)),
+        "steps": int(metric_number(metrics, "steps")),
+        "passed_steps": int(metric_number(metrics, "passed_steps")),
+        "expected_failure_steps": int(metric_number(metrics, "expected_failure_steps")),
+        "observed_expected_failures": int(metric_number(metrics, "observed_expected_failures")),
+        "unexpected_side_effect_failures": int(metric_number(metrics, "unexpected_side_effect_failures")),
+    }
+
+
+def render_verification_summary(verification: dict[str, Any]) -> str:
+    ok = verification["ok"]
+    scenario_count = verification["scenario_count"]
+    passed_steps = verification["passed_steps"]
+    steps = verification["steps"]
+    observed_expected_failures = verification["observed_expected_failures"]
+    expected_failure_steps = verification["expected_failure_steps"]
+    unexpected_side_effect_failures = verification["unexpected_side_effect_failures"]
+    lines = [
+        "ZipML RLM workflow canary artifact verification",
+        f"ok: {ok}",
+        f"scenarios: {scenario_count}",
+        f"steps passed: {passed_steps} / {steps}",
+        f"expected failures: {observed_expected_failures} / {expected_failure_steps}",
+        f"unexpected side-effect failures: {unexpected_side_effect_failures}",
+    ]
+    if verification["failures"]:
+        lines.append("failures: " + ", ".join(str(item) for item in verification["failures"]))
+    return "\n".join(lines)
 
 
 def render_summary(result: dict[str, Any]) -> str:

@@ -31,6 +31,57 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v33 Canary Suite Automation Lane
+
+Status: promotion automation lane added. This pass did not change the promoted
+checkpoint or rerun the live model; it makes the v32 live-suite proof cheap to
+verify, replay, and require during release review.
+
+Added production wiring:
+
+- `scripts/run-rlm-workflow-canary-suite.sh` wraps the current promoted grown-5B
+  model, broad-v22 RL20 step `1020` checkpoint, ROCm/bf16 defaults, and
+  `--scenario all` suite command.
+- `workflow_canary.py --verify-result <latest.json>` validates a saved canary
+  artifact without loading the model.
+- `tests/rlm_workflow_canary_suite.det.fozzy.json` compiles the canary/test
+  surface, verifies the preserved v32 artifact, and checks the machine-readable
+  verifier summary under deterministic Fozzy execution.
+
+Automation gate currently requires:
+
+| Metric | Required value |
+| --- | ---: |
+| Scenarios | `3` |
+| Scenario order | `basic`, `recovery`, `patch_conflict` |
+| Steps passed | `19 / 19` |
+| Exact/tool/args | `100% / 100% / 100%` |
+| Execution-contract valid | `100%` |
+| Side-effect expected rate | `100%` |
+| Expected failures | `2` |
+| Observed expected failures | `2` |
+| Unexpected side-effect failures | `0` |
+
+Interpretation:
+
+- v32 remains the live behavioral proof; v33 turns that proof into an
+  automation-ready promotion lane.
+- Release review can now fail fast on missing recovery signal, scenario drift,
+  partial step pass, contract regression, or unexpected side-effect failure
+  before spending another full live canary run.
+- The next useful model-improvement pass should target a broader live-workflow
+  suite or fresh RL pressure only after this lane stays green.
+
+Commands:
+
+```bash
+scripts/run-rlm-workflow-canary-suite.sh
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v32-live-canary-suite-001/results/latest.json \
+  --format text
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v32 Live Canary Suite
 
 Status: multi-scenario live canary suite passes. This packages the three live

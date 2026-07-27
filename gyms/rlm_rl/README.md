@@ -105,6 +105,27 @@ once, runs `basic`, `recovery`, and `patch_conflict` in isolated sandboxes, and
 emits one aggregate JSON artifact that must pass every scenario, step, contract,
 and side-effect expectation.
 
+The repo-owned promotion wrapper keeps the current grown-5B model, checkpoint,
+ROCm precision, and reference mode in one operator command:
+
+```bash
+scripts/run-rlm-workflow-canary-suite.sh
+```
+
+Override `ZIPML_RLM_CANARY_WORK_DIR`, `ZIPML_RLM_CANARY_PRECISION`,
+`ZIPML_RLM_CANARY_DEVICE_KIND`, or `ZIPML_RLM_CANARY_FORMAT` when cutting a new
+numbered run. Release reviewers can verify a preserved suite artifact without
+loading the model:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v32-live-canary-suite-001/results/latest.json \
+  --format text
+```
+
+That artifact verifier is also covered by
+`tests/rlm_workflow_canary_suite.det.fozzy.json` for deterministic replay.
+
 Quality-shaped HF RL campaign:
 
 ```bash

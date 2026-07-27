@@ -979,3 +979,73 @@ def test_workflow_transition_rejects_wrong_tool() -> None:
     assert score["workflow_transition_expected"] is True
     assert score["workflow_transition_valid"] is False
     assert "wrong_workflow_tool" in score["workflow_transition_reasons"]
+
+
+def workflow_canary_suite_artifact() -> dict[str, object]:
+    expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6}
+    scenarios = []
+    for name, steps in expected_steps.items():
+        scenarios.append(
+            {
+                "scenario": name,
+                "passed": True,
+                "metrics": {
+                    "steps": steps,
+                    "passed_steps": steps,
+                    "exact_match_rate": 1.0,
+                    "tool_name_match_rate": 1.0,
+                    "argument_match_rate": 1.0,
+                    "execution_contract_valid_rate": 1.0,
+                    "side_effect_expected_rate": 1.0,
+                    "expected_failure_steps": 1 if name in {"recovery", "patch_conflict"} else 0,
+                    "observed_expected_failures": 1 if name in {"recovery", "patch_conflict"} else 0,
+                    "unexpected_side_effect_failures": 0,
+                    "passed": True,
+                },
+                "steps": [],
+            }
+        )
+    return {
+        "schema": "zipml.rlm_workflow_canary.v1",
+        "scenario": "all",
+        "scenario_count": 3,
+        "passed": True,
+        "metrics": {
+            "scenario_count": 3,
+            "passed_scenarios": 3,
+            "steps": 19,
+            "passed_steps": 19,
+            "exact_match_rate": 1.0,
+            "tool_name_match_rate": 1.0,
+            "argument_match_rate": 1.0,
+            "execution_contract_valid_rate": 1.0,
+            "side_effect_expected_rate": 1.0,
+            "expected_failure_steps": 2,
+            "observed_expected_failures": 2,
+            "unexpected_side_effect_failures": 0,
+            "passed": True,
+        },
+        "scenarios": scenarios,
+    }
+
+
+def test_workflow_canary_result_verifier_accepts_promoted_suite_shape() -> None:
+    verification = workflow_canary.verify_canary_result(workflow_canary_suite_artifact())
+
+    assert verification["ok"] is True
+    assert verification["scenario_count"] == 3
+    assert verification["steps"] == 19
+    assert verification["observed_expected_failures"] == 2
+    assert verification["failures"] == []
+
+
+def test_workflow_canary_result_verifier_rejects_missing_recovery_signal() -> None:
+    artifact = workflow_canary_suite_artifact()
+    metrics = artifact["metrics"]
+    assert isinstance(metrics, dict)
+    metrics["observed_expected_failures"] = 1
+
+    verification = workflow_canary.verify_canary_result(artifact)
+
+    assert verification["ok"] is False
+    assert "observed_expected_failures" in verification["failures"]
