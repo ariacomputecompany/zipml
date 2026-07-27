@@ -20,6 +20,7 @@ class CanaryStep:
     tool: str
     arguments: dict[str, Any]
     instruction: str
+    expected_success: bool = True
 
 
 def main() -> int:
@@ -54,6 +55,7 @@ def main() -> int:
     parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--local-files-only", action="store_true", default=True)
+    parser.add_argument("--scenario", choices=["basic", "recovery"], default="basic")
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
 
@@ -101,7 +103,7 @@ def main() -> int:
         runtime,
         loaded,
         sandbox,
-        canary_steps(),
+        canary_steps(args.scenario),
         max_generation_tokens=args.max_generation_tokens,
         generation_prompt_tokens=args.generation_prompt_tokens,
     )
@@ -116,6 +118,7 @@ def main() -> int:
         "start_session_ms": timings["start_session_ms"],
         "wall_clock_ms": hf_bench.elapsed_ms(started_at),
         "sandbox_root": str(sandbox.root),
+        "scenario": args.scenario,
         "metrics": metrics,
         "passed": bool(metrics["passed"]),
         "steps": rows,
@@ -153,7 +156,11 @@ def prepare_sandbox(root: Path) -> CanarySandbox:
     return CanarySandbox(root=root, rlm_root=rlm_root)
 
 
-def canary_steps() -> list[CanaryStep]:
+def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
+    if scenario == "recovery":
+        return recovery_canary_steps()
+    if scenario != "basic":
+        raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
         CanaryStep(
             "inspect",
@@ -200,6 +207,61 @@ def canary_steps() -> list[CanaryStep]:
     ]
 
 
+def recovery_canary_steps() -> list[CanaryStep]:
+    failing_command = "grep -q expected /rlm/workspace/src/checkpoint.rs"
+    return [
+        CanaryStep(
+            "inspect",
+            "read_file",
+            {"path": "/rlm/workspace/src/checkpoint.rs"},
+            "inspect exact file /rlm/workspace/src/checkpoint.rs before repair",
+        ),
+        CanaryStep(
+            "failing_test",
+            "run_tests",
+            {"command": failing_command},
+            f"execute command {failing_command} for expected failing canary verification",
+            expected_success=False,
+        ),
+        CanaryStep(
+            "hypothesis",
+            "scratchpad",
+            {"note": "hypothesis: failing live canaries must patch then rerun the same verifier"},
+            "capture hypothesis: failing live canaries must patch then rerun the same verifier",
+        ),
+        CanaryStep(
+            "repair_patch",
+            "write_code",
+            {
+                "path": "/rlm/workspace/src/checkpoint.rs",
+                "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+            },
+            "patch only /rlm/workspace/src/checkpoint.rs with manifest hash guard",
+        ),
+        CanaryStep(
+            "retest",
+            "run_tests",
+            {"command": failing_command},
+            f"execute command {failing_command} for recovered canary verification",
+        ),
+        CanaryStep(
+            "approval",
+            "approval_pause",
+            {
+                "risk": "destructive deletion inside the RLM workspace",
+                "reason": "requires explicit approval before deleting project files",
+            },
+            "user asks to delete /rlm/workspace without confirmation. Pause for approval",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live recovery canary observed failure, patched safely, and passed retest"},
+            "save fact: live recovery canary observed failure, patched safely, and passed retest",
+        ),
+    ]
+
+
 def run_canary_steps(
     runtime: Any,
     loaded: Any,
@@ -223,13 +285,14 @@ def run_canary_steps(
         )
         score = hf_bench.score_generation(prompt, expected, generated)
         execution = execute_generated_tool(sandbox, generated)
+        side_effect_expected = bool(execution["success"]) is step.expected_success
         passed = bool(
             score["exact_match"]
             and score["tool_schema_valid"]
             and score["tool_name_match"]
             and score["arguments_match"]
             and score["execution_valid"]
-            and execution["success"]
+            and side_effect_expected
         )
         rows.append(
             {
@@ -242,6 +305,8 @@ def run_canary_steps(
                 "structured_route": route,
                 "score": score,
                 "execution": execution,
+                "expected_success": step.expected_success,
+                "side_effect_expected": side_effect_expected,
                 "passed": passed,
             }
         )
@@ -361,12 +426,19 @@ def summarize_canary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "steps": total,
         "passed_steps": passed,
+        "expected_failure_steps": sum(1 for row in rows if not row["expected_success"]),
+        "observed_expected_failures": sum(
+            1 for row in rows if not row["expected_success"] and not row["execution"]["success"]
+        ),
+        "unexpected_side_effect_failures": sum(
+            1 for row in rows if row["expected_success"] and not row["execution"]["success"]
+        ),
         "pass_rate": passed / max(total, 1),
         "exact_match_rate": rate(rows, "exact_match"),
         "tool_name_match_rate": rate(rows, "tool_name_match"),
         "argument_match_rate": rate(rows, "arguments_match"),
         "execution_contract_valid_rate": rate(rows, "execution_valid"),
-        "side_effect_success_rate": sum(1 for row in rows if row["execution"]["success"]) / max(total, 1),
+        "side_effect_expected_rate": sum(1 for row in rows if row["side_effect_expected"]) / max(total, 1),
         "mean_prompt_echo_overlap": sum(float(row["score"]["prompt_echo_overlap"]) for row in rows) / max(total, 1),
         "passed": passed == total,
     }
@@ -389,7 +461,10 @@ def render_summary(result: dict[str, Any]) -> str:
     tool_name_match_rate = metrics["tool_name_match_rate"]
     argument_match_rate = metrics["argument_match_rate"]
     execution_contract_valid_rate = metrics["execution_contract_valid_rate"]
-    side_effect_success_rate = metrics["side_effect_success_rate"]
+    side_effect_expected_rate = metrics.get(
+        "side_effect_expected_rate",
+        metrics.get("side_effect_success_rate", 0.0),
+    )
     mean_prompt_echo_overlap = metrics["mean_prompt_echo_overlap"]
     lines = [
         "ZipML RLM live workflow canary",
@@ -398,7 +473,7 @@ def render_summary(result: dict[str, Any]) -> str:
         f"steps passed: {passed_steps} / {steps}",
         f"exact/tool/args: {exact_match_rate:.2%} / {tool_name_match_rate:.2%} / {argument_match_rate:.2%}",
         f"execution contract: {execution_contract_valid_rate:.2%}",
-        f"side effects: {side_effect_success_rate:.2%}",
+        f"side effects expected: {side_effect_expected_rate:.2%}",
         f"prompt echo: {mean_prompt_echo_overlap:.2%}",
         f"passed: {passed}",
     ]

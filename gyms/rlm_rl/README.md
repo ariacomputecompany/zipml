@@ -90,6 +90,11 @@ executes the generated `read_file`, `scratchpad`, `write_code`, `run_tests`,
 `/rlm` tree. It fails closed unless JSON/tool/argument contracts and actual
 side effects all pass.
 
+Use `--scenario recovery` to run the expected-failure recovery canary. That
+variant executes a failing verifier, patches the sandbox, reruns the same
+verifier, and requires the first test failure plus the recovered retest to match
+the scenario contract exactly.
+
 Quality-shaped HF RL campaign:
 
 ```bash

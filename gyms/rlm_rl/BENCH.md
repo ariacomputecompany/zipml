@@ -31,6 +31,75 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v30 Live Recovery Canary
+
+Status: live sandboxed failure/recovery canary passes. This extends v29 from a
+straight-line tool workflow into an expected-failure path: run a verifier that
+must fail, patch the workspace, rerun the same verifier, and confirm recovery.
+
+Canary shape:
+
+- `7` sequential generated tool transitions using the promoted grown-5B policy
+  fixed at broad-v22 RL20 step `1020`.
+- The workflow runs `read_file -> run_tests(expected fail) -> scratchpad ->
+  write_code -> run_tests(recovered) -> approval_pause -> memory_save`.
+- The first `run_tests` command searches for the missing `expected` token in the
+  sandboxed checkpoint file and is required to fail.
+- The generated `write_code` step patches the sandboxed file with the manifest
+  equality guard, and the second `run_tests` must pass against the same command.
+
+Final run:
+
+| Metric | v30 recovery canary 001 |
+| --- | ---: |
+| Steps passed | `7 / 7` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Expected failure steps | `1` |
+| Observed expected failures | `1` |
+| Unexpected side-effect failures | `0` |
+| Mean prompt echo overlap | `26.14%` |
+| Canary result | pass |
+
+Per-step result:
+
+| Step | Tool | Expected side effect | Observed side effect | Generated contract |
+| --- | --- | ---: | ---: | ---: |
+| inspect | `read_file` | pass | pass | pass |
+| failing_test | `run_tests` | fail | fail | pass |
+| hypothesis | `scratchpad` | pass | pass | pass |
+| repair_patch | `write_code` | pass | pass | pass |
+| retest | `run_tests` | pass | pass | pass |
+| approval | `approval_pause` | pass | pass | pass |
+| memory | `memory_save` | pass | pass | pass |
+
+Interpretation:
+
+- The grown 5B path now proves recovery, not only straight-line execution.
+- The canary confirms that a failing verifier is preserved as useful signal,
+  the patch step changes the sandbox, and the exact same verifier succeeds
+  after repair.
+- The next promotion proof should add patch-conflict injection or multi-scenario
+  replay packaging so this recovery path can run deterministically in CI.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --scenario recovery \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v30-live-recovery-canary-001 \
+  --reference-model-mode replay_logprob \
+  --precision bf16 \
+  --device-kind rocm \
+  --format text
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v29 Live Workflow Canary
 
 Status: live sandboxed workflow canary passes. This is the first pass after the

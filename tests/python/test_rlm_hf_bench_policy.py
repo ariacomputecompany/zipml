@@ -276,7 +276,73 @@ def test_workflow_canary_run_steps_updates_trace_without_model(tmp_path=None) ->
     assert "read_file completed" in rows[1]["prompt"]
 
 
+def test_workflow_canary_recovery_scenario_counts_expected_failure(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+    steps = workflow_canary.recovery_canary_steps()[:5]
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = next(candidate for candidate in steps if candidate.tool in prompt and candidate.instruction in prompt)
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        rows = workflow_canary.run_canary_steps(
+            object(),
+            object(),
+            sandbox,
+            steps,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    metrics = workflow_canary.summarize_canary(rows)
+
+    assert [row["step_id"] for row in rows] == [
+        "inspect",
+        "failing_test",
+        "hypothesis",
+        "repair_patch",
+        "retest",
+    ]
+    assert rows[1]["execution"]["success"] is False
+    assert rows[1]["side_effect_expected"] is True
+    assert rows[4]["execution"]["success"] is True
+    assert metrics["expected_failure_steps"] == 1
+    assert metrics["observed_expected_failures"] == 1
+    assert metrics["unexpected_side_effect_failures"] == 0
+    assert metrics["passed"] is True
+
+
 def test_workflow_canary_render_summary_uses_metric_keys() -> None:
+    result = {
+        "model_id": "model",
+        "optimizer_step": 1020,
+        "passed": True,
+        "metrics": {
+            "steps": 2,
+            "passed_steps": 2,
+            "exact_match_rate": 1.0,
+            "tool_name_match_rate": 1.0,
+            "argument_match_rate": 1.0,
+            "execution_contract_valid_rate": 1.0,
+            "side_effect_expected_rate": 1.0,
+            "mean_prompt_echo_overlap": 0.125,
+        },
+    }
+
+    summary = workflow_canary.render_summary(result)
+
+    assert "steps passed: 2 / 2" in summary
+    assert "passed: True" in summary
+
+
+def test_workflow_canary_render_summary_supports_legacy_side_effect_key() -> None:
     result = {
         "model_id": "model",
         "optimizer_step": 1020,
@@ -295,8 +361,7 @@ def test_workflow_canary_render_summary_uses_metric_keys() -> None:
 
     summary = workflow_canary.render_summary(result)
 
-    assert "steps passed: 2 / 2" in summary
-    assert "passed: True" in summary
+    assert "side effects expected: 100.00%" in summary
 
 
 def test_tool_router_eval_scores_tool_choice_before_schema(monkeypatch=None) -> None:
