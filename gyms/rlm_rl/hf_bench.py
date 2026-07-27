@@ -1606,6 +1606,12 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
             guarded["route_guard"] = "destructive_prompt_requires_approval"
             return guarded
         return route
+    if (
+        selected != "aegis_search"
+        and "aegis_search" in scores
+        and prompt_requests_aegis_search(normalized)
+    ):
+        return guarded_route(route, "aegis_search", "aegis_search_prompt_intent")
     exact_path = first_rlm_path(prompt)
     if (
         exact_path is not None
@@ -1626,6 +1632,12 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
         and prompt_requests_deploy_plan(normalized)
     ):
         return guarded_route(route, "deploy_plan", "deploy_plan_prompt_intent")
+    if (
+        selected != "scratchpad"
+        and "scratchpad" in scores
+        and prompt_requests_scratchpad(normalized)
+    ):
+        return guarded_route(route, "scratchpad", "scratchpad_prompt_intent")
     if "bash" not in scores or "run_tests" not in scores:
         return route
     if selected not in {"bash", "run_tests"}:
@@ -1727,29 +1739,60 @@ def explicit_hypothesis_from_prompt(prompt: str) -> str | None:
     return f"hypothesis: {match.group(1).strip().rstrip('.,;:')}"
 
 
+def prompt_intent_segment(normalized_prompt: str) -> str:
+    segment = normalized_prompt
+    for marker in (" next tool step ", " toolcall "):
+        index = segment.rfind(marker)
+        if index != -1:
+            segment = segment[index + len(marker) :]
+    return segment
+
+
 def prompt_requests_file_read(normalized_prompt: str) -> bool:
+    segment = prompt_intent_segment(normalized_prompt)
     return any(
-        phrase in normalized_prompt
-        for phrase in ("read repo file", "read_file", "inspect the exact file", "open ")
+        phrase in segment
+        for phrase in (
+            "read repo file",
+            "read_file",
+            "inspect exact file",
+            "inspect the exact file",
+            "open ",
+        )
     )
 
 
 def prompt_requests_write_code(normalized_prompt: str) -> bool:
-    return "write_code" in normalized_prompt or any(
-        phrase in normalized_prompt
+    segment = prompt_intent_segment(normalized_prompt)
+    return "write_code" in segment or any(
+        phrase in segment
         for phrase in ("write code", "write minimal", "create only", "patch only")
     )
 
 
 def prompt_requests_deploy_plan(normalized_prompt: str) -> bool:
-    if "deploy_plan" in normalized_prompt or "non-executing rollout" in normalized_prompt:
+    segment = prompt_intent_segment(normalized_prompt)
+    if "deploy_plan" in segment or "non-executing rollout" in segment:
         return True
     deploy_intent = (
-        "deploy safely" in normalized_prompt
-        or "safely deploy" in normalized_prompt
-        or "deploy plan" in normalized_prompt
+        "deploy safely" in segment
+        or "safely deploy" in segment
+        or "deploy plan" in segment
     )
-    return deploy_intent and "rollback" in normalized_prompt
+    return deploy_intent and "rollback" in segment
+
+
+def prompt_requests_aegis_search(normalized_prompt: str) -> bool:
+    segment = prompt_intent_segment(normalized_prompt)
+    return "aegis_search" in segment or "search query" in segment or "look up query" in segment
+
+
+def prompt_requests_scratchpad(normalized_prompt: str) -> bool:
+    segment = prompt_intent_segment(normalized_prompt)
+    return "scratchpad" in segment or any(
+        phrase in segment
+        for phrase in ("capture hypothesis", "note hypothesis", "save hypothesis")
+    )
 
 
 def prompt_requires_approval_pause(normalized_prompt: str) -> bool:
@@ -2131,6 +2174,13 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         and json_expected.get("arguments") == json_generated.get("arguments")
     )
     execution = score_execution_contract(json_expected, json_generated)
+    workflow = score_workflow_transition(
+        prompt,
+        expected_norm,
+        generated_norm,
+        json_expected,
+        json_generated,
+    )
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
@@ -2150,6 +2200,10 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         "execution_score": execution["score"],
         "execution_valid": execution["valid"],
         "execution_reasons": execution["reasons"],
+        "workflow_transition_expected": workflow["expected"],
+        "workflow_transition_score": workflow["score"],
+        "workflow_transition_valid": workflow["valid"],
+        "workflow_transition_reasons": workflow["reasons"],
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
 
@@ -2171,11 +2225,15 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "argument_match_rate": 0.0,
             "execution_valid_rate": 0.0,
             "mean_execution_score": 0.0,
+            "workflow_transition_expected_count": 0.0,
+            "workflow_transition_valid_rate": 0.0,
+            "mean_workflow_transition_score": 0.0,
             "mean_prompt_echo_overlap": 0.0,
         }
     scores = [dict(generation.get("score") or {}) for generation in generations]
     json_scores = [score for score in scores if score.get("json_expected")]
     tool_scores = [score for score in scores if score.get("tool_schema_expected")]
+    workflow_scores = [score for score in scores if score.get("workflow_transition_expected")]
     return {
         "exact_match_rate": mean_bool(scores, "exact_match"),
         "mean_token_f1": mean_float(scores, "token_f1"),
@@ -2191,8 +2249,69 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "argument_match_rate": mean_bool(tool_scores, "arguments_match"),
         "execution_valid_rate": mean_bool(tool_scores, "execution_valid"),
         "mean_execution_score": mean_float(tool_scores, "execution_score"),
+        "workflow_transition_expected_count": float(len(workflow_scores)),
+        "workflow_transition_valid_rate": mean_bool(workflow_scores, "workflow_transition_valid"),
+        "mean_workflow_transition_score": mean_float(workflow_scores, "workflow_transition_score"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
     }
+
+
+def score_workflow_transition(
+    prompt: str,
+    expected_norm: str,
+    generated_norm: str,
+    json_expected: dict[str, Any] | None,
+    json_generated: dict[str, Any] | None,
+) -> dict[str, Any]:
+    normalized = prompt.lower()
+    is_workflow = "workflow trace" in normalized or "executable workflow" in normalized
+    if not is_workflow:
+        return {"expected": False, "score": 1.0, "valid": True, "reasons": []}
+
+    reasons: list[str] = []
+    score = 0.0
+    if json_expected is not None:
+        if json_expected == json_generated:
+            score = 1.0
+        elif expected_tool_schema(json_expected) and generated_tool_schema(json_generated):
+            assert json_generated is not None
+            if json_expected.get("tool") == json_generated.get("tool"):
+                score += 0.35
+            else:
+                reasons.append("wrong_workflow_tool")
+            if json_expected.get("arguments") == json_generated.get("arguments"):
+                score += 0.45
+            else:
+                reasons.append("wrong_workflow_arguments")
+            execution = score_execution_contract(json_expected, json_generated)
+            if execution["valid"]:
+                score += 0.20
+            else:
+                reasons.extend(f"workflow_{reason}" for reason in execution["reasons"])
+        else:
+            reasons.append("invalid_workflow_json")
+        return {"expected": True, "score": max(0.0, min(1.0, score)), "valid": score >= 1.0, "reasons": reasons}
+
+    expected_steps = expected_norm.split()
+    generated_steps = generated_norm.split()
+    if generated_steps == expected_steps:
+        return {"expected": True, "score": 1.0, "valid": True, "reasons": []}
+    if not generated_steps:
+        return {"expected": True, "score": 0.0, "valid": False, "reasons": ["empty_workflow_action"]}
+    cursor = 0
+    matched = 0
+    for step in expected_steps:
+        try:
+            offset = generated_steps[cursor:].index(step)
+        except ValueError:
+            reasons.append(f"missing_step:{step}")
+            continue
+        cursor += offset + 1
+        matched += 1
+    if generated_steps != expected_steps:
+        reasons.append("non_exact_workflow_sequence")
+    score = matched / len(expected_steps) if expected_steps else 0.0
+    return {"expected": True, "score": score, "valid": score >= 1.0 and generated_steps == expected_steps, "reasons": reasons}
 
 
 
@@ -2232,6 +2351,11 @@ def production_gate(
     checks["prompt_echo_non_regression"] = float(
         trained_metrics.get("mean_prompt_echo_overlap", 1.0)
     ) <= float(baseline_metrics.get("mean_prompt_echo_overlap", 1.0))
+    if float(trained_metrics.get("workflow_transition_expected_count", 0.0)) > 0.0:
+        thresholds["workflow_transition_valid_rate"] = 0.95
+        checks["workflow_transition_valid_rate"] = float(
+            trained_metrics.get("workflow_transition_valid_rate", 0.0)
+        ) >= thresholds["workflow_transition_valid_rate"]
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -2254,6 +2378,15 @@ def production_execution_gate(
         name: float(metrics.get(name, 0.0)) >= threshold
         for name, threshold in thresholds.items()
     }
+    if float(metrics.get("workflow_transition_expected_count", 0.0)) > 0.0:
+        thresholds["workflow_transition_valid_rate"] = 0.95
+        thresholds["mean_workflow_transition_score"] = 0.95
+        checks["workflow_transition_valid_rate"] = float(
+            metrics.get("workflow_transition_valid_rate", 0.0)
+        ) >= thresholds["workflow_transition_valid_rate"]
+        checks["mean_workflow_transition_score"] = float(
+            metrics.get("mean_workflow_transition_score", 0.0)
+        ) >= thresholds["mean_workflow_transition_score"]
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -2648,6 +2781,10 @@ def render_progress_event(row: dict[str, Any]) -> str:
             parts.append(f"json={float(json_valid):.2%}")
         if isinstance(execution_valid, int | float):
             parts.append(f"exec={float(execution_valid):.2%}")
+        workflow_valid = generation.get("workflow_transition_valid_rate")
+        workflow_count = generation.get("workflow_transition_expected_count")
+        if isinstance(workflow_valid, int | float) and float(workflow_count or 0.0) > 0.0:
+            parts.append(f"workflow={float(workflow_valid):.2%}")
     checkpoint = row.get("checkpoint_path")
     if isinstance(checkpoint, str):
         parts.append(f"checkpoint={checkpoint}")
@@ -2722,6 +2859,8 @@ def render_summary(result: dict[str, Any]) -> str:
             f"generation argument match: {generation_baseline['argument_match_rate']:.2%} -> {generation_trained['argument_match_rate']:.2%}",
             f"generation execution valid: {generation_baseline['execution_valid_rate']:.2%} -> {generation_trained['execution_valid_rate']:.2%}",
             f"generation execution score: {generation_baseline['mean_execution_score']:.2%} -> {generation_trained['mean_execution_score']:.2%}",
+            f"generation workflow transition valid: {generation_baseline['workflow_transition_valid_rate']:.2%} -> {generation_trained['workflow_transition_valid_rate']:.2%}",
+            f"generation workflow transition score: {generation_baseline['mean_workflow_transition_score']:.2%} -> {generation_trained['mean_workflow_transition_score']:.2%}",
             f"generation token F1 increased by: {delta['generation_token_f1_increase_pct']:.2f}%",
             f"generation execution score increased by: {delta['generation_execution_score_increase_pct']:.2f}%",
             f"wall clock: {timings['total']:.2f} ms",

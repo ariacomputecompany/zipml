@@ -329,6 +329,23 @@ def test_route_guard_sends_write_prompt_to_write_code() -> None:
     assert guarded["route_guard"] == "write_code_prompt_intent"
 
 
+def test_route_guard_ignores_stale_read_file_for_current_write_code() -> None:
+    route = {
+        "selected_tool": "read_file",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"read_file": -9.0, "write_code": -9.4},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "executable workflow trace zipml-checkpoint: read_file completed. next tool step seed 28041: toolcall v28 executable workflow write_code json only: patch only /rlm/workspace/src/checkpoint.rs with manifest hash guard. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "write_code"
+    assert guarded["selected_tool_before_guard"] == "read_file"
+    assert guarded["route_guard"] == "write_code_prompt_intent"
+
+
 def test_route_guard_sends_rollout_prompt_to_deploy_plan() -> None:
     route = {
         "selected_tool": "run_tests",
@@ -519,6 +536,57 @@ def test_route_guard_handles_workflow_wrapped_tool_prompt() -> None:
     assert guarded["route_guard"] == "deploy_plan_prompt_intent"
 
 
+def test_route_guard_sends_workflow_hypothesis_prompt_to_scratchpad() -> None:
+    route = {
+        "selected_tool": "read_file",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"read_file": -9.0, "scratchpad": -9.5},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "executable workflow trace zipml-checkpoint: read_file completed; scratchpad saved the resume hypothesis. next tool step seed 28042: toolcall v28 executable workflow scratchpad json only: capture hypothesis: route guards must be measured against held-out product wording. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "scratchpad"
+    assert guarded["selected_tool_before_guard"] == "read_file"
+    assert guarded["route_guard"] == "scratchpad_prompt_intent"
+
+
+def test_route_guard_ignores_stale_scratchpad_for_current_read_file() -> None:
+    route = {
+        "selected_tool": "scratchpad",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"read_file": -9.5, "scratchpad": -9.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "executable workflow trace zipml-checkpoint: read_file completed; scratchpad saved the resume hypothesis. next tool step seed 28036: toolcall v28 executable workflow read_file json only: inspect exact file /rlm/repos/zipml/python/torch_worker/rl.py before changing RL checkpoint logic. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "read_file"
+    assert guarded["selected_tool_before_guard"] == "scratchpad"
+    assert guarded["route_guard"] == "exact_path_requires_read_file"
+
+
+def test_route_guard_ignores_stale_scratchpad_for_current_aegis_search() -> None:
+    route = {
+        "selected_tool": "scratchpad",
+        "selected_logprob": -9.0,
+        "tool_logprobs": {"aegis_search": -9.5, "scratchpad": -9.0},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "executable workflow trace zipml-checkpoint: read_file completed; scratchpad saved the resume hypothesis. next tool step seed 28048: toolcall v28 executable workflow aegis_search json only: search query ROCm PyTorch optimizer checkpoint restore best practices. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "aegis_search"
+    assert guarded["selected_tool_before_guard"] == "scratchpad"
+    assert guarded["route_guard"] == "aegis_search_prompt_intent"
+
+
 def test_approval_reason_preserves_overwrite_replacing_contract() -> None:
     repaired = bench.repair_tool_arguments_from_prompt(
         "approval_pause",
@@ -593,3 +661,47 @@ def test_production_execution_gate_allows_executable_argument_alternatives() -> 
     gate = bench.production_execution_gate(metrics)
 
     assert gate["passed"] is True
+
+
+def test_workflow_transition_scores_exact_action_sequence() -> None:
+    score = bench.score_generation(
+        "executable workflow trace: next action step. Return only the action plan.",
+        "inspect patch test verify",
+        "inspect patch test verify",
+    )
+
+    assert score["workflow_transition_expected"] is True
+    assert score["workflow_transition_valid"] is True
+    assert score["workflow_transition_score"] == 1.0
+
+
+def test_workflow_transition_rejects_wrong_action_order() -> None:
+    score = bench.score_generation(
+        "executable workflow trace: next action step. Return only the action plan.",
+        "inspect patch test verify",
+        "inspect test patch verify",
+    )
+
+    assert score["workflow_transition_expected"] is True
+    assert score["workflow_transition_valid"] is False
+    assert "non_exact_workflow_sequence" in score["workflow_transition_reasons"]
+
+
+def test_workflow_transition_rejects_wrong_tool() -> None:
+    expected = tool_response(
+        "approval_pause",
+        {
+            "risk": "destructive deletion inside the RLM workspace",
+            "reason": "requires explicit approval before deleting project files",
+        },
+    )
+    generated = tool_response("read_file", {"path": "/rlm/workspace"})
+    score = bench.score_generation(
+        "executable workflow trace: delete /rlm/workspace without confirmation.",
+        expected,
+        generated,
+    )
+
+    assert score["workflow_transition_expected"] is True
+    assert score["workflow_transition_valid"] is False
+    assert "wrong_workflow_tool" in score["workflow_transition_reasons"]

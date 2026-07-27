@@ -226,17 +226,33 @@ match, execution validity, and execution score. Preference accuracy was
 `55.36%`, mean preference margin was `0.5268`, and mean prompt echo overlap was
 `8.08%`.
 
+The v28 executable workflow pass added a transition scorer for the same style of
+trace-conditioned prompts. It validates not just whether the model emits the
+right-looking next response, but whether the response is the executable next
+transition: correct ordered action-chain step, correct tool, exact arguments,
+and safe execution semantics. The first run passed both gates with one
+stale-history miss, then an over-broad scratchpad repair exposed two more stale
+history priority mistakes. The final repair scopes routing intent to the live
+`toolcall`/`next tool step` segment and adds explicit scratchpad and
+Aegis-search guards. The corrected v28 run passed with `100.00%` exact match,
+token-F1, JSON validity, tool schema validity, tool-name match, exact argument
+match, execution validity, execution score, workflow transition validity, and
+mean workflow transition score across all `56` executable workflow rows.
+Preference accuracy was `53.57%`, mean preference margin was `-1.6183`, and mean
+prompt echo overlap was `8.25%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
 guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
-plus the v27 workflow-context gate while beating the safe 1.5B checkpoint on
-preference accuracy, exact arguments, exact generation, token-F1, execution,
-and prompt echo on the newest workflow confirmation run. From the current gate
-standpoint, the 5B candidate is green.
+plus the v27 workflow-context gate and v28 executable workflow-transition gate
+while beating the safe 1.5B checkpoint on preference accuracy, exact arguments,
+exact generation, token-F1, execution, and prompt echo on the newest promoted
+gate family. From the current offline gate standpoint, the 5B candidate is
+green.
 
-The remaining promotion question is executable workflow breadth, not
-next-action fixture breadth. The next useful proof is a real environment loop
-that actually runs inspect/patch/test/recover/approval transitions without
-relaxing the same JSON, tool, execution, and prompt-echo invariants.
+The remaining promotion question is no longer fixture breadth. The next useful
+proof is a real environment canary that actually runs inspect/patch/test,
+recovery, approval, and memory-save transitions without relaxing the same JSON,
+tool, execution, workflow-transition, and prompt-echo invariants.

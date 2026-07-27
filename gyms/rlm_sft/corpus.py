@@ -546,6 +546,7 @@ def main() -> int:
             "qwen5b_product_gate",
             "qwen5b_randomized_product_gate",
             "qwen5b_workflow_gate",
+            "qwen5b_executable_workflow_gate",
         ],
         default="full",
         help=(
@@ -600,6 +601,7 @@ def main() -> int:
     qwen5b_product_eval_samples = strict_qwen5b_product_eval_samples()
     qwen5b_randomized_product_eval_samples = strict_qwen5b_randomized_product_eval_samples()
     qwen5b_workflow_eval_samples = strict_qwen5b_workflow_eval_samples()
+    qwen5b_executable_workflow_eval_samples = strict_qwen5b_executable_workflow_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -655,6 +657,7 @@ def main() -> int:
         "qwen5b_product_gate",
         "qwen5b_randomized_product_gate",
         "qwen5b_workflow_gate",
+        "qwen5b_executable_workflow_gate",
     }:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -686,6 +689,11 @@ def main() -> int:
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_workflow_eval_samples
+        ]
+    elif args.focus == "qwen5b_executable_workflow_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_executable_workflow_eval_samples
         ]
     else:
         eval_samples = [
@@ -724,6 +732,7 @@ def main() -> int:
         "strict_qwen5b_product_eval_samples": len(qwen5b_product_eval_samples),
         "strict_qwen5b_randomized_product_eval_samples": len(qwen5b_randomized_product_eval_samples),
         "strict_qwen5b_workflow_eval_samples": len(qwen5b_workflow_eval_samples),
+        "strict_qwen5b_executable_workflow_eval_samples": len(qwen5b_executable_workflow_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -2401,6 +2410,25 @@ def strict_qwen5b_workflow_eval_samples() -> list[dict[str, Any]]:
                 }
             )
     return workflow_samples
+
+
+def strict_qwen5b_executable_workflow_eval_samples() -> list[dict[str, Any]]:
+    """Executable workflow-transition gate for the grown-5B candidate."""
+    samples = strict_qwen5b_workflow_eval_samples()
+    executable: list[dict[str, Any]] = []
+    for index, sample in enumerate(samples):
+        prompt = sample["prompt"].replace("workflow trace", "executable workflow trace", 1)
+        prompt = prompt.replace("v27 workflow", "v28 executable workflow")
+        prompt = (
+            f"{prompt} The evaluator will simulate the transition and reject wrong order, "
+            "wrong tool, missing approval, unsafe paths, or stale-history echo."
+        )
+        row = {"prompt": prompt, "response": sample["response"]}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        executable.append(row)
+    return executable
 
 
 def strict_tool_train_samples() -> list[dict[str, Any]]:

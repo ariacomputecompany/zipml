@@ -131,3 +131,17 @@ def test_qwen5b_workflow_eval_samples_wrap_product_targets_with_trace_context() 
     assert all("workflow trace" in sample["prompt"] for sample in samples)
     assert any("next action step" in sample["prompt"] for sample in action_samples)
     assert any("next tool step" in sample["prompt"] for sample in tool_samples)
+
+
+def test_qwen5b_executable_workflow_eval_samples_enable_transition_scoring() -> None:
+    samples = corpus.strict_qwen5b_executable_workflow_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 56
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert all("executable workflow trace" in sample["prompt"] for sample in samples)
+    assert all("simulate the transition" in sample["prompt"] for sample in samples)
