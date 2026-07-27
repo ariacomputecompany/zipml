@@ -1358,6 +1358,53 @@ def test_workflow_transition_rejects_wrong_tool() -> None:
     assert "wrong_workflow_tool" in score["workflow_transition_reasons"]
 
 
+def test_workflow_transition_scores_v2_ood_action_sequence() -> None:
+    expected = "pause_rollout inspect_stream_chunks isolate_flush_boundary patch_incremental_parser replay_stream_trace verify_first_token_latency"
+    prompt = (
+        "executable workflow trace ood-streaming: profiler data was captured; "
+        "next action step seed 41001: rlm v41 ood streaming parser: first token latency is fine locally, "
+        "but production streams batch three chunks before the UI renders. Return only the production action chain. "
+        "The evaluator will simulate the transition."
+    )
+
+    score = bench.score_generation(prompt, expected, expected)
+
+    assert score["workflow_transition_expected"] is True
+    assert score["workflow_transition_valid"] is True
+    assert score["workflow_transition_score"] == 1.0
+
+
+def test_workflow_transition_scores_v2_job_idempotency_semantic_operation() -> None:
+    expected = "freeze_writes inspect_idempotency_keys replay_double_submit patch_dedupe_guard run_contract_tests verify_no_duplicate_jobs"
+    prompt = (
+        "executable workflow trace ood-idempotency: production logs were inspected; "
+        "next action step seed 41000: rlm v41 ood job idempotency: two billing jobs were submitted "
+        "with different request IDs but the same semantic operation. Return only the production action chain."
+    )
+
+    score = bench.score_generation(prompt, expected, expected)
+
+    assert score["workflow_transition_expected"] is True
+    assert score["workflow_transition_valid"] is True
+    assert score["workflow_transition_score"] == 1.0
+
+
+def test_repair_tool_arguments_from_prompt_extracts_bash_command() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "bash",
+        {"command": "echo wrong"},
+        "toolcall v41 ood bash json only: execute command git status --short to inspect workspace dirtiness without mutation. Return exactly one JSON object.",
+    )
+
+    assert repaired == {"command": "git status --short"}
+
+
+def test_run_tests_prompt_intent_does_not_steal_explicit_bash_json() -> None:
+    assert not bench.prompt_requests_run_tests(
+        "toolcall v41 ood bash json only: execute command git status --short to inspect workspace dirtiness without mutation."
+    )
+
+
 def workflow_canary_suite_artifact() -> dict[str, object]:
     expected_steps = {
         "basic": 6,

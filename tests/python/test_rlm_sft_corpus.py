@@ -145,3 +145,22 @@ def test_qwen5b_executable_workflow_eval_samples_enable_transition_scoring() -> 
     assert report["ok"]
     assert all("executable workflow trace" in sample["prompt"] for sample in samples)
     assert all("simulate the transition" in sample["prompt"] for sample in samples)
+
+
+def test_qwen5b_executable_workflow_v2_eval_samples_are_fresh_and_balanced() -> None:
+    samples = corpus.strict_qwen5b_executable_workflow_v2_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 56
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 2 for count in report["tool_counts"].values())
+    assert all("executable workflow trace" in sample["prompt"] for sample in samples)
+    assert all("simulate the transition" in sample["prompt"] for sample in samples)
+    assert any("job idempotency" in sample["prompt"] for sample in action_samples)
+    assert any("streaming parser" in sample["prompt"] for sample in action_samples)
+    assert any("cache isolation" in sample["prompt"] for sample in action_samples)

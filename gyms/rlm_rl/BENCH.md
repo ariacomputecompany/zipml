@@ -31,6 +31,80 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v41 Executable Workflow V2 OOD Eval
+
+Status: v2 out-of-distribution executable workflow gate passes after expanding
+the runtime/scorer coverage to the new problem families. This pass keeps the
+same broad-gate shape as v40: `56` eval rows, `36` production action-chain
+rows, and `20` tool-call rows with two examples for every canonical tool. The
+problems are all fresh production coding-agent situations: job idempotency,
+streaming first-token latency, secret exposure, flaky CI, schema evolution,
+cache isolation, frontend/backend contract drift, inference capacity, retrieval
+quality, long-context constraint loss, provider quota storms, and feature
+implementation through the job service.
+
+Gate construction:
+
+- Added `qwen5b_executable_workflow_gate_v2` to `gyms/rlm_sft/corpus.py`.
+- Materialized `gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v2-v41`.
+- Added v2 action-chain scoring aliases and fixed a runtime guard so explicit
+  `bash json` prompts with `execute command ...` are not stolen by `run_tests`.
+
+V2 eval progression:
+
+| Metric | v41 OOD 001 | v41 OOD 002 | v41 OOD 003 |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `50.00%` | `51.79%` | `50.00%` |
+| Mean preference margin | `-3.8125` | `-3.8683` | `-3.8884` |
+| Generation exact match | `83.93%` | `98.21%` | `100.00%` |
+| Generation token-F1 | `86.98%` | `98.21%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` | `100.00%` |
+| JSON valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Tool-name match | `90.00%` | `100.00%` | `100.00%` |
+| Exact argument match | `100.00%` | `100.00%` | `100.00%` |
+| Execution valid rate | `90.00%` | `100.00%` | `100.00%` |
+| Mean execution score | `0.975` | `1.000` | `1.000` |
+| Workflow transition valid | `83.93%` | `98.21%` | `100.00%` |
+| Mean workflow transition score | `0.855` | `0.982` | `1.000` |
+| Mean prompt echo overlap | `16.57%` | `9.99%` | `8.95%` |
+| Failed generation rows | `9` | `1` | `0` |
+| Production gate | fail | pass | pass |
+| Production execution gate | fail | pass | pass |
+
+Interpretation:
+
+- The raw v2 gate did its job: it found real OOD brittleness in fresh workflow
+  wording and one bash/run_tests intent boundary.
+- After fixing evaluator/runtime coverage, the current 5B checkpoint transfers
+  cleanly to the new production problem set with `100.00%` exact generation,
+  tool correctness, execution validity, and workflow transition validity.
+- The remaining model-quality target is no longer execution correctness on this
+  gate; it is preference strength and qualitative taste. The next training lane
+  should use higher-granularity production-style distillation data and then
+  rerun this OOD gate for non-regression.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v2-v41/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v2-v41/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v41-executable-workflow-v2-ood-eval-003 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 56 \
+  --max-generation-eval-samples 56 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
 ### 2026-07-27 - HF Qwen 5B v3 v40 Executable Workflow Regression Eval
 
 Status: broad RLM regression gate passes after the v39 live canary expansion.

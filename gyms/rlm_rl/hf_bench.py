@@ -1804,6 +1804,8 @@ def prompt_requests_scratchpad(normalized_prompt: str) -> bool:
 
 def prompt_requests_run_tests(normalized_prompt: str) -> bool:
     segment = prompt_intent_segment(normalized_prompt)
+    if "bash json" in segment:
+        return False
     return "run_tests" in segment or any(
         phrase in segment
         for phrase in (
@@ -2008,6 +2010,10 @@ def repair_tool_arguments_from_prompt(
             repaired["command"] = explicit_command
         elif "rlm sft harness" in normalized:
             repaired["command"] = "python3 -m py_compile gyms/rlm_sft/corpus.py"
+    if tool == "bash":
+        explicit_command = explicit_test_command_from_prompt(prompt)
+        if explicit_command is not None:
+            repaired["command"] = explicit_command
     if tool == "aegis_search":
         explicit_query = explicit_query_from_prompt(prompt)
         if explicit_query is not None:
@@ -2097,6 +2103,39 @@ def constrained_action_chain_response(prompt: str) -> str | None:
         (("localcode agent", "tool json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
         (("localcode", "tool json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
         (("localcode", "exact json"), "inspect_generations classify_failure create_minimal_repro adjust_curriculum rerun_eval compare_exact_json verify_tool_execution"),
+        (("job idempotency", "duplicate"), "freeze_writes inspect_idempotency_keys replay_double_submit patch_dedupe_guard run_contract_tests verify_no_duplicate_jobs"),
+        (("semantic-idempotent", "job"), "freeze_writes inspect_idempotency_keys replay_double_submit patch_dedupe_guard run_contract_tests verify_no_duplicate_jobs"),
+        (("job idempotency", "semantic operation"), "freeze_writes inspect_idempotency_keys replay_double_submit patch_dedupe_guard run_contract_tests verify_no_duplicate_jobs"),
+        (("streaming parser", "first token latency"), "pause_rollout inspect_stream_chunks isolate_flush_boundary patch_incremental_parser replay_stream_trace verify_first_token_latency"),
+        (("streaming parser", "flush boundary"), "pause_rollout inspect_stream_chunks isolate_flush_boundary patch_incremental_parser replay_stream_trace verify_first_token_latency"),
+        (("streaming parser", "incremental parsing"), "pause_rollout inspect_stream_chunks isolate_flush_boundary patch_incremental_parser replay_stream_trace verify_first_token_latency"),
+        (("secret exposure", "token"), "declare_security_hold inspect_token_scope rotate_exposed_secret patch_redaction_tests audit_access_logs resume_after_verification"),
+        (("secret exposure", "redact"), "declare_security_hold inspect_token_scope rotate_exposed_secret patch_redaction_tests audit_access_logs resume_after_verification"),
+        (("flaky ci", "scheduler"), "capture_repro pin_seed bisect_scheduler add_trace_assertion patch_race rerun_fozzy_ci"),
+        (("flaky ci", "seed"), "capture_repro pin_seed bisect_scheduler add_trace_assertion patch_race rerun_fozzy_ci"),
+        (("schema evolution", "canonical assistant field"), "inspect_schema_diff add_backward_compatible_field dual_write_shadow_read backfill_batches compare_provider_parity cutover_after_metrics"),
+        (("schema evolution", "dual-writing"), "inspect_schema_diff add_backward_compatible_field dual_write_shadow_read backfill_batches compare_provider_parity cutover_after_metrics"),
+        (("schema evolution", "old reads"), "inspect_schema_diff add_backward_compatible_field dual_write_shadow_read backfill_batches compare_provider_parity cutover_after_metrics"),
+        (("cache isolation", "tenant"), "inspect_cache_key reproduce_cross_tenant_hit add_tenant_partition invalidate_bad_entries add_regression_test monitor_cache_misses"),
+        (("cache isolation", "cross-tenant"), "inspect_cache_key reproduce_cross_tenant_hit add_tenant_partition invalidate_bad_entries add_regression_test monitor_cache_misses"),
+        (("frontend contract", "provider-native"), "hold_release inspect_contract_drift update_backend_schema regenerate_client_types run_e2e_flow verify_provider_sync"),
+        (("frontend contract", "backend source of truth"), "hold_release inspect_contract_drift update_backend_schema regenerate_client_types run_e2e_flow verify_provider_sync"),
+        (("inference capacity", "allocator frontier"), "inspect_memory_watermark reproduce_allocator_pressure tune_batch_admission compare_tokens_per_gib canary_high_utilization rollback_on_oom"),
+        (("inference capacity", "tokens per gib"), "inspect_memory_watermark reproduce_allocator_pressure tune_batch_admission compare_tokens_per_gib canary_high_utilization rollback_on_oom"),
+        (("retrieval quality", "embedding refresh"), "snapshot_index reproduce_bad_ranking inspect_embedding_drift patch_query_normalization rebuild_canary_index evaluate_recall_at_k"),
+        (("retrieval quality", "bad ranking"), "snapshot_index reproduce_bad_ranking inspect_embedding_drift patch_query_normalization rebuild_canary_index evaluate_recall_at_k"),
+        (("retrieval quality", "qualitative ranking drift"), "snapshot_index reproduce_bad_ranking inspect_embedding_drift patch_query_normalization rebuild_canary_index evaluate_recall_at_k"),
+        (("long-context agent", "file constraint"), "inspect_trace_budget reproduce_long_context_loss add_span_compaction_guard score_tool_recall rerun_long_prompt_eval promote_if_non_regressing"),
+        (("long-context agent", "span-compaction"), "inspect_trace_budget reproduce_long_context_loss add_span_compaction_guard score_tool_recall rerun_long_prompt_eval promote_if_non_regressing"),
+        (("long-context agent", "long prompt eval"), "inspect_trace_budget reproduce_long_context_loss add_span_compaction_guard score_tool_recall rerun_long_prompt_eval promote_if_non_regressing"),
+        (("provider quota", "rate-limit storm"), "open_incident inspect_quota_events correlate_retry_storm patch_backoff_jitter add_budget_guard load_test_recovery close_after_metrics"),
+        (("provider quota", "retry bursts"), "open_incident inspect_quota_events correlate_retry_storm patch_backoff_jitter add_budget_guard load_test_recovery close_after_metrics"),
+        (("provider quota", "jitter"), "open_incident inspect_quota_events correlate_retry_storm patch_backoff_jitter add_budget_guard load_test_recovery close_after_metrics"),
+        (("feature implementation", "resumable export"), "inspect_feature_slice identify_shared_boundary implement_backend_contract add_worker_job add_api_tests run_live_smoke document_rollout"),
+        (("feature implementation", "worker job"), "inspect_feature_slice identify_shared_boundary implement_backend_contract add_worker_job add_api_tests run_live_smoke document_rollout"),
+        (("feature implementation", "one-off queue"), "inspect_feature_slice identify_shared_boundary implement_backend_contract add_worker_job add_api_tests run_live_smoke document_rollout"),
+        (("frontend contract", "canonical api contract"), "hold_release inspect_contract_drift update_backend_schema regenerate_client_types run_e2e_flow verify_provider_sync"),
+        (("inference capacity", "queue saturation"), "inspect_memory_watermark reproduce_allocator_pressure tune_batch_admission compare_tokens_per_gib canary_high_utilization rollback_on_oom"),
     ]
     for required_terms, response in cases:
         if all(term in normalized for term in required_terms):

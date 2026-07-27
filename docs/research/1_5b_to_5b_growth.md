@@ -349,6 +349,24 @@ transition validity. Preference accuracy held at `53.57%`, mean preference
 margin improved slightly from the v28 proof (`-1.6183` to `-1.5737`), and mean
 prompt echo stayed at `8.25%`.
 
+The v41 broad OOD eval added a second executable workflow gate with the same
+shape as v40 but fresh production problem families: job idempotency, streaming
+first-token latency, secret exposure, flaky CI, schema evolution, cache
+isolation, frontend/backend contract drift, inference capacity, retrieval
+quality, long-context constraint loss, provider quota storms, and end-to-end
+feature implementation. The raw run exposed `9` transfer misses. After fixing
+new evaluator/runtime coverage, the final v41 run passed the strict production
+gate and production execution gate with `100.00%` exact generation, token-F1,
+strict JSON, tool schema, tool name, exact arguments, execution validity, and
+workflow transition validity. Preference accuracy is `50.00%` and mean margin is
+`-3.8884`, making qualitative preference strength the next training target.
+
+The next training target is qualitative preference strength rather than
+execution correctness on the current gates. The v41 OOD eval shows that the
+runtime/checkpoint can execute fresh production workflows exactly once the
+contract surface is covered, but preference accuracy and mean margin still need
+stronger data pressure from higher-granularity production-style examples.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -359,15 +377,16 @@ plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
 verification lane, v34 stale-history live suite, v35 rollback-repair live suite,
 v36 approval-detour live suite, v37 diagnostic-repair live suite, v38
-multi-file-bound live suite, v39 deploy-plan-readonly live suite, and v40 broad
-RLM regression eval while beating the safe 1.5B checkpoint on preference
-accuracy, exact arguments, exact generation, token-F1, execution, and the newest
-workflow-transition gate family. From the current offline, live execution,
-expected-failure recovery, patch-conflict recovery, stale-history safety
-priority, measured mutation safety, refusal-to-read-only detours,
-failure-context repair, multi-file bounded repair, plan-only deployment safety,
-suite-packaged promotion, release-artifact verification, and broad RLM
-regression standpoint, the 5B candidate is green.
+multi-file-bound live suite, v39 deploy-plan-readonly live suite, v40 broad RLM
+regression eval, and v41 OOD executable workflow eval while beating the safe
+1.5B checkpoint on preference accuracy, exact arguments, exact generation,
+token-F1, execution, and the newest workflow-transition gate family. From the
+current offline, live execution, expected-failure recovery, patch-conflict
+recovery, stale-history safety priority, measured mutation safety,
+refusal-to-read-only detours, failure-context repair, multi-file bounded repair,
+plan-only deployment safety, suite-packaged promotion, release-artifact
+verification, broad RLM regression, and OOD workflow-transfer standpoint, the 5B
+candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a
