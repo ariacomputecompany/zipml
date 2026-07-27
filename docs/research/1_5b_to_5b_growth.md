@@ -662,3 +662,22 @@ contract result rather than a new checkpoint promotion. The next proof is broad
 preservation across v40/v41 executable gates, v43 qualitative free generation,
 and live canaries with the v49/v50 contracts enabled; raw-model training should
 continue separately for cases where the action plan is not explicitly declared.
+
+That broad preservation rerun is now complete. The promoted step-`1020`
+checkpoint still passes the v40 broad executable workflow gate and the v41 OOD
+executable workflow gate with `100.00%` exact generation, token-F1, JSON
+validity, strict boundary, tool schema/name/arguments, execution validity, and
+workflow-transition validity on both gates, with `0.00%` overrun and `0.00%`
+repeat collapse. The full live canary suite also remains green: `9 / 9`
+scenarios and `53 / 53` steps passed, `4 / 4` expected failures were observed,
+and there were `0` unexpected mutations or side-effect failures. The verifier
+returned `ok: true` on the saved v50 preservation artifact.
+
+The qualitative frontier remains separate and unsolved by the preservation
+proof. The step-`1316` v43 qualitative rerun lands at `48.21%` preference
+accuracy, margin `-6.0379`, `23.21%` exact/workflow transition, `29.72%`
+token-F1, `65.00%` exact arguments, `90.00%` tool schema/name/execution, and
+`50.00%` repeat collapse. So v50 is safe as a runtime/harness contract layer,
+but the next model-improvement pass should target raw creative action-family
+choice, long middle-step planning, and exact argument construction without
+depending on an explicit parseable contract in the prompt.

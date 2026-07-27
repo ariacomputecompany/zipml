@@ -4440,3 +4440,44 @@ and v50 runtime contracts enabled. If those floors stay green, this contract
 layer can be promoted as harness behavior while separate SFT/RL work continues
 to teach the raw model to infer action plans when no explicit contract is
 available.
+
+### 2026-07-27 - 5B v50 Broad Preservation Rerun
+
+Status: broad executable and live floors preserved. Qualitative free-generation
+remains the next training frontier.
+
+After the v50 action-contract pass, the preservation stack was rerun with fresh
+work directories:
+
+- v40 broad executable workflow:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v50-preservation-v40-exec-eval-001`.
+- v41 OOD executable workflow:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v50-preservation-v41-ood-eval-001`.
+- v43 qualitative preference/free-generation, step `1316` quality candidate:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v50-preservation-v43-qualitative-eval-001`.
+- Live all-scenario canary, promoted step `1020`:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v50-preservation-live-canary-suite-001`.
+
+Rerun summary:
+
+| Gate | Checkpoint | Preference | Generation/execution | Result |
+| --- | --- | ---: | --- | --- |
+| v40 broad executable workflow | step `1020` | `53.57%`, margin `-1.4911` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; `0.00%` overrun/collapse | Pass |
+| v41 OOD executable workflow | step `1020` | `51.79%`, margin `-3.8884` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; `0.00%` overrun/collapse | Pass |
+| v43 qualitative preference | step `1316` | `48.21%`, margin `-6.0379` | `23.21%` exact/workflow transition, `29.72%` token-F1, `65.00%` exact args, `90.00%` tool schema/name/execution, `50.00%` repeat collapse | Fails production generation gate; remains training signal |
+| Live canary suite | step `1020` | n/a | `9 / 9` scenarios and `53 / 53` steps passed; `4 / 4` expected failures observed; `0` unexpected mutations and `0` side-effect failures | Pass |
+
+Verifier:
+
+- `workflow_canary.py --verify-result .../v50-preservation-live-canary-suite-001/results/latest.json --format json`
+  returned `ok: true`, `53 / 53` passed steps, `4 / 4` expected failures
+  observed, and no mutation or side-effect failures.
+
+Interpretation: v50 is safe to carry forward as a harness/runtime contract
+layer. It does not regress the promoted step-`1020` executable floors or the
+live sandbox suite, and it gives a saturated contract path for explicitly
+declared action/tool rows. The unresolved model-quality frontier is still raw
+qualitative free generation at step `1316`: the model needs targeted SFT/RL for
+choosing the right action family, preserving long middle-step plans, and
+building exact tool arguments when the prompt does not hand it a parseable
+contract.
