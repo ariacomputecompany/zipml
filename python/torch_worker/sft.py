@@ -23,6 +23,7 @@ from .models import (
     SftWriteCheckpointPayload,
     WorkerSession,
 )
+from .lora_export import write_peft_lora_export
 from .sft_kernel import SftKernel
 
 if TYPE_CHECKING:
@@ -647,16 +648,27 @@ class SftBackend:
             if str(checkpoint_payload.get("update_mode") or "") != "adapter":
                 raise ValueError("hf sft export checkpoint must have update_mode adapter")
             adapter_config = cast(JsonDict, checkpoint_payload["adapter_config"])
+            adapter_state = cast(dict[str, Any], checkpoint_payload["adapter_state"])
             precision = str(checkpoint_payload["precision"])
             torch_module.save(
                 {
-                    "state": cast(dict[str, Any], checkpoint_payload["adapter_state"]),
+                    "state": adapter_state,
                     "adapter_config": adapter_config,
                     "update_mode": "adapter",
                     "precision": precision,
                     "checkpoint_id": export["checkpoint_id"],
                 },
                 directory / "model.pt",
+            )
+            serving = write_peft_lora_export(
+                directory,
+                adapter_state=adapter_state,
+                adapter_config=adapter_config,
+                base_model_name_or_path=str(
+                    cast(JsonDict, loaded_hf.assets["hf_model"])[
+                        "pretrained_model_name_or_path"
+                    ]
+                ),
             )
             atomic_json_write(
                 directory / "export.json",
@@ -669,6 +681,10 @@ class SftBackend:
                     "checkpoint_id": export["checkpoint_id"],
                     "precision": precision,
                     "model_format": "hf_lora_adapter_state_dict",
+                    "serving_format": serving["model_format"],
+                    "serving_weight_format": serving["weight_format"],
+                    "adapter_config_path": serving["adapter_config_path"],
+                    "adapter_weights_path": serving["adapter_weights_path"],
                 },
             )
             persist_asset_contract(directory, loaded_hf.assets)

@@ -2726,7 +2726,32 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             export_json = json.loads((export_dir / "export.json").read_text(encoding="utf-8"))
             self.assertEqual(export_json["trainer_kind"], "rl")
             self.assertEqual(export_json["model_format"], "hf_lora_adapter_state_dict")
+            self.assertEqual(export_json["serving_format"], "peft_lora_adapter")
+            self.assertEqual(export_json["serving_weight_format"], "safetensors")
             self.assertEqual(export_json["artifact_kind"], "adapter_checkpoint")
+            peft_config = json.loads(
+                (export_dir / "adapter_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(peft_config["peft_type"], "LORA")
+            self.assertEqual(peft_config["task_type"], "CAUSAL_LM")
+            self.assertEqual(peft_config["r"], 2)
+            self.assertEqual(peft_config["target_modules"], ["q_proj", "v_proj", "o_proj"])
+            from safetensors import safe_open
+
+            with safe_open(
+                export_dir / "adapter_model.safetensors",
+                framework="pt",
+                device="cpu",
+            ) as handle:
+                peft_keys = set(handle.keys())
+            self.assertIn(
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                peft_keys,
+            )
+            self.assertIn(
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                peft_keys,
+            )
             self.assertTrue((export_dir / "tokenizer" / "tokenizer.json").exists())
             self.assertTrue((export_dir / "adapter.json").exists())
             self.assertTrue((export_dir / "asset_manifest.json").exists())

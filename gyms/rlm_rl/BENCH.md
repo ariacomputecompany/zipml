@@ -33,18 +33,21 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ### 2026-07-27 - RL Production Export Path
 
-Status: runtime export plumbing added and verified; no new model checkpoint was
-promoted by this pass. The production worker `publish_export` method now routes
-both SFT and RL payloads by `trainer_kind`, so RLM checkpoints can be converted
-into explicit serving artifacts through the same request path used for training,
-checkpoint restore, and publication.
+Status: generic runtime export plumbing added and verified; no new model
+checkpoint was promoted by this pass. The production worker `publish_export`
+method now routes both SFT and RL payloads by `trainer_kind`, so checkpoints can
+be converted into explicit serving artifacts through the same request path used
+for training, checkpoint restore, and publication. The CLI surface is generic:
+`python3 -m torch_worker.cli export --trainer-kind sft|rl ...`.
 
 Export formats:
 
-- HF causal-LM adapter RL sessions export `artifact_kind=adapter_checkpoint` as
-  `model_format=hf_lora_adapter_state_dict`. The artifact contains `model.pt`,
-  `adapter.json`, tokenizer files, `export.json`, `publication_assets.json`, and
-  the asset manifest/contract.
+- HF causal-LM adapter sessions export `artifact_kind=adapter_checkpoint` or
+  `adapter` as `model_format=hf_lora_adapter_state_dict`. The artifact contains
+  `model.pt`, `adapter.json`, tokenizer files, `export.json`,
+  `publication_assets.json`, and the asset manifest/contract. It also writes a
+  PEFT/vLLM-serving view: `adapter_config.json` plus
+  `adapter_model.safetensors`, advertised as `serving_format=peft_lora_adapter`.
 - Native decoder RL sessions export `artifact_kind=policy_checkpoint` as
   `model_format=torch_state_dict` with the policy weights, tokenizer,
   model config, export metadata, publication assets, and asset manifest.
@@ -59,8 +62,33 @@ PYTHONPATH=python:.zipml/pytorch-runtime/site-packages \
 
 Result: `1` targeted HF RL runtime test passed. The test restores the local Qwen
 shape session, publishes the RL policy, calls the new RL `publish_export` path,
-and verifies that the exported HF adapter tensors exactly match the checkpoint
-adapter tensors.
+verifies that the exported HF adapter tensors exactly match the checkpoint
+adapter tensors, and verifies the PEFT/vLLM LoRA files.
+
+Step-`1316` export command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages \
+  python3 -m torch_worker.cli export \
+  --trainer-kind rl \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --work-dir gyms/rlm_rl/export-hf-qwen5b-grown-v3-step1316-production \
+  --checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-v42-workflow-quality-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-001316/training_state.pt \
+  --checkpoint-id hf-rl-ckpt-step-001316 \
+  --artifact-id qwen5b-grown-v3-step1316-rlm-lora \
+  --artifact-kind adapter_checkpoint \
+  --publication-id qwen5b-grown-v3-step1316-rlm-lora-publication \
+  --model-version-id hf-model-v1 \
+  --adapter-version-id hf-adapter-v1 \
+  --max-sequence-length 384 \
+  --precision bf16 \
+  --device-kind rocm \
+  --local-files-only
+```
+
+Result: export succeeded with vendored PyTorch `2.11.0+gfx1151` loaded from
+`.zipml/pytorch-runtime/site-packages`. The serving artifact is
+`gyms/rlm_rl/export-hf-qwen5b-grown-v3-step1316-production/artifacts/exports/qwen5b-grown-v3-step1316-rlm-lora`.
 
 Serving interpretation: the grown 5B base remains the sharded HF tensor artifact
 that a SOCK/vLLM endpoint loads as the model. The current RLM training winner is

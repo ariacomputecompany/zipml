@@ -15,6 +15,7 @@ pytorch/torch/lib/libaotriton*.so
 
 # Generated benchmark outputs
 /gyms/rlm_rl/run*/
+/gyms/rlm_rl/export*/
 /gyms/rlm_rl/probe*/
 /gyms/rlm_rl/tmp*/
 /gyms/rlm_sft/run*/

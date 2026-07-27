@@ -23,6 +23,7 @@ from .models import (
     RlWriteCheckpointPayload,
     WorkerSession,
 )
+from .lora_export import write_peft_lora_export
 from .sft_kernel import SftKernel
 from .sft import (
     _hf_autocast_context,
@@ -1253,10 +1254,11 @@ class RlBackend:
         directory = artifact_root / "exports" / str(export["artifact_id"])
         directory.mkdir(parents=True, exist_ok=True)
         adapter_config = cast(JsonDict, checkpoint_payload["adapter_config"])
+        adapter_state = cast(dict[str, Any], checkpoint_payload["adapter_state"])
         precision = str(checkpoint_payload["precision"])
         torch_module.save(
             {
-                "state": cast(dict[str, Any], checkpoint_payload["adapter_state"]),
+                "state": adapter_state,
                 "adapter_config": adapter_config,
                 "update_mode": "adapter",
                 "precision": precision,
@@ -1268,6 +1270,14 @@ class RlBackend:
         )
         loaded.tokenizer.save_pretrained(directory / "tokenizer")
         atomic_json_write(directory / "adapter.json", adapter_config)
+        serving = write_peft_lora_export(
+            directory,
+            adapter_state=adapter_state,
+            adapter_config=adapter_config,
+            base_model_name_or_path=str(
+                cast(JsonDict, state.assets["hf_model"])["pretrained_model_name_or_path"]
+            ),
+        )
         atomic_json_write(
             directory / "export.json",
             {
@@ -1280,6 +1290,10 @@ class RlBackend:
                 "precision": precision,
                 "model_family": "hf_causal_lm",
                 "model_format": "hf_lora_adapter_state_dict",
+                "serving_format": serving["model_format"],
+                "serving_weight_format": serving["weight_format"],
+                "adapter_config_path": serving["adapter_config_path"],
+                "adapter_weights_path": serving["adapter_weights_path"],
                 "trainer_kind": "rl",
             },
         )
