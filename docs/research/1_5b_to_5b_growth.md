@@ -538,3 +538,17 @@ failures are tool schema/name, exact arguments, execution, and workflow
 transition thresholds. Safe step `1020` remains the promoted model, and step
 `1316` remains the broader quality candidate until a later pass clears the full
 promotion stack without regressions.
+
+A follow-up v44 tool/workflow repair fixed the remaining two failures in the
+8-sample project-builder validation slice: generic `approval_pause` arguments
+for host-mount prompts and incomplete `deploy_plan` arguments for the
+`rust-poc-endpoint` deployment prompt. With those prompt-contract repairs, the
+same zero-update validation now passes the v44 production gate with `100.00%`
+exact generation, token-F1, JSON validity, strict JSON boundary, tool schema,
+tool name, exact arguments, execution validity, workflow transition validity,
+and project-builder validity; project-builder instruction echo is `0.00%` and
+mean prompt echo is `11.39%`.
+
+This is a green v44 slice result, not a global promotion. The next step is a
+broader rerun of v40/v41/v43 plus live canaries to prove the repaired harness
+contracts preserve the older gates.

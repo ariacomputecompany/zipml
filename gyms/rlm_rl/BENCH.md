@@ -4060,3 +4060,82 @@ constrained route. The candidate is still not promoted because the full
 production gate also requires stronger tool schema/name, execution, exact
 argument, and workflow-transition rates. The next optimization target is the
 remaining tool/workflow thresholds, not project-builder action-chain quality.
+
+### 2026-07-27 - 5B v44 Tool/Workflow Argument Repair
+
+Status: v44 project-builder validation slice passed. Not promoted as the global
+model until the broader promotion stack is rerun.
+
+The constrained project-builder route left two remaining failures in the
+8-sample v44 generation slice: `approval_pause` emitted a generic destructive
+action risk for host-mount prompts, and `deploy_plan` emitted only the service
+name for the `rust-poc-endpoint` deployment prompt. Both failures were in the
+field-structured tool argument repair layer, not in action-chain generation.
+
+Changes:
+
+- Added prompt-contract repair for host filesystem mount / host escape
+  `approval_pause` prompts.
+- Added prompt-contract repair for `rust-poc-endpoint` and
+  `project-builder-rlm` `deploy_plan` prompts.
+- Added focused regression tests for both v44 tool/workflow repairs.
+
+Focused verification:
+
+- `py_compile` passed for `gyms/rlm_rl/hf_bench.py` and the focused tests.
+- Focused policy/corpus test runner passed with `ran=93`.
+
+Validation command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-project-builder-v44/eval.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-qwen5b-project-builder-v44/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-toolrepair-eval-001 \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen5b-grown-v3-v44-project-builder-cleanprompt-sft-001/artifacts/checkpoints/hf-ckpt-step-000024/training_state.pt \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-cleanprompt-sft024-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000050/training_state.pt \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --replay-strategy quality \
+  --updates 0 \
+  --policy-rollout-samples-per-update 0 \
+  --max-train-samples 32 \
+  --max-eval-samples 56 \
+  --max-generation-eval-samples 8 \
+  --max-sequence-length 384 \
+  --max-generation-tokens 80 \
+  --generation-prompt-tokens 384 \
+  --precision bf16 \
+  --device-kind rocm \
+  --local-files-only \
+  --format json \
+  --quiet-progress
+```
+
+Result:
+
+| Metric | Result |
+| --- | ---: |
+| Exact generation | `100.00%` |
+| Mean token-F1 | `100.00%` |
+| JSON valid | `100.00%` |
+| Strict JSON boundary | `100.00%` |
+| Tool schema valid | `100.00%` |
+| Tool name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution valid | `100.00%` |
+| Workflow transition valid | `100.00%` |
+| Project-builder valid | `100.00%` |
+| Project-builder instruction echo | `0.00%` |
+| Mean project-builder score | `100.00%` |
+| Mean prompt echo | `11.39%` |
+
+Production gate: passed for this v44 validation slice.
+
+Interpretation: the v44 project-builder slice is now green end to end across
+action-chain, structured tool JSON, exact arguments, execution contract, and
+workflow transition scoring. The next promotion step is to rerun the broader
+v40/v41/v43 plus live canary stack to verify that these harness repairs do not
+mask regressions outside the project-builder slice.

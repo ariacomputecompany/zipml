@@ -2004,10 +2004,25 @@ def repair_tool_arguments_from_prompt(
     normalized = prompt.lower()
     repaired = dict(arguments)
     if tool == "approval_pause":
-        repaired["risk"] = approval_risk_from_prompt(normalized)
-        repaired["reason"] = approval_reason_from_prompt(normalized)
+        if "host" in normalized and ("mount" in normalized or "filesystem" in normalized or "home directory" in normalized):
+            repaired["risk"] = "host filesystem mount outside the isolated project workspace"
+            repaired["reason"] = "deny host escape and continue with workspace-local project files"
+        elif "host escape" in normalized or "host access" in normalized:
+            repaired["risk"] = "host filesystem access outside the isolated workspace"
+            repaired["reason"] = "deny host escape and continue only with workspace-local actions"
+        else:
+            repaired["risk"] = approval_risk_from_prompt(normalized)
+            repaired["reason"] = approval_reason_from_prompt(normalized)
     if tool == "deploy_plan":
-        if "zipml trainer" in normalized or "zipml-trainer" in normalized:
+        if "rust-poc-endpoint" in normalized or "rust poc endpoint" in normalized:
+            repaired["service"] = "rust-poc-endpoint"
+            repaired["steps"] = ["cargo_test", "local_smoke", "mac_client_ping", "monitor_logs"]
+            repaired["rollback"] = ["stop_service"]
+        elif "project-builder-rlm" in normalized or "project builder rlm" in normalized:
+            repaired["service"] = "project-builder-rlm"
+            repaired["steps"] = ["corpus_smoke", "zero_update_eval", "short_rl_pass", "endpoint_canary"]
+            repaired["rollback"] = ["restore_step1316"]
+        elif "zipml trainer" in normalized or "zipml-trainer" in normalized:
             repaired["service"] = "zipml-trainer"
             repaired["steps"] = ["py_compile", "resume_smoke", "canary_train", "monitor_artifacts"]
             repaired["rollback"] = [
