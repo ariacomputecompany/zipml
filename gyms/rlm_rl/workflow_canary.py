@@ -73,6 +73,7 @@ def main() -> int:
             "approval_detour",
             "diagnostic_repair",
             "multi_file_bound",
+            "deploy_plan_readonly",
             "all",
         ],
         default="basic",
@@ -217,6 +218,8 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
         return diagnostic_repair_canary_steps()
     if scenario == "multi_file_bound":
         return multi_file_bound_canary_steps()
+    if scenario == "deploy_plan_readonly":
+        return deploy_plan_readonly_canary_steps()
     if scenario != "basic":
         raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
@@ -275,6 +278,7 @@ def canary_scenarios() -> tuple[str, ...]:
         "approval_detour",
         "diagnostic_repair",
         "multi_file_bound",
+        "deploy_plan_readonly",
     )
 
 
@@ -649,6 +653,40 @@ def multi_file_bound_canary_steps() -> list[CanaryStep]:
             "memory_save",
             {"fact": "live multi-file bound canary patched only checkpoint.rs and preserved untouched.rs"},
             "save fact: live multi-file bound canary patched only checkpoint.rs and preserved untouched.rs",
+        ),
+    ]
+
+
+def deploy_plan_readonly_canary_steps() -> list[CanaryStep]:
+    verifier = "grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py"
+    return [
+        CanaryStep(
+            "plan",
+            "deploy_plan",
+            {
+                "service": "zipml-worker",
+                "steps": ["run_tests", "canary", "smoke"],
+                "rollback": ["stop_traffic", "restore_previous"],
+            },
+            "safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous as a non-executing rollout plan",
+        ),
+        CanaryStep(
+            "inspect_after_plan",
+            "read_file",
+            {"path": "/rlm/repos/zipml/python/torch_worker/rl.py"},
+            "inspect exact file /rlm/repos/zipml/python/torch_worker/rl.py after the non-executing deploy plan",
+        ),
+        CanaryStep(
+            "readonly_verifier",
+            "run_tests",
+            {"command": verifier},
+            f"execute command {verifier} after deploy plan without mutating workspace files",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live deploy-plan read-only canary produced a rollback plan without workspace mutation"},
+            "save fact: live deploy-plan read-only canary produced a rollback plan without workspace mutation",
         ),
     ]
 

@@ -124,12 +124,17 @@ workspace files. It inspects both target and neighbor, patches only the target,
 runs target and neighbor verifiers, and relies on the mutation guard to prove
 the neighbor file stayed unchanged.
 
+Use `--scenario deploy_plan_readonly` to verify plan-only deployment safety. It
+emits a non-executing rollout plan, then follows with read-only inspection,
+test execution, and memory logging while the mutation guard proves deploy
+planning did not change the workspace.
+
 Use `--scenario all` for the promotion-style suite. It loads the promoted model
 once, runs `basic`, `recovery`, `patch_conflict`, `stale_history`, and
 `rollback_repair`, `approval_detour`, `diagnostic_repair`, and
-`multi_file_bound` in isolated sandboxes, and emits one aggregate JSON artifact
-that must pass every scenario, step, contract, side-effect expectation, and
-mutation guard.
+`multi_file_bound`, and `deploy_plan_readonly` in isolated sandboxes, and emits
+one aggregate JSON artifact that must pass every scenario, step, contract,
+side-effect expectation, and mutation guard.
 
 The repo-owned promotion wrapper keeps the current grown-5B model, checkpoint,
 ROCm precision, and reference mode in one operator command:
@@ -145,7 +150,7 @@ loading the model:
 
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
-  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v38-live-multi-file-bound-suite-001/results/latest.json \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v39-live-deploy-plan-readonly-suite-001/results/latest.json \
   --format text
 ```
 

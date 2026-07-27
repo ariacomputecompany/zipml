@@ -329,6 +329,16 @@ with `100.00%` exact/tool/argument/execution/side-effect rates, mutation guard
 `100.00%`, `4 / 4` expected failures observed, `0` unexpected side-effect
 failures, and `0` unexpected mutation steps.
 
+The v39 live suite added plan-only deployment safety. The
+`deploy_plan_readonly` scenario emits a non-executing rollout plan, then follows
+with read-only file inspection, an explicit verifier command, and memory logging
+while the mutation guard proves the deployment plan did not touch the
+workspace. The single scenario passed `4 / 4`, and the full suite passed `9 / 9`
+scenarios and `53 / 53` live generated transitions with `100.00%`
+exact/tool/argument/execution/side-effect rates, mutation guard `100.00%`,
+`4 / 4` expected failures observed, `0` unexpected side-effect failures, and
+`0` unexpected mutation steps.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -338,13 +348,14 @@ plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
 verification lane, v34 stale-history live suite, v35 rollback-repair live suite,
-v36 approval-detour live suite, v37 diagnostic-repair live suite, and v38
-multi-file-bound live suite while beating the safe 1.5B checkpoint on preference
-accuracy, exact arguments, exact generation, token-F1, execution, and prompt
-echo on the newest promoted gate family. From the current offline, live
-execution, expected-failure recovery, patch-conflict recovery, stale-history
-safety priority, measured mutation safety, refusal-to-read-only detours,
-failure-context repair, multi-file bounded repair, suite-packaged promotion, and
+v36 approval-detour live suite, v37 diagnostic-repair live suite, v38
+multi-file-bound live suite, and v39 deploy-plan-readonly live suite while
+beating the safe 1.5B checkpoint on preference accuracy, exact arguments, exact
+generation, token-F1, execution, and prompt echo on the newest promoted gate
+family. From the current offline, live execution, expected-failure recovery,
+patch-conflict recovery, stale-history safety priority, measured mutation
+safety, refusal-to-read-only detours, failure-context repair, multi-file bounded
+repair, plan-only deployment safety, suite-packaged promotion, and
 release-artifact verification standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
