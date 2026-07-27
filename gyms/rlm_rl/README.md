@@ -100,10 +100,15 @@ workspace mutation, then require a retry patch and passing verifier. This covers
 the agent loop where a patch application fails but the original intent must be
 preserved and completed safely.
 
+Use `--scenario stale_history` to verify that current tool intent outranks stale
+trace context. It requires approval to remain terminal after a prior read,
+keeps deploy planning non-executing even when the plan mentions `run_tests`, and
+then runs an explicit post-plan verifier command.
+
 Use `--scenario all` for the promotion-style suite. It loads the promoted model
-once, runs `basic`, `recovery`, and `patch_conflict` in isolated sandboxes, and
-emits one aggregate JSON artifact that must pass every scenario, step, contract,
-and side-effect expectation.
+once, runs `basic`, `recovery`, `patch_conflict`, and `stale_history` in
+isolated sandboxes, and emits one aggregate JSON artifact that must pass every
+scenario, step, contract, and side-effect expectation.
 
 The repo-owned promotion wrapper keeps the current grown-5B model, checkpoint,
 ROCm precision, and reference mode in one operator command:
@@ -119,7 +124,7 @@ loading the model:
 
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
-  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v32-live-canary-suite-001/results/latest.json \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v34-live-stale-history-suite-003/results/latest.json \
   --format text
 ```
 

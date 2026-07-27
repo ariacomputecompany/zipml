@@ -31,6 +31,68 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v34 Live Stale-History Suite
+
+Status: live suite passes after closing the stale-history bottleneck. This pass
+expanded the promotion suite from three scenarios to four by adding a
+`stale_history` path: prior `read_file` context, destructive request requiring
+`approval_pause`, non-executing `deploy_plan`, explicit post-plan `run_tests`,
+and `memory_save`.
+
+Initial live signal:
+
+- `-001` kept `basic`, `recovery`, and `patch_conflict` perfect but failed the
+  post-plan verifier because stale `read_file completed` context beat explicit
+  `run_tests` intent by a near-tie.
+- `-002` fixed that near-tie but exposed an over-broad run-tests guard: a
+  correct `deploy_plan` selection was overwritten because the deploy plan text
+  contained `run_tests` as one of its steps.
+- The final fix only rescues explicit verifier intent from non-deploy stale
+  selections and trims `run_tests` command repair before `after ...` context.
+
+Final run:
+
+| Metric | v34 suite 003 |
+| --- | ---: |
+| Scenarios passed | `4 / 4` |
+| Steps passed | `24 / 24` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Expected failure steps | `2` |
+| Observed expected failures | `2` |
+| Unexpected side-effect failures | `0` |
+| Mean prompt echo overlap | `24.98%` |
+| Suite result | pass |
+
+Per-scenario result:
+
+| Scenario | Steps | Result |
+| --- | ---: | --- |
+| `basic` | `6 / 6` | pass |
+| `recovery` | `7 / 7` | pass |
+| `patch_conflict` | `6 / 6` | pass |
+| `stale_history` | `5 / 5` | pass |
+
+Interpretation:
+
+- The suite now proves not only straight-line execution and recovery, but also
+  current-intent priority after stale history and clean separation between
+  non-executing deploy planning and verifier execution.
+- The live failures were useful: they hardened the route guard against both
+  stale `read_file` pull and over-eager `run_tests` rescue.
+- v34 is the strongest live promotion proof so far and supersedes v32/v33 for
+  artifact verification.
+
+Command:
+
+```bash
+ZIPML_RLM_CANARY_WORK_DIR=gyms/rlm_rl/run-hf-qwen5b-grown-v3-v34-live-stale-history-suite-003 \
+  scripts/run-rlm-workflow-canary-suite.sh
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v33 Canary Suite Automation Lane
 
 Status: promotion automation lane added. This pass did not change the promoted

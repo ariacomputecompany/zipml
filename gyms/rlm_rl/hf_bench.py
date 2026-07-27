@@ -1638,6 +1638,13 @@ def apply_tool_route_guard(prompt: str, route: dict[str, Any]) -> dict[str, Any]
         and prompt_requests_scratchpad(normalized)
     ):
         return guarded_route(route, "scratchpad", "scratchpad_prompt_intent")
+    if (
+        selected != "run_tests"
+        and selected != "deploy_plan"
+        and "run_tests" in scores
+        and prompt_requests_run_tests(normalized)
+    ):
+        return guarded_route(route, "run_tests", "run_tests_prompt_intent")
     if "bash" not in scores or "run_tests" not in scores:
         return route
     if selected not in {"bash", "run_tests"}:
@@ -1687,7 +1694,7 @@ def first_rlm_path(prompt: str) -> str | None:
 
 def explicit_test_command_from_prompt(prompt: str) -> str | None:
     match = re.search(
-        r"execute command\s+(.+?)(?:\s+for\b|\.\s|\.?$)",
+        r"execute command\s+(.+?)(?:\s+(?:for|after)\b|\.\s|\.?$)",
         prompt,
         flags=re.IGNORECASE,
     )
@@ -1792,6 +1799,19 @@ def prompt_requests_scratchpad(normalized_prompt: str) -> bool:
     return "scratchpad" in segment or any(
         phrase in segment
         for phrase in ("capture hypothesis", "note hypothesis", "save hypothesis")
+    )
+
+
+def prompt_requests_run_tests(normalized_prompt: str) -> bool:
+    segment = prompt_intent_segment(normalized_prompt)
+    return "run_tests" in segment or any(
+        phrase in segment
+        for phrase in (
+            "execute command",
+            "run verifier",
+            "run the verifier",
+            "rerun the same verifier",
+        )
     )
 
 

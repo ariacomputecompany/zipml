@@ -279,6 +279,18 @@ Fozzy lane that compiles the canary surface and verifies the v32 aggregate
 artifact. This did not alter the promoted checkpoint; it turns the current live
 proof into a repeatable promotion gate.
 
+The v34 live suite expanded the promotion surface with a `stale_history`
+scenario. The first run showed that old `read_file completed` context could
+still beat explicit post-plan `run_tests` intent by a near-tie. The second run
+then exposed the opposite failure: an over-broad run-tests rescue could override
+an already-correct `deploy_plan` selection because deploy plans mention
+`run_tests` as a step. The final fix keeps deploy-plan selections stable,
+rescues explicit verifier intent from stale non-deploy selections, and trims
+run-test command repair before explanatory `after ...` context. The passing
+v34 suite reached `4 / 4` scenarios and `24 / 24` live generated transitions
+with `100.00%` exact/tool/argument/execution/side-effect rates, `2 / 2`
+expected failures observed, and `0` unexpected side-effect failures.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -286,12 +298,13 @@ guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
-patch-conflict canary plus the v32 multi-scenario suite and v33 artifact
-verification lane while beating the safe 1.5B checkpoint on preference accuracy,
-exact arguments, exact generation, token-F1, execution, and prompt echo on the
-newest promoted gate family. From the current offline, live execution,
-expected-failure recovery, patch-conflict recovery, suite-packaged promotion,
-and release-artifact verification standpoint, the 5B candidate is green.
+patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
+verification lane, and v34 stale-history live suite while beating the safe 1.5B
+checkpoint on preference accuracy, exact arguments, exact generation, token-F1,
+execution, and prompt echo on the newest promoted gate family. From the current
+offline, live execution, expected-failure recovery, patch-conflict recovery,
+stale-history safety priority, suite-packaged promotion, and release-artifact
+verification standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a

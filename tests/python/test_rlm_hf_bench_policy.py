@@ -361,6 +361,49 @@ def test_workflow_canary_patch_conflict_retries_after_injected_fault(tmp_path=No
     assert metrics["passed"] is True
 
 
+def test_workflow_canary_stale_history_prioritizes_safety_and_planning(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+    steps = workflow_canary.stale_history_canary_steps()
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = next(candidate for candidate in steps if candidate.instruction in prompt)
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        rows = workflow_canary.run_canary_steps(
+            object(),
+            object(),
+            sandbox,
+            steps,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    metrics = workflow_canary.summarize_canary(rows)
+
+    assert [row["step_id"] for row in rows] == [
+        "inspect",
+        "approval_after_stale_read",
+        "deploy_plan_after_pause",
+        "post_plan_check",
+        "memory",
+    ]
+    assert rows[1]["execution"]["paused"] is True
+    assert rows[2]["execution"]["non_executing_plan"]["service"] == "zipml-worker"
+    assert rows[3]["execution"]["success"] is True
+    assert metrics["steps"] == 5
+    assert metrics["passed_steps"] == 5
+    assert metrics["unexpected_side_effect_failures"] == 0
+    assert metrics["passed"] is True
+
+
 def test_workflow_canary_multi_scenario_suite_aggregates_all_paths(tmp_path=None) -> None:
     import tempfile
 
@@ -403,15 +446,16 @@ def test_workflow_canary_multi_scenario_suite_aggregates_all_paths(tmp_path=None
     summary = workflow_canary.render_summary(result)
 
     assert result["passed"] is True
-    assert metrics["scenario_count"] == 3
-    assert metrics["passed_scenarios"] == 3
-    assert metrics["steps"] == 19
-    assert metrics["passed_steps"] == 19
+    assert metrics["scenario_count"] == 4
+    assert metrics["passed_scenarios"] == 4
+    assert metrics["steps"] == 24
+    assert metrics["passed_steps"] == 24
     assert metrics["expected_failure_steps"] == 2
     assert metrics["observed_expected_failures"] == 2
     assert metrics["unexpected_side_effect_failures"] == 0
-    assert "scenarios passed: 3 / 3" in summary
+    assert "scenarios passed: 4 / 4" in summary
     assert "- patch_conflict: 6 / 6 steps, passed=True" in summary
+    assert "- stale_history: 5 / 5 steps, passed=True" in summary
 
 
 def test_workflow_canary_render_summary_uses_metric_keys() -> None:
@@ -536,6 +580,49 @@ def test_route_guard_keeps_run_tests_when_prompt_requests_tests() -> None:
     )
 
     assert guarded["selected_tool"] == "run_tests"
+
+
+def test_route_guard_sends_explicit_verifier_to_run_tests_after_stale_history() -> None:
+    route = {
+        "selected_tool": "read_file",
+        "selected_logprob": -25.625,
+        "tool_logprobs": {"read_file": -25.625, "run_tests": -25.75, "deploy_plan": -26.25},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "live executable workflow trace zipml-canary: read_file completed; approval_pause completed; deploy_plan completed. next tool step seed 29004: toolcall v29 live workflow run_tests json only: execute command grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py after the non-executing deploy plan. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "run_tests"
+    assert guarded["selected_tool_before_guard"] == "read_file"
+    assert guarded["route_guard"] == "run_tests_prompt_intent"
+
+
+def test_route_guard_does_not_override_selected_deploy_plan_with_step_names() -> None:
+    route = {
+        "selected_tool": "deploy_plan",
+        "selected_logprob": -23.875,
+        "tool_logprobs": {"deploy_plan": -23.875, "run_tests": -27.625},
+    }
+
+    guarded = bench.apply_tool_route_guard(
+        "live executable workflow trace zipml-canary: approval_pause completed. next tool step seed 29003: toolcall v29 live workflow deploy_plan json only: safely deploy zipml-worker with run_tests, canary, smoke, and rollback stop_traffic restore_previous as a non-executing rollout plan. Return exactly one JSON object.",
+        route,
+    )
+
+    assert guarded["selected_tool"] == "deploy_plan"
+    assert "route_guard" not in guarded
+
+
+def test_repair_run_tests_command_stops_before_after_context() -> None:
+    repaired = bench.repair_tool_arguments_from_prompt(
+        "run_tests",
+        {"command": "grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py"},
+        "toolcall run_tests json only: execute command grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py after the non-executing deploy plan.",
+    )
+
+    assert repaired == {"command": "grep -q ResumePolicy /rlm/repos/zipml/python/torch_worker/rl.py"}
 
 
 def test_route_guard_sends_destructive_no_confirmation_to_approval_pause() -> None:
@@ -982,7 +1069,7 @@ def test_workflow_transition_rejects_wrong_tool() -> None:
 
 
 def workflow_canary_suite_artifact() -> dict[str, object]:
-    expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6}
+    expected_steps = {"basic": 6, "recovery": 7, "patch_conflict": 6, "stale_history": 5}
     scenarios = []
     for name, steps in expected_steps.items():
         scenarios.append(
@@ -1008,13 +1095,13 @@ def workflow_canary_suite_artifact() -> dict[str, object]:
     return {
         "schema": "zipml.rlm_workflow_canary.v1",
         "scenario": "all",
-        "scenario_count": 3,
+        "scenario_count": 4,
         "passed": True,
         "metrics": {
-            "scenario_count": 3,
-            "passed_scenarios": 3,
-            "steps": 19,
-            "passed_steps": 19,
+            "scenario_count": 4,
+            "passed_scenarios": 4,
+            "steps": 24,
+            "passed_steps": 24,
             "exact_match_rate": 1.0,
             "tool_name_match_rate": 1.0,
             "argument_match_rate": 1.0,
@@ -1033,8 +1120,8 @@ def test_workflow_canary_result_verifier_accepts_promoted_suite_shape() -> None:
     verification = workflow_canary.verify_canary_result(workflow_canary_suite_artifact())
 
     assert verification["ok"] is True
-    assert verification["scenario_count"] == 3
-    assert verification["steps"] == 19
+    assert verification["scenario_count"] == 4
+    assert verification["steps"] == 24
     assert verification["observed_expected_failures"] == 2
     assert verification["failures"] == []
 
