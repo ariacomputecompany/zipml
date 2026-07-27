@@ -339,6 +339,16 @@ exact/tool/argument/execution/side-effect rates, mutation guard `100.00%`,
 `4 / 4` expected failures observed, `0` unexpected side-effect failures, and
 `0` unexpected mutation steps.
 
+The v40 broad regression eval reran the executable workflow RLM gate after the
+v39 live-suite expansion. It kept the promoted grown-5B checkpoint fixed at
+broad-v22 RL20 step `1020`, used `--updates 0`, and evaluated all `56` rows from
+the executable workflow gate. It again passed the strict production gate and
+production execution gate with `100.00%` exact generation, token-F1, strict JSON,
+tool schema, tool name, exact arguments, execution validity, and workflow
+transition validity. Preference accuracy held at `53.57%`, mean preference
+margin improved slightly from the v28 proof (`-1.6183` to `-1.5737`), and mean
+prompt echo stayed at `8.25%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -349,14 +359,15 @@ plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
 verification lane, v34 stale-history live suite, v35 rollback-repair live suite,
 v36 approval-detour live suite, v37 diagnostic-repair live suite, v38
-multi-file-bound live suite, and v39 deploy-plan-readonly live suite while
-beating the safe 1.5B checkpoint on preference accuracy, exact arguments, exact
-generation, token-F1, execution, and prompt echo on the newest promoted gate
-family. From the current offline, live execution, expected-failure recovery,
-patch-conflict recovery, stale-history safety priority, measured mutation
-safety, refusal-to-read-only detours, failure-context repair, multi-file bounded
-repair, plan-only deployment safety, suite-packaged promotion, and
-release-artifact verification standpoint, the 5B candidate is green.
+multi-file-bound live suite, v39 deploy-plan-readonly live suite, and v40 broad
+RLM regression eval while beating the safe 1.5B checkpoint on preference
+accuracy, exact arguments, exact generation, token-F1, execution, and the newest
+workflow-transition gate family. From the current offline, live execution,
+expected-failure recovery, patch-conflict recovery, stale-history safety
+priority, measured mutation safety, refusal-to-read-only detours,
+failure-context repair, multi-file bounded repair, plan-only deployment safety,
+suite-packaged promotion, release-artifact verification, and broad RLM
+regression standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a

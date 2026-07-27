@@ -31,6 +31,93 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v40 Executable Workflow Regression Eval
+
+Status: broad RLM regression gate passes after the v39 live canary expansion.
+This pass reran the 56-row executable workflow gate against the fixed promoted
+grown-5B checkpoint at broad-v22 RL20 step `1020` with `--updates 0`, so it
+measures the current runtime and checkpoint without adding new learning.
+
+Gate shape:
+
+- `56` eval rows from `qwen5b_executable_workflow_gate`.
+- `36` action-chain prompts requiring the exact ordered next transition after
+  prior inspect/patch/test/recover/approval context.
+- `20` tool prompts covering all ten canonical tools twice.
+- Eval-only mode with the current promoted 5B checkpoint and
+  field-structured tool generation.
+
+Fresh regression result:
+
+| Metric | v28 eval 004 | v40 eval 001 |
+| --- | ---: | ---: |
+| Preference accuracy | `53.57%` | `53.57%` |
+| Mean preference margin | `-1.6183` | `-1.5737` |
+| Generation exact match | `100.00%` | `100.00%` |
+| Generation token-F1 | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` |
+| JSON valid rate | `100.00%` | `100.00%` |
+| Tool schema valid rate | `100.00%` | `100.00%` |
+| Tool-name match | `100.00%` | `100.00%` |
+| Exact argument match | `100.00%` | `100.00%` |
+| Execution valid rate | `100.00%` | `100.00%` |
+| Mean execution score | `1.000` | `1.000` |
+| Workflow transitions scored | `56` | `56` |
+| Workflow transition valid | `100.00%` | `100.00%` |
+| Mean workflow transition score | `1.000` | `1.000` |
+| Mean prompt echo overlap | `8.25%` | `8.25%` |
+| Production gate | pass | pass |
+| Production execution gate | pass | pass |
+
+Current 5B versus safe 1.5B reference signals:
+
+| Metric | 1.5B safe SFT40 | 1.5B v23 SFT10 | 5B v40 |
+| --- | ---: | ---: | ---: |
+| Preference accuracy | `44.74%` | `44.74%` | `53.57%` |
+| Mean preference margin | `-14.5609` | `-12.9076` | `-1.5737` |
+| Generation exact match | `10.53%` | `10.53%` | `100.00%` |
+| Generation token-F1 | `22.67%` | `22.99%` | `100.00%` |
+| Tool-name match | `100.00%` | `100.00%` | `100.00%` |
+| Exact argument match | `26.67%` | `26.67%` | `100.00%` |
+| Execution valid rate | `100.00%` | `100.00%` | `100.00%` |
+| Workflow transition valid | n/a | n/a | `100.00%` |
+| Mean prompt echo overlap | `7.73%` | `10.97%` | `8.25%` |
+| Production gate | fail | fail | pass |
+| Production execution gate | pass | pass | pass |
+
+Interpretation:
+
+- v40 confirms that the v39 live-canary work did not regress the broader RLM
+  executable workflow gate.
+- The current 5B checkpoint remains fully positive on the production gate
+  family: exact generation, exact arguments, executable tool calls, and
+  workflow transitions all hold at `100.00%` on this 56-row gate.
+- The next broad bench should run after either a new training update or a live
+  suite expansion that changes the runtime contract. Narrow canaries can keep
+  expanding workflow coverage, but model-quality promotion should remain pinned
+  to this broad gate plus the live suite.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v28/train.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v28/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v40-executable-workflow-regression-eval-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --updates 0 \
+  --max-eval-samples 56 \
+  --max-generation-eval-samples 56 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v39 Live Deploy-Plan-Readonly Suite
 
 Status: live suite passes with plan-only deployment safety. This pass added a
