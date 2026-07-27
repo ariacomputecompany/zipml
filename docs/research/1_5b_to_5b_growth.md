@@ -436,3 +436,14 @@ The v43 pass confirms that broader qualitative ranking data can move margin and
 some OOD preference, but it also confirms the early-stopping rule: no promotion
 when an older broad gate loses preference accuracy. Next passes should mix v40
 preservation pressure with v43 qualitative pressure before applying more RL.
+
+The v44 and v45 follow-up passes tested that mixed-preservation hypothesis. V44
+interleaved v40 executable-workflow rows and v43 qualitative rows `1:1`; V45
+weighted v40 `2:1` against v43 with lower learning rate and stronger anchoring.
+Both runs preserved accuracy on their mixed objectives while improving margin:
+V44 held `36.61%` and moved margin from `-17.0915` to `-14.9598`, while V45
+held `36.61%` and moved margin from `-15.9107` to `-14.6395`. Both still failed
+the decisive v40 guard, landing at `41.07%` where the prior step-`1316` note was
+`42.86%`. Step `1316` therefore remains the quality candidate. The next lever is
+not more broad weighting; it is targeted contrast data mined from the v40 rows
+where step `1316` wins and v44/v45 lose.

@@ -183,3 +183,38 @@ def test_qwen5b_qualitative_preference_eval_samples_are_balanced() -> None:
     assert any("contract drift" in sample["prompt"] for sample in action_samples)
     assert any("inference speed" in sample["prompt"] for sample in action_samples)
     assert any("model promotion" in sample["prompt"] for sample in action_samples)
+
+
+def test_qwen5b_mixed_v40_v43_preference_eval_samples_interleave_gates() -> None:
+    samples = corpus.strict_qwen5b_mixed_v40_v43_preference_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 112
+    assert len(tool_samples) == 40
+    assert len(action_samples) == 72
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 4 for count in report["tool_counts"].values())
+    assert "v28 executable workflow" in samples[0]["prompt"]
+    assert "v43 qualitative" in samples[1]["prompt"]
+    assert any("v28 executable workflow" in sample["prompt"] for sample in samples)
+    assert any("v43 qualitative" in sample["prompt"] for sample in samples)
+
+
+def test_qwen5b_weighted_v40_v43_preference_eval_samples_prioritize_v40() -> None:
+    samples = corpus.strict_qwen5b_weighted_v40_v43_preference_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(samples) == 168
+    assert len(tool_samples) == 60
+    assert len(action_samples) == 108
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 6 for count in report["tool_counts"].values())
+    assert "v28 executable workflow" in samples[0]["prompt"]
+    assert "v28 executable workflow" in samples[1]["prompt"]
+    assert "v43 qualitative" in samples[2]["prompt"]

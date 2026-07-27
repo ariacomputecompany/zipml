@@ -31,6 +31,60 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v44/v45 Mixed Preservation Attempts
+
+Status: mixed preservation gates added; no promotion. These passes tested
+whether the v43 qualitative-margin gain could be kept while restoring the v40
+executable-workflow preference accuracy that blocked step `1612` promotion.
+
+Code/data changes:
+
+- Added `qwen5b_mixed_v40_v43_preference_gate`, which interleaves v40 and v43
+  rows `1:1` for `112` total rows.
+- Added `qwen5b_weighted_v40_v43_preference_gate`, which weights v40
+  preservation `2:1` against v43 qualitative pressure for `168` source rows.
+  After sequence filtering, the v45 HF run used `112` train/eval tasks.
+- Added corpus tests for row counts, canonical tool coverage, and ordering for
+  both mixed gates.
+
+V44 `1:1` mixed continuation:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-mixed-v40-v43-pref-rl-001`.
+- Started from v42 quality-candidate step `1316`.
+- Trained `6` updates with `1.0e-5` LR, `0.03` KL, `0.40` SFT anchor,
+  `0.60` negative-sample weight, and `0.30` execution reward.
+- Best selector chose step `1532`.
+
+| Gate | Step 1316 baseline | V44 selected step 1532 | Decision |
+| --- | ---: | ---: | --- |
+| mixed v40/v43 preference | `36.61%`, margin `-17.0915` | `36.61%`, margin `-14.9598` | mixed accuracy preserved, margin improved |
+| v40 preference-only | prior note: `42.86%`, margin `-10.5179` | `41.07%`, margin `-8.6183` | v40 accuracy still regressed |
+| v43 fixed-prompt preference-only | step 1316: `42.86%`, margin `-15.0312` | `42.86%`, margin `-12.9464` | v43 accuracy preserved, margin improved |
+
+V45 `2:1` weighted preservation continuation:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v45-weighted-v40-v43-pref-rl-001`.
+- Started from v42 quality-candidate step `1316`.
+- Trained `4` updates with `8e-6` LR, `0.035` KL, `0.45` SFT anchor,
+  `0.60` negative-sample weight, `0.30` execution reward, and fewer rollout
+  generations.
+- Best selector chose final step `1460`.
+
+| Gate | Step 1316 baseline | V45 selected step 1460 | Decision |
+| --- | ---: | ---: | --- |
+| weighted v40/v43 preference | `36.61%`, margin `-15.9107` | `36.61%`, margin `-14.6395` | weighted accuracy preserved, margin improved |
+| v40 preference-only | prior note: `42.86%`, margin `-10.5179` | `41.07%`, margin `-9.5268` | v40 accuracy still regressed |
+
+Interpretation:
+
+- Both mixed schedules produced the desired aggregate shape: preference accuracy
+  did not drop on the mixed objective and margins improved materially.
+- Neither schedule restored the older v40 preference accuracy. More weighting is
+  not the right next lever by itself.
+- The next optimization should mine the v40 false-choice rows where step `1316`
+  wins and v44/v45 lose, then add targeted contrast rows for those exact
+  action/tool confusions before another short RL pass.
+
 ### 2026-07-27 - HF Qwen 5B v3 v43 Qualitative Preference Gate
 
 Status: new gate and training signal added; no promotion. This pass adds a

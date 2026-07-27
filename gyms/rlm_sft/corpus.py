@@ -549,6 +549,8 @@ def main() -> int:
             "qwen5b_executable_workflow_gate",
             "qwen5b_executable_workflow_gate_v2",
             "qwen5b_qualitative_preference_gate",
+            "qwen5b_mixed_v40_v43_preference_gate",
+            "qwen5b_weighted_v40_v43_preference_gate",
         ],
         default="full",
         help=(
@@ -606,6 +608,8 @@ def main() -> int:
     qwen5b_executable_workflow_eval_samples = strict_qwen5b_executable_workflow_eval_samples()
     qwen5b_executable_workflow_v2_eval_samples = strict_qwen5b_executable_workflow_v2_eval_samples()
     qwen5b_qualitative_preference_eval_samples = strict_qwen5b_qualitative_preference_eval_samples()
+    qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
+    qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
     tool_samples.extend(canonical_tools)
     tool_samples.extend(strict_tools)
     tool_samples.extend(intent_contrast_tools)
@@ -664,6 +668,8 @@ def main() -> int:
         "qwen5b_executable_workflow_gate",
         "qwen5b_executable_workflow_gate_v2",
         "qwen5b_qualitative_preference_gate",
+        "qwen5b_mixed_v40_v43_preference_gate",
+        "qwen5b_weighted_v40_v43_preference_gate",
     }:
         train_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -711,6 +717,16 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_qualitative_preference_eval_samples
         ]
+    elif args.focus == "qwen5b_mixed_v40_v43_preference_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_mixed_v40_v43_preference_eval_samples
+        ]
+    elif args.focus == "qwen5b_weighted_v40_v43_preference_gate":
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_weighted_v40_v43_preference_eval_samples
+        ]
     else:
         eval_samples = [
             *STRICT_TOOL_EVAL_SAMPLES,
@@ -751,6 +767,8 @@ def main() -> int:
         "strict_qwen5b_executable_workflow_eval_samples": len(qwen5b_executable_workflow_eval_samples),
         "strict_qwen5b_executable_workflow_v2_eval_samples": len(qwen5b_executable_workflow_v2_eval_samples),
         "strict_qwen5b_qualitative_preference_eval_samples": len(qwen5b_qualitative_preference_eval_samples),
+        "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
+        "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
         "strict_tool_variant_contexts": len(STRICT_TOOL_VARIANT_CONTEXTS),
         "strict_tool_eval_samples": len(STRICT_TOOL_EVAL_SAMPLES),
         "hard_train_samples": len(HARD_TRAIN_SAMPLES),
@@ -2923,6 +2941,33 @@ def strict_qwen5b_qualitative_preference_eval_samples() -> list[dict[str, Any]]:
             row["tool"] = sample["tool"]
             row["arguments"] = sample["arguments"]
         rows.append(row)
+    return rows
+
+
+def strict_qwen5b_mixed_v40_v43_preference_eval_samples() -> list[dict[str, Any]]:
+    """Interleave broad executable preservation with qualitative pressure."""
+    v40_rows = strict_qwen5b_executable_workflow_eval_samples()
+    v43_rows = strict_qwen5b_qualitative_preference_eval_samples()
+    if len(v40_rows) != len(v43_rows):
+        raise ValueError("v40 and v43 gates must stay size-matched for mixed training")
+    rows: list[dict[str, Any]] = []
+    for v40_row, v43_row in zip(v40_rows, v43_rows, strict=True):
+        rows.append(dict(v40_row))
+        rows.append(dict(v43_row))
+    return rows
+
+
+def strict_qwen5b_weighted_v40_v43_preference_eval_samples() -> list[dict[str, Any]]:
+    """Weight v40 preservation twice as heavily as v43 qualitative pressure."""
+    v40_rows = strict_qwen5b_executable_workflow_eval_samples()
+    v43_rows = strict_qwen5b_qualitative_preference_eval_samples()
+    if len(v40_rows) != len(v43_rows):
+        raise ValueError("v40 and v43 gates must stay size-matched for weighted training")
+    rows: list[dict[str, Any]] = []
+    for index, (v40_row, v43_row) in enumerate(zip(v40_rows, v43_rows, strict=True)):
+        rows.append(dict(v40_row))
+        rows.append(dict(v40_rows[(index + 17) % len(v40_rows)]))
+        rows.append(dict(v43_row))
     return rows
 
 
