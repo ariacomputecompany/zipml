@@ -16,6 +16,7 @@ from .models import (
     PreferenceSessionState,
     PreferenceStartSessionPayload,
     PreferenceWriteCheckpointPayload,
+    RlPublishExportPayload,
     RlPublishPolicyPayload,
     RlRestoreCheckpointPayload,
     RlRunUpdatePayload,
@@ -658,11 +659,20 @@ class TrainerWorkerRuntime:
         }
 
     def _publish_export(self, session_id: str | None, payload: JsonDict) -> JsonDict:
-        trainer_payload = self._require_trainer_payload(payload, "sft")
-        return self.sft.publish_export(
-            session_id,
-            SftPublishExportPayload.from_json(trainer_payload),
-        )
+        trainer_payload = self._trainer_payload(payload)
+        if trainer_payload is None:
+            raise ValueError("request requires trainer_kind=sft or trainer_kind=rl")
+        if trainer_payload.trainer_kind == "sft":
+            return self.sft.publish_export(
+                session_id,
+                SftPublishExportPayload.from_json(trainer_payload.body),
+            )
+        if trainer_payload.trainer_kind == "rl":
+            return self.rl.publish_export(
+                session_id,
+                RlPublishExportPayload.from_json(trainer_payload.body),
+            )
+        raise ValueError("publish_export currently requires trainer_kind=sft or trainer_kind=rl")
 
     def _publish_metrics(self, session_id: str | None, payload: JsonDict) -> JsonDict:
         trainer_payload = self._trainer_payload(payload)

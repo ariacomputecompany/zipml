@@ -447,3 +447,23 @@ the decisive v40 guard, landing at `41.07%` where the prior step-`1316` note was
 `42.86%`. Step `1316` therefore remains the quality candidate. The next lever is
 not more broad weighting; it is targeted contrast data mined from the v40 rows
 where step `1316` wins and v44/v45 lose.
+
+## Production Export Boundary
+
+The grown 5B base artifact is the serving model body: sharded HF safetensors and
+config that a SOCK/vLLM endpoint can load as the base model. The RLM training
+checkpoint is a learned adapter/training-state artifact until it is exported.
+
+ZipML now treats that handoff as a first-class production runtime operation.
+`publish_export` accepts `trainer_kind=rl` alongside the existing SFT path. For
+HF causal-LM adapter RL sessions it emits an `adapter_checkpoint` artifact with
+`model_format=hf_lora_adapter_state_dict`, containing the adapter state,
+adapter metadata, tokenizer, export metadata, publication assets, and the asset
+manifest/contract. Native decoder RL sessions can export a `policy_checkpoint`
+as a `torch_state_dict` artifact.
+
+This means the practical serving path is now explicit: load the grown 5B base in
+SOCK/vLLM, then attach the exported ZipML adapter artifact for the selected RLM
+checkpoint. A future merged-weight export can still be added for single-artifact
+deployment, but it is no longer required to preserve the trained policy across
+the production handoff.

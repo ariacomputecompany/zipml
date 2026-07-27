@@ -2690,6 +2690,47 @@ class TrainerWorkerRuntimeTests(unittest.TestCase):
             self.assertTrue((publication_dir / "adapter.pt").exists())
             self.assertTrue((publication_dir / "asset_manifest.json").exists())
 
+            export = runtime.handle_request(
+                {
+                    "request_id": "req-export-hf-rl",
+                    "session_id": session_id,
+                    "method": "publish_export",
+                    "payload": {
+                        "trainer_kind": "rl",
+                        "export": {
+                            "publication_id": "pub-hf-rl-export-1",
+                            "artifact_id": "export-hf-rl-1",
+                            "artifact_kind": "adapter_checkpoint",
+                            "model_version_id": "model-v1",
+                            "adapter_version_id": "adapter-v1",
+                            "checkpoint_id": "ckpt-hf-rl-1",
+                            "training_state_path": checkpoint["payload"]["checkpoint_path"],
+                            "publication_assets": [],
+                        },
+                    },
+                }
+            )
+            self.assertTrue(export["success"], export)
+            export_dir = root / "artifacts" / "exports" / "export-hf-rl-1"
+            export_payload = torch.load(
+                export_dir / "model.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            self.assertEqual(export_payload["trainer_kind"], "rl")
+            self.assertEqual(export_payload["model_family"], "hf_causal_lm")
+            self.assertEqual(export_payload["update_mode"], "adapter")
+            self.assertEqual(export_payload["adapter_config"]["adapter_version_id"], "adapter-v1")
+            for name, expected in checkpoint_payload["adapter_state"].items():
+                self.assertTrue(torch.equal(export_payload["state"][name], expected), name)
+            export_json = json.loads((export_dir / "export.json").read_text(encoding="utf-8"))
+            self.assertEqual(export_json["trainer_kind"], "rl")
+            self.assertEqual(export_json["model_format"], "hf_lora_adapter_state_dict")
+            self.assertEqual(export_json["artifact_kind"], "adapter_checkpoint")
+            self.assertTrue((export_dir / "tokenizer" / "tokenizer.json").exists())
+            self.assertTrue((export_dir / "adapter.json").exists())
+            self.assertTrue((export_dir / "asset_manifest.json").exists())
+
     @unittest.skipUnless(vendored_hf_sft_is_available(), "vendored HF SFT runtime is not active")
     def test_hf_causal_lm_quantized_loader_requires_bitsandbytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

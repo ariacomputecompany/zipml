@@ -461,6 +461,15 @@ class RlPublishPolicyPayload:
 
 
 @dataclass(slots=True)
+class RlPublishExportPayload:
+    export: JsonDict
+
+    @classmethod
+    def from_json(cls, payload: JsonDict) -> RlPublishExportPayload:
+        return cls(export=dict(payload["export"]))
+
+
+@dataclass(slots=True)
 class RolloutStartSessionPayload:
     request: JsonDict
     assets: JsonDict

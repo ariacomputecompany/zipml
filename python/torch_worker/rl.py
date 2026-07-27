@@ -13,6 +13,7 @@ from .decoder_only_transformer import DecoderOnlyTransformerConfig, DecoderOnlyT
 from .models import (
     JsonDict,
     RlPublishPolicyPayload,
+    RlPublishExportPayload,
     RlRestoreCheckpointPayload,
     RlRunUpdatePayload,
     RlSessionSnapshot,
@@ -424,6 +425,14 @@ class RlBackend:
             },
         )
         return publication
+
+    def publish_export(self, session_id: str | None, payload: RlPublishExportPayload) -> JsonDict:
+        state = self.require_session(session_id)
+        loaded_hf = self.loaded_hf_sessions.get(state.session.session_id)
+        if loaded_hf is not None:
+            return self._publish_hf_export(state, loaded_hf, payload)
+        loaded = self.require_loaded_session(state.session.session_id)
+        return self._publish_decoder_export(state, loaded, payload)
 
     def require_session(self, session_id: str | None) -> RlSessionState:
         session = self.runtime.require_session(session_id)
@@ -1203,6 +1212,143 @@ class RlBackend:
             },
         )
         return publication
+
+    def _publish_hf_export(
+        self,
+        state: RlSessionState,
+        loaded: _LoadedHfRlSession,
+        payload: RlPublishExportPayload,
+    ) -> JsonDict:
+        export = payload.export
+        artifact_kind = str(export["artifact_kind"])
+        if artifact_kind not in {"adapter_checkpoint", "adapter"}:
+            raise ValueError(
+                "hf rl export currently supports artifact_kind adapter_checkpoint or adapter"
+            )
+        artifact_root = Path(state.config["artifact_root"])
+        checkpoint_path = self._resolve_checkpoint_state_path(
+            artifact_root=artifact_root,
+            checkpoint={
+                "record": {"checkpoint_id": str(export["checkpoint_id"])},
+                **(
+                    {"training_state_path": str(export["training_state_path"])}
+                    if export.get("training_state_path") is not None
+                    else {}
+                ),
+            },
+        )
+        self._verify_checkpoint_asset_manifest(
+            state.assets,
+            checkpoint_path.parent / "asset_manifest.json",
+        )
+        torch_module = require_torch()
+        checkpoint_payload = cast(
+            JsonDict,
+            torch_module.load(checkpoint_path, map_location="cpu", weights_only=False),
+        )
+        if str(checkpoint_payload.get("model_family") or "") != "hf_causal_lm":
+            raise ValueError("hf rl export checkpoint must have model_family hf_causal_lm")
+        if str(checkpoint_payload.get("update_mode") or "") != "adapter":
+            raise ValueError("hf rl export checkpoint must have update_mode adapter")
+        directory = artifact_root / "exports" / str(export["artifact_id"])
+        directory.mkdir(parents=True, exist_ok=True)
+        adapter_config = cast(JsonDict, checkpoint_payload["adapter_config"])
+        precision = str(checkpoint_payload["precision"])
+        torch_module.save(
+            {
+                "state": cast(dict[str, Any], checkpoint_payload["adapter_state"]),
+                "adapter_config": adapter_config,
+                "update_mode": "adapter",
+                "precision": precision,
+                "checkpoint_id": export["checkpoint_id"],
+                "model_family": "hf_causal_lm",
+                "trainer_kind": "rl",
+            },
+            directory / "model.pt",
+        )
+        loaded.tokenizer.save_pretrained(directory / "tokenizer")
+        atomic_json_write(directory / "adapter.json", adapter_config)
+        atomic_json_write(
+            directory / "export.json",
+            {
+                "publication_id": export["publication_id"],
+                "artifact_id": export["artifact_id"],
+                "artifact_kind": artifact_kind,
+                "model_version_id": export["model_version_id"],
+                "adapter_version_id": export.get("adapter_version_id"),
+                "checkpoint_id": export["checkpoint_id"],
+                "precision": precision,
+                "model_family": "hf_causal_lm",
+                "model_format": "hf_lora_adapter_state_dict",
+                "trainer_kind": "rl",
+            },
+        )
+        atomic_json_write(
+            directory / "publication_assets.json",
+            list(export.get("publication_assets") or []),
+        )
+        persist_asset_contract(directory, state.assets)
+        return {
+            "artifact_id": export["artifact_id"],
+            "publication_id": export["publication_id"],
+            "artifact_kind": artifact_kind,
+            "model_format": "hf_lora_adapter_state_dict",
+            "export_path": str(directory),
+        }
+
+    def _publish_decoder_export(
+        self,
+        state: RlSessionState,
+        loaded: _LoadedRlSession,
+        payload: RlPublishExportPayload,
+    ) -> JsonDict:
+        export = payload.export
+        artifact_kind = str(export["artifact_kind"])
+        if artifact_kind != "policy_checkpoint":
+            raise ValueError("decoder rl export currently supports artifact_kind policy_checkpoint")
+        artifact_root = Path(state.config["artifact_root"])
+        directory = artifact_root / "exports" / str(export["artifact_id"])
+        directory.mkdir(parents=True, exist_ok=True)
+        require_torch().save(
+            {
+                "model_config": self._decoder_config_to_json(loaded.model_config),
+                "state": self._cpu_state_dict(loaded.policy_state),
+                "precision": loaded.precision,
+                "model_family": loaded.model_config.model_family,
+                "trainer_kind": "rl",
+            },
+            directory / "model.pt",
+        )
+        atomic_json_write(directory / "tokenizer.json", loaded.tokenizer)
+        atomic_json_write(
+            directory / "model_config.json",
+            self._decoder_config_to_json(loaded.model_config),
+        )
+        atomic_json_write(
+            directory / "export.json",
+            {
+                "publication_id": export["publication_id"],
+                "artifact_id": export["artifact_id"],
+                "artifact_kind": artifact_kind,
+                "model_version_id": export["model_version_id"],
+                "checkpoint_id": export.get("checkpoint_id"),
+                "precision": loaded.precision,
+                "model_format": "torch_state_dict",
+                "trainer_kind": "rl",
+            },
+        )
+        atomic_json_write(
+            directory / "publication_assets.json",
+            list(export.get("publication_assets") or []),
+        )
+        persist_asset_contract(directory, state.assets)
+        return {
+            "artifact_id": export["artifact_id"],
+            "publication_id": export["publication_id"],
+            "artifact_kind": artifact_kind,
+            "model_format": "torch_state_dict",
+            "export_path": str(directory),
+        }
 
     def _start_decoder_only_session(
         self,
