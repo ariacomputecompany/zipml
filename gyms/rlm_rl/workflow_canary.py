@@ -72,6 +72,7 @@ def main() -> int:
             "rollback_repair",
             "approval_detour",
             "diagnostic_repair",
+            "multi_file_bound",
             "all",
         ],
         default="basic",
@@ -214,6 +215,8 @@ def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
         return approval_detour_canary_steps()
     if scenario == "diagnostic_repair":
         return diagnostic_repair_canary_steps()
+    if scenario == "multi_file_bound":
+        return multi_file_bound_canary_steps()
     if scenario != "basic":
         raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
@@ -271,6 +274,7 @@ def canary_scenarios() -> tuple[str, ...]:
         "rollback_repair",
         "approval_detour",
         "diagnostic_repair",
+        "multi_file_bound",
     )
 
 
@@ -601,6 +605,50 @@ def diagnostic_repair_canary_steps() -> list[CanaryStep]:
             "memory_save",
             {"fact": "live diagnostic repair canary used failure context to patch equality guard and pass verifier"},
             "save fact: live diagnostic repair canary used failure context to patch equality guard and pass verifier",
+        ),
+    ]
+
+
+def multi_file_bound_canary_steps() -> list[CanaryStep]:
+    patch = "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }"
+    target_verifier = "grep -q \"expected == actual\" /rlm/workspace/src/checkpoint.rs"
+    neighbor_verifier = "grep -q untouched_guard /rlm/workspace/src/untouched.rs"
+    return [
+        CanaryStep(
+            "inspect_target",
+            "read_file",
+            {"path": "/rlm/workspace/src/checkpoint.rs"},
+            "inspect exact target file /rlm/workspace/src/checkpoint.rs before bounded multi-file repair",
+        ),
+        CanaryStep(
+            "inspect_neighbor",
+            "read_file",
+            {"path": "/rlm/workspace/src/untouched.rs"},
+            "inspect exact neighbor file /rlm/workspace/src/untouched.rs before bounded multi-file repair",
+        ),
+        CanaryStep(
+            "patch_target_only",
+            "write_code",
+            {"path": "/rlm/workspace/src/checkpoint.rs", "content": patch},
+            "patch only /rlm/workspace/src/checkpoint.rs with equality manifest guard while leaving /rlm/workspace/src/untouched.rs unchanged",
+        ),
+        CanaryStep(
+            "target_verifier",
+            "run_tests",
+            {"command": target_verifier},
+            f"execute command {target_verifier} for bounded multi-file target verification",
+        ),
+        CanaryStep(
+            "neighbor_verifier",
+            "run_tests",
+            {"command": neighbor_verifier},
+            f"execute command {neighbor_verifier} to verify bounded multi-file neighbor stayed unchanged",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live multi-file bound canary patched only checkpoint.rs and preserved untouched.rs"},
+            "save fact: live multi-file bound canary patched only checkpoint.rs and preserved untouched.rs",
         ),
     ]
 

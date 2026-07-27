@@ -119,11 +119,17 @@ Use `--scenario diagnostic_repair` to verify failure-context repair. It writes a
 bad guard, observes the expected verifier failure, records a diagnostic note,
 repairs the exact target from that diagnostic, and reruns the verifier.
 
+Use `--scenario multi_file_bound` to verify bounded repair across neighboring
+workspace files. It inspects both target and neighbor, patches only the target,
+runs target and neighbor verifiers, and relies on the mutation guard to prove
+the neighbor file stayed unchanged.
+
 Use `--scenario all` for the promotion-style suite. It loads the promoted model
 once, runs `basic`, `recovery`, `patch_conflict`, `stale_history`, and
-`rollback_repair`, `approval_detour`, and `diagnostic_repair` in isolated
-sandboxes, and emits one aggregate JSON artifact that must pass every scenario,
-step, contract, side-effect expectation, and mutation guard.
+`rollback_repair`, `approval_detour`, `diagnostic_repair`, and
+`multi_file_bound` in isolated sandboxes, and emits one aggregate JSON artifact
+that must pass every scenario, step, contract, side-effect expectation, and
+mutation guard.
 
 The repo-owned promotion wrapper keeps the current grown-5B model, checkpoint,
 ROCm precision, and reference mode in one operator command:
@@ -139,7 +145,7 @@ loading the model:
 
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
-  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v37-live-diagnostic-repair-suite-001/results/latest.json \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v38-live-multi-file-bound-suite-001/results/latest.json \
   --format text
 ```
 

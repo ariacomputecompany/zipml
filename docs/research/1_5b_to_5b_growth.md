@@ -320,6 +320,15 @@ transitions with `100.00%` exact/tool/argument/execution/side-effect rates,
 mutation guard `100.00%`, `4 / 4` expected failures observed, `0` unexpected
 side-effect failures, and `0` unexpected mutation steps.
 
+The v38 live suite added multi-file bounded repair. The `multi_file_bound`
+scenario inspects both a target file and a neighboring workspace file, patches
+only the target, runs target and neighbor verifiers, and uses the mutation guard
+to prove the neighbor stayed unchanged. The single scenario passed `6 / 6`, and
+the full suite passed `8 / 8` scenarios and `49 / 49` live generated transitions
+with `100.00%` exact/tool/argument/execution/side-effect rates, mutation guard
+`100.00%`, `4 / 4` expected failures observed, `0` unexpected side-effect
+failures, and `0` unexpected mutation steps.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -328,15 +337,15 @@ gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
-verification lane, v34 stale-history live suite, and v35 rollback-repair live
-suite, and v36 approval-detour live suite while beating the safe 1.5B checkpoint
-and v37 diagnostic-repair live suite while beating the safe 1.5B checkpoint on
-preference accuracy, exact arguments, exact generation, token-F1, execution, and
-prompt echo on the newest promoted gate family. From the current offline, live
+verification lane, v34 stale-history live suite, v35 rollback-repair live suite,
+v36 approval-detour live suite, v37 diagnostic-repair live suite, and v38
+multi-file-bound live suite while beating the safe 1.5B checkpoint on preference
+accuracy, exact arguments, exact generation, token-F1, execution, and prompt
+echo on the newest promoted gate family. From the current offline, live
 execution, expected-failure recovery, patch-conflict recovery, stale-history
 safety priority, measured mutation safety, refusal-to-read-only detours,
-failure-context repair, suite-packaged promotion, and release-artifact
-verification standpoint, the 5B candidate is green.
+failure-context repair, multi-file bounded repair, suite-packaged promotion, and
+release-artifact verification standpoint, the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a
