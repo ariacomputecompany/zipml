@@ -4297,3 +4297,42 @@ now often repeats the anchored action stem or emits malformed tool JSON. The
 next training lever should be anti-repeat/step-grammar supervision and stricter
 field-structured tool continuation, then a guarded broad rerun only if exact
 free-generation and argument fidelity move without hurting v40/v41/live floors.
+
+### 2026-07-27 - 5B v48 Anti-Repeat Continuation Budget
+
+Status: decode contract improved materially. Not promoted.
+
+V48 removes the numeric `emit_exact_steps=<n>` attractor from continuation
+prompts and replaces it with semantic anchors: `first_step`, `next_step`,
+`final_step`, `no_repeat_steps`, and a small `continuation_budget=8` for action
+chains. The SFT generation path now honors the explicit two-step anchor for
+`chain_continue ... response_tokens:` prompts and caps continuation tokens when
+the prompt declares a budget.
+
+Focused verification:
+
+- V48 corpus materialized with `112` train samples and `56` held-out eval
+  samples.
+- Focused corpus/policy checks and direct worker prefix/budget checks passed.
+- Compact ROCm SFT smoke ran from v42 step `1316` on a 16-row held-out slice.
+
+Comparison across the continuation-control slice:
+
+| Metric | v47 first-step baseline | v48 two-step baseline | v48 budgeted baseline | v48 budgeted step 1 |
+| --- | ---: | ---: | ---: | ---: |
+| Mean loss | `3.9050` | `2.8981` | `2.9057` | `2.9005` |
+| Perplexity | `49.6489` | `18.1388` | `18.2775` | `18.1824` |
+| Token accuracy | `39.43%` | `50.36%` | `50.36%` | `50.12%` |
+| Exact generation | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+| Mean token-F1 | `20.64%` | `28.79%` | `36.52%` | `36.74%` |
+| Prompt echo | `9.94%` | `17.62%` | `10.34%` | `13.46%` |
+| Repeat collapse | `50.00%` | `43.75%` | `0.00%` | `0.00%` |
+| JSON/tool exactness | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
+
+Interpretation: the budgeted v48 decode contract is the current winner for
+free action-chain stability. It removes detected repeat collapse on this slice
+and pushes token-F1 to `36.52%` before training, a `+77%` relative lift over the
+v47 first-step baseline. The one-step SFT update improves token-F1 only
+slightly but worsens prompt echo, so the safe selected snapshot for this pass is
+the v48 budgeted baseline contract, not the SFT step-1 adapter. The remaining
+blocking gaps are exact middle-step completion and valid structured tool JSON.

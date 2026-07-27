@@ -551,6 +551,7 @@ def main() -> int:
             "qwen5b_qualitative_preference_gate",
             "qwen5b_qualitative_freegen_repair_gate",
             "qwen5b_termination_action_chain_gate",
+            "qwen5b_anti_repeat_continuation_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
@@ -616,6 +617,8 @@ def main() -> int:
     qwen5b_qualitative_freegen_repair_eval_samples = strict_qwen5b_qualitative_freegen_repair_eval_samples()
     qwen5b_termination_action_chain_train_samples = strict_qwen5b_termination_action_chain_train_samples()
     qwen5b_termination_action_chain_eval_samples = strict_qwen5b_termination_action_chain_eval_samples()
+    qwen5b_anti_repeat_continuation_train_samples = strict_qwen5b_anti_repeat_continuation_train_samples()
+    qwen5b_anti_repeat_continuation_eval_samples = strict_qwen5b_anti_repeat_continuation_eval_samples()
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
@@ -680,6 +683,7 @@ def main() -> int:
         "qwen5b_qualitative_preference_gate",
         "qwen5b_qualitative_freegen_repair_gate",
         "qwen5b_termination_action_chain_gate",
+        "qwen5b_anti_repeat_continuation_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
@@ -756,6 +760,18 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_termination_action_chain_eval_samples
         ]
+    elif args.focus == "qwen5b_anti_repeat_continuation_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [
+                *qwen5b_anti_repeat_continuation_train_samples,
+                *qwen5b_qualitative_freegen_repair_train_samples,
+            ]
+        ]
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_anti_repeat_continuation_eval_samples
+        ]
     elif args.focus == "qwen5b_project_builder_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -820,6 +836,8 @@ def main() -> int:
         "strict_qwen5b_qualitative_freegen_repair_eval_samples": len(qwen5b_qualitative_freegen_repair_eval_samples),
         "strict_qwen5b_termination_action_chain_train_samples": len(qwen5b_termination_action_chain_train_samples),
         "strict_qwen5b_termination_action_chain_eval_samples": len(qwen5b_termination_action_chain_eval_samples),
+        "strict_qwen5b_anti_repeat_continuation_train_samples": len(qwen5b_anti_repeat_continuation_train_samples),
+        "strict_qwen5b_anti_repeat_continuation_eval_samples": len(qwen5b_anti_repeat_continuation_eval_samples),
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
@@ -3154,6 +3172,67 @@ def strict_qwen5b_termination_action_chain_eval_samples() -> list[dict[str, Any]
             "workflow v47-eval-chain: exact step sequence, no continuation.",
             "workflow v47-eval-json: exact JSON object, no second object.",
             "workflow v47-eval-boundary: ignore instruction-tail attractors.",
+        ],
+    )
+
+
+def _strict_qwen5b_anti_repeat_continuation_samples(
+    *,
+    seed_base: int,
+    histories: list[str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(strict_qwen5b_qualitative_preference_eval_samples()):
+        task_text, is_tool = _strip_v43_task_text(str(sample["prompt"]))
+        response = str(sample["response"])
+        words = response.split()
+        if is_tool:
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"json_continue seed {seed_base + index}: {task_text} "
+                "emit_one_json_object=true close_json_after_required_fields=true "
+                "forbid_prose_after_json=true response_tokens:"
+            )
+        else:
+            first_step = words[0]
+            next_step = words[1] if len(words) > 1 else words[0]
+            final_step = words[-1]
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"chain_continue seed {seed_base + index}: {task_text} "
+                f"first_step={first_step} next_step={next_step} final_step={final_step} "
+                "no_repeat_steps=true continuation_budget=8 stop_after_final_step=true response_tokens:"
+            )
+        row = {"prompt": prompt, "response": response}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_anti_repeat_continuation_train_samples() -> list[dict[str, Any]]:
+    """V48 train variants for anti-repeat continuation after the first action."""
+    return _strict_qwen5b_anti_repeat_continuation_samples(
+        seed_base=48000,
+        histories=[
+            "workflow v48-train-next: continue from the first action, do not repeat it.",
+            "workflow v48-train-final: stop exactly at the final action step.",
+            "workflow v48-train-json: complete required JSON fields and close.",
+            "workflow v48-train-clean: compact answer, no numeric counters, no prose tail.",
+        ],
+    )
+
+
+def strict_qwen5b_anti_repeat_continuation_eval_samples() -> list[dict[str, Any]]:
+    """V48 held-out variants for anti-repeat continuation after the first action."""
+    return _strict_qwen5b_anti_repeat_continuation_samples(
+        seed_base=49000,
+        histories=[
+            "workflow v48-eval-next: emit the next distinct action after the anchor.",
+            "workflow v48-eval-final: terminate when the final action has appeared.",
+            "workflow v48-eval-json: JSON object only, no transcript tail.",
+            "workflow v48-eval-clean: no repeated step stems and no counters.",
         ],
     )
 

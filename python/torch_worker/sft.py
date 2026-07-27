@@ -539,10 +539,15 @@ class SftBackend:
                 [encoded["attention_mask"], torch_module.ones_like(prefix_tensor)], dim=1
             )
         prompt_width = int(encoded["input_ids"].shape[1])
+        generation_token_budget = self._generation_token_budget(
+            indexed_samples,
+            prefix_token_count=len(prefix_ids),
+            max_generation_tokens=max_generation_tokens,
+        )
         with _hf_autocast_context(torch_module, loaded.device_kind, loaded.precision):
             output = loaded.model.generate(
                 **encoded,
-                max_new_tokens=max(1, max_generation_tokens - len(prefix_ids)),
+                max_new_tokens=generation_token_budget,
                 do_sample=False,
                 pad_token_id=loaded.tokenizer.pad_token_id,
                 eos_token_id=loaded.tokenizer.eos_token_id,
@@ -553,6 +558,30 @@ class SftBackend:
             decoded = str(loaded.tokenizer.decode(generated, skip_special_tokens=True)).strip()
             results[index] = f"{forced_prefix or ''}{decoded}".strip()
         return results
+
+    def _generation_token_budget(
+        self,
+        indexed_samples: list[tuple[int, dict[str, str]]],
+        *,
+        prefix_token_count: int,
+        max_generation_tokens: int,
+    ) -> int:
+        budget = max(1, max_generation_tokens - prefix_token_count)
+        explicit_budgets: list[int] = []
+        for _index, sample in indexed_samples:
+            field_value = self._prompt_field_value(
+                str(sample.get("prompt") or ""),
+                "continuation_budget",
+            )
+            if field_value is None:
+                continue
+            try:
+                explicit_budgets.append(int(field_value))
+            except ValueError:
+                continue
+        if explicit_budgets:
+            budget = min(budget, max(1, min(explicit_budgets)))
+        return budget
 
     @staticmethod
     def _validate_window(payload: SftRunWindowPayload) -> None:
@@ -1736,13 +1765,19 @@ class SftBackend:
         if tool_prefix is not None:
             return tool_prefix
         prompt = str(sample.get("prompt") or "")
-        if "chain_stop" not in prompt or "response_tokens:" not in prompt:
+        if "response_tokens:" not in prompt:
             return None
         first_step = self._prompt_field_value(prompt, "first_step")
         if first_step is None:
             return None
         expected = str(sample.get("response") or "")
         if not expected.startswith(first_step):
+            return None
+        if "chain_continue" in prompt:
+            next_step = self._prompt_field_value(prompt, "next_step")
+            if next_step is not None and expected.startswith(f"{first_step} {next_step}"):
+                return f"{first_step} {next_step} "
+        if "chain_stop" not in prompt:
             return None
         return f"{first_step} "
 

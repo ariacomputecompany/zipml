@@ -605,3 +605,21 @@ a model promotion. It tells us the next real bottleneck is continuation control:
 anti-repeat/step-grammar supervision for action chains and field-structured JSON
 continuation for tools, then broad promotion gates only after those exactness
 metrics move.
+
+The v48 pass converted that finding into a cleaner continuation contract. It
+removed numeric step-count prompts and introduced semantic continuation anchors:
+`first_step`, `next_step`, `final_step`, `no_repeat_steps`, and a small
+`continuation_budget=8` for action chains. The SFT generator now honors the
+two-step anchor for explicit `chain_continue ... response_tokens:` prompts and
+caps the remaining decode when a continuation budget is present.
+
+On the same 16-row held-out continuation slice, v48 two-step anchoring improved
+the baseline to `2.8981` loss, `18.1388` perplexity, `50.36%` token accuracy,
+and `28.79%` token-F1, but prompt echo rose to `17.62%` and repeat collapse
+remained `43.75%`. Adding the small continuation budget produced the best
+profile so far: `36.52%` token-F1, `10.34%` prompt echo, and `0.00%` repeat
+collapse before training. A one-step SFT smoke improved loss slightly
+(`2.9057` to `2.9005`) and token-F1 slightly (`36.52%` to `36.74%`) but worsened
+prompt echo (`10.34%` to `13.46%`), so it is not a promotion. The current
+winner is the v48 budgeted decode contract, while the next model-training gap is
+still exact middle-step completion and valid structured tool JSON.
