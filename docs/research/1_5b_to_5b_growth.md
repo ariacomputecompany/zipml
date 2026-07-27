@@ -367,10 +367,27 @@ runtime/checkpoint can execute fresh production workflows exactly once the
 contract surface is covered, but preference accuracy and mean margin still need
 stronger data pressure from higher-granularity production-style examples.
 
+The v42 workflow-quality pass fixed that pressure at the reward layer. For
+workflow/action-chain rows, `quality_reward` now uses workflow-transition
+validity and score before the generic token-F1 reward path, so reordered or
+partial workflow chains stay negative even when they share most target tokens.
+A 12-update continuation from broad-v22 RL20 step `1020` trained on the v41
+executable workflow V2 rows and evaluated the older v40 executable workflow
+gate with a harder `5`-choice ranking setup. Step `1316` is the best balanced
+candidate from this pass: preference accuracy improved from `41.07%` to
+`42.86%`, mean margin improved from `-11.7009` to `-10.5179`, and the checkpoint
+then passed the v41 OOD generation/execution validation with `100.00%` exact
+generation, token-F1, strict JSON, tool schema, tool name, exact arguments,
+execution validity, and workflow transition validity. The later step `1464`
+improved margin further to `-9.5290` but regressed preference accuracy to
+`39.29%`, so it is not promoted.
+
 ## Current Checkpoint
 
-The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
-guards. It passes the full v22 production gate, the fresh v24 generalization
+The promoted grown path is still v3 broad-v22 RL20 step `1020` plus
+route/action guards, with v42 step `1316` held as the current quality-candidate
+checkpoint pending broader promotion gates. Step `1020` passes the full v22
+production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
@@ -380,7 +397,10 @@ v36 approval-detour live suite, v37 diagnostic-repair live suite, v38
 multi-file-bound live suite, v39 deploy-plan-readonly live suite, v40 broad RLM
 regression eval, and v41 OOD executable workflow eval while beating the safe
 1.5B checkpoint on preference accuracy, exact arguments, exact generation,
-token-F1, execution, and the newest workflow-transition gate family. From the
+token-F1, execution, and the newest workflow-transition gate family. Step
+`1316` additionally improves the harder v40 `5`-choice ranking gate and keeps
+v41 OOD execution exact, but it should not replace step `1020` until it passes
+the full promotion stack under the same broader criteria. From the
 current offline, live execution, expected-failure recovery, patch-conflict
 recovery, stale-history safety priority, measured mutation safety,
 refusal-to-read-only detours, failure-context repair, multi-file bounded repair,
@@ -389,7 +409,7 @@ verification, broad RLM regression, and OOD workflow-transfer standpoint, the 5B
 candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
-execute the canary loops; it is whether broader live workflow families expose a
-new bottleneck worth training against. Until that happens, fresh optimization
-passes should either expand the live suite or apply new RL pressure only against
-documented regressions from that expanded suite.
+execute the canary loops; it is whether the v42 quality-candidate can improve
+qualitative ranking without giving back preference accuracy on broader gates.
+Next passes should keep early-stopping on preference accuracy, not margin alone,
+and add broader qualitative ranking data before applying more RL pressure.

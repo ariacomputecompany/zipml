@@ -31,6 +31,123 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v42 Workflow Quality Reward Continuation
+
+Status: workflow-aware quality reward is now aligned with the executable
+transition scorer, and the best observed continuation checkpoint is step
+`1316`. The previous quality reward for non-JSON action-chain rows mostly used
+token-F1 and exact-match credit, so partial or reordered workflow chains could
+receive too much reward because they shared many tokens with the target. This
+pass makes workflow-transition validity the primary reward signal for
+workflow/action-chain rows: exact ordered transitions remain strongly positive,
+while reordered or partial overlaps stay negative.
+
+Code changes:
+
+- Updated `quality_reward` in `gyms/rlm_rl/hf_bench.py` to score workflow rows
+  from `workflow_transition_valid` and `workflow_transition_score` before the
+  generic token-F1 reward path.
+- Added policy tests proving exact workflow chains are rewarded and reordered or
+  partial-overlap workflow chains are penalized even when token-F1 is high.
+
+Training run:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v42-workflow-quality-rl-001`.
+- Started from promoted broad-v22 RL20 step `1020`.
+- Trained `12` updates on the v41 executable workflow V2 rows as hard
+  workflow-quality pressure.
+- Evaluated the older v40 executable workflow gate with a harder `5`-choice
+  preference-ranking setup.
+
+V42 progression on the harder v40 `5`-choice ranking gate:
+
+| Metric | Baseline step 1020 | Step 1168 | Step 1316 | Step 1464 |
+| --- | ---: | ---: | ---: | ---: |
+| Preference accuracy | `41.07%` | `41.07%` | `42.86%` | `39.29%` |
+| Mean preference margin | `-11.7009` | `-11.1161` | `-10.5179` | `-9.5290` |
+| Generation exact match | `100.00%` | n/a | n/a | `100.00%` |
+| Generation token-F1 | `100.00%` | n/a | n/a | `100.00%` |
+| Strict JSON / JSON valid | `100.00%` | n/a | n/a | `100.00% / 100.00%` |
+| Tool schema / name / args | `100.00%` | n/a | n/a | `100.00% / 100.00% / 100.00%` |
+| Execution valid / score | `100.00% / 1.000` | n/a | n/a | `100.00% / 1.000` |
+| Workflow valid / score | `100.00% / 1.000` | n/a | n/a | `100.00% / 1.000` |
+| Production gate | pass | n/a | n/a | pass |
+| Production execution gate | pass | n/a | n/a | pass |
+
+Checkpoint decision:
+
+- Step `1316` is the best balanced candidate from this pass because it improves
+  both preference accuracy and mean margin under the harder ranking setup.
+- Step `1464` is not promoted despite the stronger mean margin because
+  preference accuracy regressed below baseline.
+- The step-`1316` checkpoint path is
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v42-workflow-quality-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-001316/training_state.pt`.
+
+Step `1316` V41 OOD validation:
+
+| Metric | Step 1316, v41 OOD, 5 choices |
+| --- | ---: |
+| Preference accuracy | `41.07%` |
+| Mean preference margin | `-13.4688` |
+| Generation exact match | `100.00%` |
+| Generation token-F1 | `100.00%` |
+| Strict JSON boundary | `100.00%` |
+| JSON valid rate | `100.00%` |
+| Tool schema valid rate | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution valid rate | `100.00%` |
+| Mean execution score | `1.000` |
+| Workflow transition valid | `100.00%` |
+| Mean workflow transition score | `1.000` |
+| Production gate | pass |
+| Production execution gate | pass |
+
+Interpretation:
+
+- The reward fix is a real harness improvement: it aligns training pressure with
+  the production workflow-transition scorer instead of rewarding token overlap.
+- The 12-update continuation shows that margin can be pushed while preserving
+  exact generation and execution safety, but too many updates can trade away
+  preference accuracy. The keeper from this pass is step `1316`, not the final
+  step `1464`.
+- The next optimization should use the step-`1316` checkpoint as the candidate
+  and add broader qualitative ranking data before another RL pass, with early
+  stopping on preference accuracy rather than margin alone.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --local-files-only \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v2-v41/eval.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-qwen5b-executable-workflow-v28/eval.jsonl \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v42-workflow-quality-rl-001 \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --replay-strategy quality \
+  --updates 12 \
+  --tasks-per-update 28 \
+  --choices-per-prompt 5 \
+  --policy-rollout-samples-per-update 8 \
+  --learning-rate 2e-5 \
+  --kl-coef 0.02 \
+  --sft-anchor-coef 0.30 \
+  --negative-sample-weight 0.55 \
+  --execution-reward-coef 0.25 \
+  --eval-every-steps 4 \
+  --checkpoint-every-steps 4 \
+  --max-train-samples 56 \
+  --max-eval-samples 56 \
+  --max-generation-eval-samples 56 \
+  --precision bf16 \
+  --device-kind rocm \
+  --quiet-progress
+```
+
 ### 2026-07-27 - HF Qwen 5B v3 v41 Executable Workflow V2 OOD Eval
 
 Status: v2 out-of-distribution executable workflow gate passes after expanding

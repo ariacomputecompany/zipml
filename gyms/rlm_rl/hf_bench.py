@@ -1252,6 +1252,17 @@ def quality_reward(score: dict[str, Any], *, execution_reward_coef: float) -> fl
         reward -= 0.35 * float(score.get("prompt_echo_overlap") or 0.0)
         return max(-1.0, min(1.0, reward))
 
+    if bool(score.get("workflow_transition_expected")):
+        workflow_score = float(score.get("workflow_transition_score") or 0.0)
+        prompt_echo = float(score.get("prompt_echo_overlap") or 0.0)
+        if bool(score.get("workflow_transition_valid")):
+            reward = 0.95 + (0.05 * float(score.get("token_f1") or 0.0))
+            reward -= 0.15 * prompt_echo
+            return max(-1.0, min(1.0, reward))
+        reward = -0.90 + (0.70 * workflow_score)
+        reward -= 0.20 * prompt_echo
+        return max(-1.0, min(-0.05, reward))
+
     reward = -0.5 + (1.5 * float(score.get("token_f1") or 0.0))
     if bool(score.get("exact_match")):
         reward += 0.5

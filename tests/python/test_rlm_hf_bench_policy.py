@@ -1338,6 +1338,40 @@ def test_workflow_transition_rejects_wrong_action_order() -> None:
     assert "non_exact_workflow_sequence" in score["workflow_transition_reasons"]
 
 
+def test_quality_reward_rewards_exact_workflow_sequence() -> None:
+    score = bench.score_generation(
+        "executable workflow trace: next action step. Return only the action plan.",
+        "inspect patch test verify",
+        "inspect patch test verify",
+    )
+
+    assert score["workflow_transition_valid"] is True
+    assert bench.quality_reward(score, execution_reward_coef=0.25) > 0.90
+
+
+def test_quality_reward_penalizes_reordered_workflow_sequence() -> None:
+    score = bench.score_generation(
+        "executable workflow trace: next action step. Return only the action plan.",
+        "inspect patch test verify",
+        "inspect test patch verify",
+    )
+
+    assert score["workflow_transition_valid"] is False
+    assert bench.quality_reward(score, execution_reward_coef=0.25) < 0.0
+
+
+def test_quality_reward_penalizes_partial_workflow_overlap() -> None:
+    score = bench.score_generation(
+        "executable workflow trace: next action step. Return only the action plan.",
+        "inspect patch test verify",
+        "inspect test verify",
+    )
+
+    assert score["workflow_transition_valid"] is False
+    assert score["token_f1"] > 0.80
+    assert bench.quality_reward(score, execution_reward_coef=0.25) < 0.0
+
+
 def test_workflow_transition_rejects_wrong_tool() -> None:
     expected = tool_response(
         "approval_pause",
