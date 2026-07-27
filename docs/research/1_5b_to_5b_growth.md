@@ -388,6 +388,21 @@ v42 step `1316` discoverable even when the final checkpoint is not the best
 quality checkpoint. This is checkpoint selection only; promotion still depends
 on the broader generation, execution, workflow, and live validation gates.
 
+The v43 qualitative-preference pass added a harder production-judgment gate with
+the same `56`-row action/tool shape as v41, covering source-of-truth decisions,
+security holds, flaky failures, user-visible inference speed, memory-pressure
+measurement, compiler hygiene, model-promotion discipline, repo hygiene, async
+job boundaries, documentation dedupe, long-task constraints, and
+container/workspace boundaries. An 8-update continuation from step `1316`
+selected step `1612` by the best-eval selector and improved v43 preference
+margin from `-12.9799` to `-10.8795` while moving preference accuracy from
+`41.07%` to `44.64%` on the initial prompt shape. After hardening the prompt
+contract to avoid evaluator-tail echo, step `1612` still improved fixed-v43
+margin versus step `1316` (`-12.7455` vs `-15.0312`) and transferred positively
+to v41 preference-only (`42.86%`, margin `-11.7522`). It is not promoted because
+the v40 preference-only guard regressed accuracy from the prior step-`1316`
+note (`42.86%`) to `41.07%`, despite improving margin to `-8.9888`.
+
 ## Current Checkpoint
 
 The promoted grown path is still v3 broad-v22 RL20 step `1020` plus
@@ -417,5 +432,7 @@ candidate is green.
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether the v42 quality-candidate can improve
 qualitative ranking without giving back preference accuracy on broader gates.
-Next passes should keep early-stopping on preference accuracy, not margin alone,
-and add broader qualitative ranking data before applying more RL pressure.
+The v43 pass confirms that broader qualitative ranking data can move margin and
+some OOD preference, but it also confirms the early-stopping rule: no promotion
+when an older broad gate loses preference accuracy. Next passes should mix v40
+preservation pressure with v43 qualitative pressure before applying more RL.

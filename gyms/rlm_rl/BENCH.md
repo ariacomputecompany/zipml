@@ -31,6 +31,66 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-27 - HF Qwen 5B v3 v43 Qualitative Preference Gate
+
+Status: new gate and training signal added; no promotion. This pass adds a
+fresh `56`-row qualitative production-judgment gate with the same broad shape as
+the v41 OOD workflow gate: `36` action-chain rows and `20` tool-call rows, with
+every canonical tool represented twice. The scenarios emphasize source of truth,
+security holds, flaky failures, user-visible inference speed, memory-pressure
+measurement, compiler hygiene, model promotion discipline, repo hygiene, async
+job boundaries, documentation dedupe, long-task constraint retention, and
+container/workspace boundaries.
+
+Code/data changes:
+
+- Added `qwen5b_qualitative_preference_gate` to `gyms/rlm_sft/corpus.py`.
+- Materialized `gyms/rlm_sft/corpus-out-qwen5b-qualitative-preference-v43`.
+- Added corpus tests proving the v43 gate stays balanced at `56` rows, validates
+  all canonical tool schemas, and wraps rows in executable workflow context.
+- Hardened the v43 prompt shape after the first run exposed evaluator-tail echo:
+  rejection criteria now appear before the task, and the final sentence restores
+  the output-only action-chain/JSON contract.
+
+Main v43 continuation:
+
+- Work dir: `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v43-qualitative-pref-rl-001`.
+- Started from v42 quality-candidate step `1316`.
+- Trained `8` updates on v43 qualitative rows with `5` choices, `1.5e-5` LR,
+  `0.025` KL, `0.35` SFT anchor, `0.60` negative-sample weight, and `0.30`
+  execution reward.
+- Best selector chose final step `1612` by
+  `preference_accuracy_then_mean_margin`.
+
+V43 progression before prompt-shape hardening:
+
+| Metric | Step 1316 baseline | Step 1390 | Step 1464 | Step 1538 | Step 1612 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preference accuracy | `41.07%` | `42.86%` | `44.64%` | `44.64%` | `44.64%` |
+| Mean preference margin | `-12.9799` | `-12.4375` | `-11.8973` | `-11.2210` | `-10.8795` |
+| Generation exact match, 16-row slice | `31.25%` | n/a | n/a | n/a | `31.25%` |
+| Generation token-F1, 16-row slice | `41.75%` | n/a | n/a | n/a | `41.92%` |
+| Execution valid / score, 16-row slice | `87.50% / 0.875` | n/a | n/a | n/a | `87.50% / 0.875` |
+| Workflow valid / score, 16-row slice | `31.25% / 0.381` | n/a | n/a | n/a | `31.25% / 0.381` |
+
+Fixed-prompt validation:
+
+| Gate | Step 1316 | Step 1612 | Decision |
+| --- | ---: | ---: | --- |
+| v43 qualitative preference, fixed prompt | `42.86%`, margin `-15.0312` | `42.86%`, margin `-12.7455` | step `1612` improves margin only |
+| v41 OOD executable workflow, preference-only | prior note: `41.07%`, margin `-13.4688` | `42.86%`, margin `-11.7522` | positive transfer |
+| v40 executable workflow, preference-only | prior note: `42.86%`, margin `-10.5179` | `41.07%`, margin `-8.9888` | accuracy regression, do not promote |
+
+Interpretation:
+
+- V43 is useful as a harder qualitative preference gate and exposed a real
+  prompt-shape failure mode. The gate is now cleaner and covered by tests.
+- Step `1612` improves v43 and v41 ranking confidence, but it gives back v40
+  preference accuracy. It is not promoted over step `1316`.
+- The next optimization should train on a mixed v40/v43 schedule or add an
+  explicit v40-preservation replay lane so margin gains do not trade away older
+  broad-gate preference accuracy.
+
 ### 2026-07-27 - HF RLM Best Eval Checkpoint Selector
 
 Status: harness cleanup only; no new model run. The HF RLM result artifact now
