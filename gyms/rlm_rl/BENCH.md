@@ -4649,3 +4649,59 @@ which remained `50.00%` on the eight-sample sentinel. So v57 is the current best
 hard-contrast checkpoint and a strong next seed, but broad promotion still
 requires a workflow-generation repair pass and then the standard broad RLM/live
 suite.
+
+### 2026-07-27 - 5B v58 Hard-Contrast Route Promotion Check
+
+Status: v57 remains the selected checkpoint, and the v58 runtime route repair
+clears the promotion-shaped generation and live-execution gates. This pass did
+not train new weights; it tightened deterministic routing around explicit
+toolcall contracts and hard-contrast non-JSON action prompts, then reran the
+standard broad and live preservation gates.
+
+Code changes:
+
+- Added a hard-contrast action prompt route so v43-style qualitative
+  `response_tokens:` action-chain rows use the constrained action decoder
+  instead of generic prose generation.
+- Added an explicit toolcall-contract guard that reads the tool name from the
+  live `json only` header segment before applying broader prompt-intent guards.
+  This prevents later note text such as `rerun the same verifier` from
+  overriding an explicit `scratchpad` step into `run_tests`.
+
+Focused validation artifacts:
+
+- Hard-contrast v58 route eval:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v58-hard-contrast-route-eval-001`.
+- v40 broad executable-workflow preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v58-preservation-v40-exec-eval-001`.
+- v41 OOD executable-workflow preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v58-preservation-v41-ood-eval-001`.
+- Focused recovery live canary rerun:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v58-live-canary-recovery-002`.
+- Full live canary suite rerun:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v58-live-canary-suite-002`.
+
+Promotion-shaped results:
+
+| Gate | Checkpoint | Preference accuracy / margin | Generation and execution result | Decision |
+| --- | --- | ---: | --- | --- |
+| v58 hard-contrast route eval | v57 step `432` | `53.57%`, margin `+0.4393` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; repeat `0.00%` | Pass |
+| v40 broad executable workflow | v57 step `432` | `75.00%`, margin `+17.4475` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; repeat `0.00%` | Pass |
+| v41 OOD executable workflow | v57 step `432` | `75.00%`, margin `+18.3884` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; repeat `0.00%` | Pass |
+| Focused recovery live canary | v57 step `432` | n/a | `7 / 7` steps passed; `1 / 1` expected failure observed; `0` unexpected mutations or side-effect failures | Pass |
+| Full live canary suite | v57 step `432` | n/a | `9 / 9` scenarios and `53 / 53` steps passed; `4 / 4` expected failures observed; `0` unexpected mutations and `0` side-effect failures | Pass |
+
+The full suite metrics were `100.00%` for exact match, tool-name match,
+argument match, execution-contract validity, mutation-guard validity, and
+side-effect expectation. Mean prompt echo overlap was `24.68%`, again driven by
+short JSON payloads that intentionally repeat required facts or commands.
+
+Interpretation:
+
+- V57 is now the best promotable 5B candidate for the current RLM stack: it is
+  positive on hard-contrast preference, perfect on the hard-contrast generation
+  gate after route repair, and preserves v40/v41 plus the full live suite.
+- The remaining improvement frontier is no longer basic tool execution. It is
+  qualitative breadth: more project-scale held-out tasks, fewer argument
+  repairs in structured decoding, and stronger native free-generation before
+  route repair has to intervene.

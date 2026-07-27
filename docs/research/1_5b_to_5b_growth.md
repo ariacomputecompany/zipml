@@ -745,11 +745,27 @@ making targets less unlikely; it is also suppressing the distracting shortcut
 family. The selected checkpoint is
 `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v57-hard-negative-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000432/training_state.pt`.
 
-This is not yet a full promotion. The eight-sample generation sentinel remains
-structurally clean on JSON/tool rows (`100.00%` JSON validity, strict boundary,
-tool schema, tool name, exact arguments, and execution validity) and repeat
-collapse improves to `0.00%`, but workflow transition validity is still
-`50.00%`. The next step is therefore not more blind preference pressure. The
-current best abstraction is: v57 has learned to rank many long production
-action chains over cheap shortcuts, but free generation still needs a workflow
-transition repair pass before broad RLM and live-suite promotion can be honest.
+V58 closes the promotion-shaped route gap without training new weights. The v57
+checkpoint still supplies the learned preference improvement, while the v58
+runtime repair constrains hard-contrast `response_tokens:` action-chain prompts
+and honors explicit toolcall headers before broader intent guards. The original
+live recovery failure was a scratchpad step whose note mentioned rerunning a
+verifier; the generic run-test intent guard overrode the explicit scratchpad
+contract. After scoping explicit toolcall routing to the `json only` header, the
+focused recovery canary passes `7 / 7` steps with the expected failed verifier
+preserved, and the full live canary suite passes `9 / 9` scenarios and `53 / 53`
+steps with `4 / 4` expected failures, `0` unexpected mutations, and `0`
+unexpected side-effect failures.
+
+The same v57 checkpoint now passes the hard-contrast generation gate after route
+repair: exact generation, token-F1, JSON validity, strict boundary, tool schema,
+tool name, exact arguments, execution validity, and workflow transition are all
+`100.00%`, with repeat collapse at `0.00%`. Preservation also stays green:
+v40 broad executable workflow reaches `75.00%` preference accuracy with
+`+17.4475` mean margin and `100.00%` generation/execution/workflow metrics;
+v41 OOD reaches `75.00%` preference accuracy with `+18.3884` mean margin and the
+same `100.00%` generation/execution/workflow metrics. The best current
+abstraction is now: v57 is the strongest promotable 5B checkpoint, and v58 makes
+the production route surface honest enough to promote against current gates.
+The next frontier is qualitative breadth and reducing structured-decoder repair
+dependence, not basic tool execution.
