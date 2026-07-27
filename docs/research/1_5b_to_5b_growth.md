@@ -584,3 +584,24 @@ stopped rather than extended blindly. The next modeling lever is a smaller
 supervised curriculum with explicit termination/length discipline and
 per-sample generation diagnostics, followed by guarded v40/v41/live canary
 checks if it actually improves free-generation behavior.
+
+The v47 pass implemented that diagnostic layer and a compact termination
+curriculum. Both HF SFT and HF RL generation summaries now report generated
+word count, answer-overrun rate, and repeat-collapse rate, including numeric
+spam and repeated action-step stems. The new v47 corpus focus materializes `112`
+train rows and `56` held-out eval rows with compact `chain_stop`/`json_stop`
+prompt contracts and no train/eval prompt overlap. The SFT generator now honors
+an explicit `first_step=<step>` contract for non-JSON action chains, alongside
+the existing JSON prefix steering for tool rows.
+
+The first v47 three-step SFT smoke improved loss only (`4.4413` to `4.4312`) and
+prompt echo (`9.94%` to `8.82%`) while exact generation stayed `0.00%`, token-F1
+fell from `8.05%` to `7.22%`, and repeat collapse remained `68.75%`. After the
+first-step anchor, a compact baseline slice improved teacher-forced metrics and
+free-generation overlap (`3.9050` loss, `49.6489` perplexity, `39.43%` token
+accuracy, `20.64%` token-F1) with prompt echo still `9.94%`, but exact
+generation remained `0.00%` and repeat collapse was still `50.00%`. This is not
+a model promotion. It tells us the next real bottleneck is continuation control:
+anti-repeat/step-grammar supervision for action chains and field-structured JSON
+continuation for tools, then broad promotion gates only after those exactness
+metrics move.

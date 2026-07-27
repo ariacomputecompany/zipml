@@ -559,6 +559,11 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
         "token_accuracy": float(evaluation["token_accuracy"]),
     }
     generation_metrics = evaluation.get("generation_metrics")
+    generated_text_metrics = (
+        generation_text_diagnostics(evaluation["generations"])
+        if isinstance(evaluation.get("generations"), list)
+        else {}
+    )
     if isinstance(generation_metrics, dict):
         for key in (
             "exact_match_rate",
@@ -570,8 +575,14 @@ def summarize_eval(evaluation: dict[str, Any]) -> dict[str, float]:
             "tool_name_match_rate",
             "argument_match_rate",
             "mean_prompt_echo_overlap",
+            "mean_generated_word_count",
+            "max_generated_word_count",
+            "answer_overrun_rate",
+            "repeat_collapse_rate",
         ):
-            metrics[key] = float(generation_metrics.get(key, 0.0))
+            metrics[key] = float(generation_metrics.get(key, generated_text_metrics.get(key, 0.0)))
+    else:
+        metrics.update(generated_text_metrics)
     return metrics
 
 
@@ -604,6 +615,7 @@ def write_eval_diagnostics(
                 "expected": generation.get("expected"),
                 "generated": generation.get("generated"),
                 "forced_prefix": generation.get("forced_prefix"),
+                "text_diagnostics": generation_text_diagnostics([generation]),
                 "score": score,
             }
         )
@@ -615,6 +627,60 @@ def write_eval_diagnostics(
         encoding="utf-8",
     )
     return path
+
+
+def generation_text_diagnostics(generations: list[dict[str, Any]]) -> dict[str, float]:
+    word_counts: list[float] = []
+    answer_overruns = 0
+    repeat_collapses = 0
+    for generation in generations:
+        generated = normalize_text(str(generation.get("generated") or ""))
+        expected = normalize_text(str(generation.get("expected") or ""))
+        words = generated.split()
+        word_counts.append(float(len(words)))
+        if expected and generated.startswith(expected) and generated != expected:
+            answer_overruns += 1
+        if has_repeat_collapse(generated):
+            repeat_collapses += 1
+    return {
+        "mean_generated_word_count": mean(word_counts),
+        "max_generated_word_count": max(word_counts) if word_counts else 0.0,
+        "answer_overrun_rate": answer_overruns / len(generations) if generations else 0.0,
+        "repeat_collapse_rate": repeat_collapses / len(generations) if generations else 0.0,
+    }
+
+
+def has_repeat_collapse(text: str) -> bool:
+    compact = "".join(text.split())
+    if len(compact) >= 24 and len(set(compact)) <= 2:
+        return True
+    words = text.split()
+    if any(len(word) >= 24 and len(set(word)) <= 2 for word in words):
+        return True
+    stems: list[str] = []
+    for word in words:
+        stem = word.strip(".,;:()[]{}\"")
+        if ":" in stem:
+            stem = stem.rsplit(":", 1)[-1]
+        while stem and (stem[0].isdigit() or stem[0] in ":.-"):
+            stem = stem[1:]
+        stem = stem.strip(".,;:()[]{}\"")
+        if stem:
+            stems.append(stem)
+    if len(stems) >= 8:
+        counts: dict[str, int] = {}
+        for stem in stems:
+            counts[stem] = counts.get(stem, 0) + 1
+        top_count = max(counts.values(), default=0)
+        if top_count >= 4 and top_count / len(stems) >= 0.50:
+            return True
+    if len(words) < 12:
+        return False
+    for width in (2, 3, 4, 5, 6):
+        chunks = [tuple(words[index : index + width]) for index in range(0, min(len(words), width * 6), width)]
+        if len(chunks) >= 4 and len(set(chunks[:4])) == 1:
+            return True
+    return False
 
 
 def select_checkpoints(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1172,6 +1238,10 @@ def percent_increase(before: float, after: float) -> float:
 
 def elapsed_ms(started_at: float) -> float:
     return (time.perf_counter() - started_at) * 1000.0
+
+
+def normalize_text(value: str) -> str:
+    return " ".join(value.strip().split())
 
 
 def render_summary(result: dict[str, Any]) -> str:

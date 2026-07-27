@@ -80,3 +80,34 @@ def test_tool_safe_selection_allows_clean_argument_gain() -> None:
 
     assert selection["best_tool_safe"]["optimizer_step"] == 60
     assert selection["monotonic_policy"]["promotable_snapshots"] == 2
+
+
+def test_summarize_eval_includes_generation_text_diagnostics() -> None:
+    summary = bench.summarize_eval(
+        {
+            "mean_loss": 1.0,
+            "perplexity": 2.0,
+            "token_accuracy": 0.5,
+            "generations": [
+                {"expected": "inspect patch test", "generated": "inspect patch test extra"},
+                {"expected": "verify", "generated": "do not write do not write do not write do not write"},
+            ],
+        }
+    )
+
+    assert summary["mean_generated_word_count"] == 8.0
+    assert summary["max_generated_word_count"] == 12.0
+    assert summary["answer_overrun_rate"] == 0.5
+    assert summary["repeat_collapse_rate"] == 0.5
+
+
+def test_repeat_collapse_detects_numeric_and_step_stem_loops() -> None:
+    assert bench.has_repeat_collapse("100000000000000000000000000000") is True
+    assert (
+        bench.has_repeat_collapse(
+            "inspect_dirty_state 1: inspect_dirty_state: inspect_dirty_state: "
+            "inspect_dirty_state: inspect_dirty_state: inspect_dirty_state: "
+            "inspect_dirty_state: inspect_dirty_state:"
+        )
+        is True
+    )

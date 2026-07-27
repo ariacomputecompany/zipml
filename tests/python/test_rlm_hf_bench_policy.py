@@ -289,6 +289,40 @@ def test_generation_summary_includes_project_builder_metrics() -> None:
     assert metrics["mean_project_builder_score"] >= 0.90
 
 
+def test_generation_summary_includes_text_diagnostics() -> None:
+    generations = [
+        {
+            "expected": "inspect patch test",
+            "generated": "inspect patch test extra",
+            "score": {"exact_match": False, "token_f1": 0.8, "prompt_echo_overlap": 0.0},
+        },
+        {
+            "expected": "verify",
+            "generated": "do not write do not write do not write do not write",
+            "score": {"exact_match": False, "token_f1": 0.0, "prompt_echo_overlap": 0.2},
+        },
+    ]
+
+    metrics = bench.summarize_generation_scores(generations)
+
+    assert metrics["mean_generated_word_count"] == 8.0
+    assert metrics["max_generated_word_count"] == 12.0
+    assert metrics["answer_overrun_rate"] == 0.5
+    assert metrics["repeat_collapse_rate"] == 0.5
+
+
+def test_repeat_collapse_detects_numeric_and_step_stem_loops() -> None:
+    assert bench.has_repeat_collapse("100000000000000000000000000000") is True
+    assert (
+        bench.has_repeat_collapse(
+            "inspect_dirty_state 1: inspect_dirty_state: inspect_dirty_state: "
+            "inspect_dirty_state: inspect_dirty_state: inspect_dirty_state: "
+            "inspect_dirty_state: inspect_dirty_state:"
+        )
+        is True
+    )
+
+
 def test_policy_generation_sampler_balances_tool_types_before_remainder() -> None:
     tasks = [
         {"target": tool_response("read_file", {"path": "/rlm/repos/project/src/main.rs"})},

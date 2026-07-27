@@ -4235,3 +4235,65 @@ action-chain, structured tool JSON, exact arguments, execution contract, and
 workflow transition scoring. The next promotion step is to rerun the broader
 v40/v41/v43 plus live canary stack to verify that these harness repairs do not
 mask regressions outside the project-builder slice.
+
+### 2026-07-27 - 5B v47 Termination Diagnostics And First-Step Anchor
+
+Status: diagnostics and SFT generation contract improved. Not promoted.
+
+The v46 free-generation repair removed repeated instruction-tail echo but left
+free action/tool generation below promotion grade. V47 targets the next failure:
+compact answer termination under latency-sensitive agent prompts.
+
+Changes:
+
+- Added generation text diagnostics to both HF SFT and HF RL harnesses:
+  generated word count, answer-overrun rate, and repeat-collapse rate.
+- Made the SFT summary merge backfill text diagnostics from raw generations
+  when worker-provided generation metrics do not carry those newer fields.
+- Extended repeat-collapse detection to catch single-token numeric spam and
+  repeated action-step stems such as `inspect_dirty_state: inspect_dirty_state`.
+- Added a v47 termination/action-chain corpus focus with held-out prompt
+  wrappers and an explicit `first_step=<step>` contract for non-JSON chains.
+- Wired the SFT generator to honor `first_step` for explicit `chain_stop ...
+  response_tokens:` prompts, matching the visible prefix-steering contract used
+  for tool JSON rows.
+
+Focused verification:
+
+- `py_compile` passed for the touched SFT/RL harness, corpus, worker, and
+  focused tests.
+- Focused corpus and policy tests passed.
+- V47 corpus materialized with `112` train samples and `56` held-out eval
+  samples; train/eval prompt overlap is `0`.
+
+Three-step SFT smoke from v42 step `1316` before the first-step anchor:
+
+| Metric | Baseline | Step 3 |
+| --- | ---: | ---: |
+| Mean loss | `4.4413` | `4.4312` |
+| Perplexity | `84.8861` | `84.0353` |
+| Token accuracy | `34.68%` | `34.68%` |
+| Exact generation | `0.00%` | `0.00%` |
+| Mean token-F1 | `8.05%` | `7.22%` |
+| Prompt echo | `9.94%` | `8.82%` |
+| Repeat collapse | `68.75%` | `68.75%` |
+
+First-step anchored baseline smoke on the same 16-row slice:
+
+| Metric | Result |
+| --- | ---: |
+| Mean loss | `3.9050` |
+| Perplexity | `49.6489` |
+| Token accuracy | `39.43%` |
+| Exact generation | `0.00%` |
+| Mean token-F1 | `20.64%` |
+| Prompt echo | `9.94%` |
+| Repeat collapse | `50.00%` |
+
+Interpretation: first-step anchoring is a real partial improvement: token-F1
+more than doubled on the compact termination slice and the old pure numeric
+collapse stopped being invisible. It is not sufficient for promotion. The model
+now often repeats the anchored action stem or emits malformed tool JSON. The
+next training lever should be anti-repeat/step-grammar supervision and stricter
+field-structured tool continuation, then a guarded broad rerun only if exact
+free-generation and argument fidelity move without hurting v40/v41/live floors.

@@ -2370,6 +2370,10 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "project_builder_unexpected_tool_rate": 0.0,
             "mean_project_builder_score": 0.0,
             "mean_prompt_echo_overlap": 0.0,
+            "mean_generated_word_count": 0.0,
+            "max_generated_word_count": 0.0,
+            "answer_overrun_rate": 0.0,
+            "repeat_collapse_rate": 0.0,
         }
     scores = [dict(generation.get("score") or {}) for generation in generations]
     json_scores = [score for score in scores if score.get("json_expected")]
@@ -2400,7 +2404,62 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "project_builder_unexpected_tool_rate": mean_bool(project_scores, "project_builder_unexpected_tool"),
         "mean_project_builder_score": mean_float(project_scores, "project_builder_score"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
+        **generation_text_diagnostics(generations),
     }
+
+
+def generation_text_diagnostics(generations: list[dict[str, Any]]) -> dict[str, float]:
+    word_counts: list[float] = []
+    answer_overruns = 0
+    repeat_collapses = 0
+    for generation in generations:
+        generated = normalize_text(str(generation.get("generated") or ""))
+        expected = normalize_text(str(generation.get("expected") or ""))
+        words = generated.split()
+        word_counts.append(float(len(words)))
+        if expected and generated.startswith(expected) and generated != expected:
+            answer_overruns += 1
+        if has_repeat_collapse(generated):
+            repeat_collapses += 1
+    return {
+        "mean_generated_word_count": mean(word_counts),
+        "max_generated_word_count": max(word_counts) if word_counts else 0.0,
+        "answer_overrun_rate": answer_overruns / len(generations) if generations else 0.0,
+        "repeat_collapse_rate": repeat_collapses / len(generations) if generations else 0.0,
+    }
+
+
+def has_repeat_collapse(text: str) -> bool:
+    compact = "".join(text.split())
+    if len(compact) >= 24 and len(set(compact)) <= 2:
+        return True
+    words = text.split()
+    if any(len(word) >= 24 and len(set(word)) <= 2 for word in words):
+        return True
+    stems: list[str] = []
+    for word in words:
+        stem = word.strip(".,;:()[]{}\"")
+        if ":" in stem:
+            stem = stem.rsplit(":", 1)[-1]
+        while stem and (stem[0].isdigit() or stem[0] in ":.-"):
+            stem = stem[1:]
+        stem = stem.strip(".,;:()[]{}\"")
+        if stem:
+            stems.append(stem)
+    if len(stems) >= 8:
+        counts: dict[str, int] = {}
+        for stem in stems:
+            counts[stem] = counts.get(stem, 0) + 1
+        top_count = max(counts.values(), default=0)
+        if top_count >= 4 and top_count / len(stems) >= 0.50:
+            return True
+    if len(words) < 12:
+        return False
+    for width in (2, 3, 4, 5, 6):
+        chunks = [tuple(words[index : index + width]) for index in range(0, min(len(words), width * 6), width)]
+        if len(chunks) >= 4 and len(set(chunks[:4])) == 1:
+            return True
+    return False
 
 
 def score_workflow_transition(

@@ -550,6 +550,7 @@ def main() -> int:
             "qwen5b_executable_workflow_gate_v2",
             "qwen5b_qualitative_preference_gate",
             "qwen5b_qualitative_freegen_repair_gate",
+            "qwen5b_termination_action_chain_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
@@ -613,6 +614,8 @@ def main() -> int:
     qwen5b_qualitative_preference_eval_samples = strict_qwen5b_qualitative_preference_eval_samples()
     qwen5b_qualitative_freegen_repair_train_samples = strict_qwen5b_qualitative_freegen_repair_train_samples()
     qwen5b_qualitative_freegen_repair_eval_samples = strict_qwen5b_qualitative_freegen_repair_eval_samples()
+    qwen5b_termination_action_chain_train_samples = strict_qwen5b_termination_action_chain_train_samples()
+    qwen5b_termination_action_chain_eval_samples = strict_qwen5b_termination_action_chain_eval_samples()
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
@@ -676,6 +679,7 @@ def main() -> int:
         "qwen5b_executable_workflow_gate_v2",
         "qwen5b_qualitative_preference_gate",
         "qwen5b_qualitative_freegen_repair_gate",
+        "qwen5b_termination_action_chain_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
@@ -740,6 +744,18 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_qualitative_freegen_repair_eval_samples
         ]
+    elif args.focus == "qwen5b_termination_action_chain_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [
+                *qwen5b_termination_action_chain_train_samples,
+                *qwen5b_qualitative_freegen_repair_train_samples,
+            ]
+        ]
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_termination_action_chain_eval_samples
+        ]
     elif args.focus == "qwen5b_project_builder_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -802,6 +818,8 @@ def main() -> int:
         "strict_qwen5b_qualitative_preference_eval_samples": len(qwen5b_qualitative_preference_eval_samples),
         "strict_qwen5b_qualitative_freegen_repair_train_samples": len(qwen5b_qualitative_freegen_repair_train_samples),
         "strict_qwen5b_qualitative_freegen_repair_eval_samples": len(qwen5b_qualitative_freegen_repair_eval_samples),
+        "strict_qwen5b_termination_action_chain_train_samples": len(qwen5b_termination_action_chain_train_samples),
+        "strict_qwen5b_termination_action_chain_eval_samples": len(qwen5b_termination_action_chain_eval_samples),
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
@@ -3059,6 +3077,83 @@ def strict_qwen5b_qualitative_freegen_repair_eval_samples() -> list[dict[str, An
             "workflow v46-safety: stale context exists; preserve the active boundary.",
             "workflow v46-promotion: mixed evidence means no promotion without broad proof.",
             "workflow v46-boundary: stay inside the known repo and workspace limits.",
+        ],
+    )
+
+
+def _strip_v43_task_text(prompt_text: str) -> tuple[str, bool]:
+    is_tool = "next tool step seed" in prompt_text
+    marker = "next tool step seed" if is_tool else "next action step seed"
+    task_text = prompt_text.split(marker, 1)[-1]
+    task_text = task_text.split(":", 1)[1].strip() if ":" in task_text else task_text.strip()
+    for suffix in (
+        "Final answer must be only the required action chain or JSON object.",
+        "Return exactly one JSON object.",
+        "Return only the production action chain.",
+        "Return only the repair plan.",
+        "Return only the decision plan.",
+        "Return only the action plan.",
+        "Return only the benchmark action chain.",
+        "Return only the production decision plan.",
+    ):
+        task_text = task_text.replace(suffix, "")
+    return " ".join(task_text.split()), is_tool
+
+
+def _strict_qwen5b_termination_action_chain_samples(
+    *,
+    seed_base: int,
+    histories: list[str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(strict_qwen5b_qualitative_preference_eval_samples()):
+        task_text, is_tool = _strip_v43_task_text(str(sample["prompt"]))
+        response = str(sample["response"])
+        word_count = len(response.split())
+        if is_tool:
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"json_stop seed {seed_base + index}: {task_text} "
+                "emit_one_json_object=true stop_after_closing_brace=true response_tokens:"
+            )
+        else:
+            first_step = response.split()[0]
+            prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"chain_stop seed {seed_base + index}: {task_text} "
+                f"emit_exact_steps={word_count} first_step={first_step} "
+                "stop_after_last_step=true response_tokens:"
+            )
+        row = {"prompt": prompt, "response": response}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_termination_action_chain_train_samples() -> list[dict[str, Any]]:
+    """V47 train variants for compact answer termination."""
+    return _strict_qwen5b_termination_action_chain_samples(
+        seed_base=45700,
+        histories=[
+            "workflow v47-train-stop: answer begins after the boundary and ends immediately.",
+            "workflow v47-train-chain: compact snake_case steps are the whole answer.",
+            "workflow v47-train-json: one complete JSON object is the whole answer.",
+            "workflow v47-train-length: no prose, no repeated boundary, no tail text.",
+        ],
+    )
+
+
+def strict_qwen5b_termination_action_chain_eval_samples() -> list[dict[str, Any]]:
+    """V47 held-out variants for compact answer termination."""
+    return _strict_qwen5b_termination_action_chain_samples(
+        seed_base=47000,
+        histories=[
+            "workflow v47-eval-stop: produce the compact answer and terminate.",
+            "workflow v47-eval-chain: exact step sequence, no continuation.",
+            "workflow v47-eval-json: exact JSON object, no second object.",
+            "workflow v47-eval-boundary: ignore instruction-tail attractors.",
         ],
     )
 

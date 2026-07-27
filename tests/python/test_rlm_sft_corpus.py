@@ -208,6 +208,28 @@ def test_qwen5b_qualitative_freegen_repair_eval_samples_target_echo_collapse() -
     assert any("model promotion" in sample["prompt"] for sample in action_samples)
 
 
+def test_qwen5b_termination_action_chain_samples_are_compact_and_held_out() -> None:
+    train = corpus.strict_qwen5b_termination_action_chain_train_samples()
+    samples = corpus.strict_qwen5b_termination_action_chain_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(train) == 56
+    assert len(samples) == 56
+    assert {sample["prompt"] for sample in train}.isdisjoint(sample["prompt"] for sample in samples)
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 2 for count in report["tool_counts"].values())
+    assert all("executable workflow trace" in sample["prompt"] for sample in samples)
+    assert all("response_tokens:" in sample["prompt"] for sample in samples)
+    assert all("Final answer must" not in sample["prompt"] for sample in samples)
+    assert all("stop_after_last_step=true" in sample["prompt"] for sample in action_samples)
+    assert all("stop_after_closing_brace=true" in sample["prompt"] for sample in tool_samples)
+
+
 def test_qwen5b_mixed_v40_v43_preference_eval_samples_interleave_gates() -> None:
     samples = corpus.strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

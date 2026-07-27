@@ -349,7 +349,7 @@ class SftBackend:
                         generation_prompt_tokens=payload.generation_prompt_tokens,
                     )
                     for sample, generated in zip(batch_samples, generated_texts, strict=True):
-                        forced_prefix = self._tool_json_generation_prefix(sample["response"])
+                        forced_prefix = self._generation_prefix(sample)
                         generations.append(
                             {
                                 "prompt": sample["prompt"],
@@ -492,7 +492,7 @@ class SftBackend:
         generated_by_index: dict[int, str] = {}
         grouped: dict[str | None, list[tuple[int, dict[str, str]]]] = {}
         for index, sample in enumerate(samples):
-            grouped.setdefault(self._tool_json_generation_prefix(sample["response"]), []).append(
+            grouped.setdefault(self._generation_prefix(sample), []).append(
                 (index, sample)
             )
         for forced_prefix, indexed_samples in grouped.items():
@@ -1730,6 +1730,35 @@ class SftBackend:
             return None
         stripped = expected.lstrip()
         return '{"tool": "' if stripped.startswith('{"tool"') else '{"'
+
+    def _generation_prefix(self, sample: dict[str, str]) -> str | None:
+        tool_prefix = self._tool_json_generation_prefix(sample["response"])
+        if tool_prefix is not None:
+            return tool_prefix
+        prompt = str(sample.get("prompt") or "")
+        if "chain_stop" not in prompt or "response_tokens:" not in prompt:
+            return None
+        first_step = self._prompt_field_value(prompt, "first_step")
+        if first_step is None:
+            return None
+        expected = str(sample.get("response") or "")
+        if not expected.startswith(first_step):
+            return None
+        return f"{first_step} "
+
+    @staticmethod
+    def _prompt_field_value(prompt: str, field: str) -> str | None:
+        marker = f"{field}="
+        start = prompt.find(marker)
+        if start < 0:
+            return None
+        value = prompt[start + len(marker) :].split(maxsplit=1)[0].strip()
+        if not value:
+            return None
+        allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
+        if any(ch not in allowed for ch in value):
+            return None
+        return value
 
     @staticmethod
     def _expected_tool_schema(payload: dict[str, Any] | None) -> bool:
