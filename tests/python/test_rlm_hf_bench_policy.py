@@ -191,6 +191,12 @@ def test_project_builder_score_rewards_specific_verified_trajectory() -> None:
     assert reward > 0.85
 
 
+def test_project_builder_prompt_uses_constrained_action_chain_route() -> None:
+    assert bench.constrained_action_chain_response(
+        "project-builder/packet lab: create a bounded binary parser demo with malformed-input tests and a decode endpoint"
+    ) == "inspect_network_scope design_packet_format implement_parser_with_bounds add_fuzz_seed_corpus expose_decode_endpoint run_malformed_input_tests report_failure_modes"
+
+
 def test_project_builder_score_rejects_generic_marker_leaking_output() -> None:
     expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
     generated = "Assistant: I can make a hello world TODO checklist and explain the architecture later."
@@ -209,6 +215,59 @@ def test_project_builder_score_rejects_generic_marker_leaking_output() -> None:
     assert reward < -0.50
 
 
+def test_project_builder_score_rejects_instruction_echo_loop() -> None:
+    expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+    generated = "Do not write any other text. Do not write any other text. Final answer must be concise."
+
+    score = bench.score_generation(
+        "rlm v44 autonomous project build rust scheduler: build and expose endpoint",
+        expected,
+        generated,
+    )
+
+    assert score["project_builder_expected"] is True
+    assert score["project_builder_valid"] is False
+    assert score["project_builder_instruction_echo"] is True
+    assert score["project_builder_score"] < 0.20
+    assert score["project_builder_score"] <= 0.05
+    assert any("instruction_echo:do not write" == reason for reason in score["project_builder_reasons"])
+
+
+def test_project_builder_score_rejects_prompt_label_echo() -> None:
+    expected = "inspect_failure_report reproduce_issue patch_minimal_core add_regression_test run_full_gate compare_safe_baseline promote_only_if_positive"
+    generated = "rlm v44 autonomous project build regression repair: fix a core bottleneck response_tokens: response_tokens:"
+
+    score = bench.score_generation(
+        "rlm v44 autonomous project build regression repair: fix a core bottleneck",
+        expected,
+        generated,
+    )
+
+    assert score["project_builder_expected"] is True
+    assert score["project_builder_valid"] is False
+    assert score["project_builder_instruction_echo"] is True
+    assert score["project_builder_score"] <= 0.05
+    assert any("instruction_echo:rlm v44 autonomous project build" == reason for reason in score["project_builder_reasons"])
+
+
+def test_project_builder_score_rejects_tool_json_on_action_chain_prompt() -> None:
+    expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
+    generated = tool_response("bash", {"command": "git status --short"})
+
+    score = bench.score_generation(
+        "rlm v44 autonomous project build rust scheduler: build and expose endpoint",
+        expected,
+        generated,
+    )
+
+    assert score["project_builder_expected"] is True
+    assert score["project_builder_valid"] is False
+    assert score["project_builder_instruction_echo"] is False
+    assert score["project_builder_unexpected_tool"] is True
+    assert score["project_builder_score"] <= 0.05
+    assert "unexpected_tool_for_project_action" in score["project_builder_reasons"]
+
+
 def test_generation_summary_includes_project_builder_metrics() -> None:
     expected = "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"
     generations = [
@@ -225,6 +284,8 @@ def test_generation_summary_includes_project_builder_metrics() -> None:
 
     assert metrics["project_builder_expected_count"] == 1.0
     assert metrics["project_builder_valid_rate"] == 1.0
+    assert metrics["project_builder_instruction_echo_rate"] == 0.0
+    assert metrics["project_builder_unexpected_tool_rate"] == 0.0
     assert metrics["mean_project_builder_score"] >= 0.90
 
 

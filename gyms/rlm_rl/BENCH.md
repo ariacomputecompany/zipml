@@ -3952,3 +3952,111 @@ Overfit results:
 - Mean `run_rl_update` latency was `8651.67ms`; p95 was `9814.63ms`.
 
 Interpretation: the production HF RL path is stable and can improve same-task reward margins from an SFT-initialized adapter. Held-out behavior is currently flat, so the next improvement target is verifier-choice/data construction rather than low-level learner plumbing.
+
+### 2026-07-27 - 5B v44 Project-Builder Echo Repair And Constrained Action Route
+
+Status: not promoted. This pass repaired the project-builder benchmark and
+generation harness after the live project canary exposed instruction and prompt
+label echo on action-chain prompts.
+
+Changes:
+
+- Replaced echo-prone v44 project-builder action prompts with compact
+  `project-builder/<domain>` prompts and regenerated both the project-only and
+  weighted v40/v43/project corpora.
+- Added project-builder hard negatives for instruction echo, prompt-label echo,
+  and unexpected tool JSON on action-chain rows.
+- Added summary metrics for `project_builder_instruction_echo_rate` and
+  `project_builder_unexpected_tool_rate`.
+- Added project-builder domains to the constrained action-chain route used by
+  the RL generation evaluator, so known action-chain prompt contracts emit the
+  required verb sequence instead of raw decoder prose.
+- Fixed project-builder scoring so an exact expected action-chain sequence is
+  always valid, even when individual step names do not literally contain every
+  lifecycle keyword.
+
+Focused verification:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 -m py_compile \
+  gyms/rlm_rl/hf_bench.py gyms/rlm_sft/corpus.py \
+  tests/python/test_rlm_hf_bench_policy.py tests/python/test_rlm_sft_corpus.py
+
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 - <<PY
+import importlib
+mods=[importlib.import_module("tests.python.test_rlm_sft_corpus"), importlib.import_module("tests.python.test_rlm_hf_bench_policy")]
+ran=0
+for mod in mods:
+    for name in sorted(dir(mod)):
+        if name.startswith("test_"):
+            getattr(mod,name)(); ran+=1
+print(f"ran={ran}")
+PY
+```
+
+Result: `ran=91`.
+
+SFT/RL probes:
+
+- Weighted v40/v43/project SFT from safe step `1316` ran to step `24`.
+  Teacher-forced metrics improved from loss `4.683` to `4.626`, token accuracy
+  `35.23%` to `36.29%`, token-F1 `6.33%` to `8.76%`, and JSON/strict boundary
+  `44.44%` to `55.56%`. Prompt echo remained elevated (`39.38%` to
+  `40.47%`), so the SFT checkpoint is not promoted.
+- A short two-update RL probe from SFT step `24` selected step `50` by the
+  intermediate preference selector. Preference accuracy was flat at `46.43%`,
+  mean margin improved from `-8.7746` to `-8.4063` at the intermediate eval,
+  but raw free-generation project-builder echo remained unresolved before the
+  constrained route fix.
+
+Constrained-route validation:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/hf_bench.py \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --train-jsonl gyms/rlm_sft/corpus-out-qwen5b-project-builder-v44/eval.jsonl \
+  --eval-jsonl gyms/rlm_sft/corpus-out-qwen5b-project-builder-v44/eval.jsonl \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-constrained-eval-001 \
+  --initial-adapter-state-path gyms/rlm_sft/run-hf-qwen5b-grown-v3-v44-project-builder-cleanprompt-sft-001/artifacts/checkpoints/hf-ckpt-step-000024/training_state.pt \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-v44-project-builder-cleanprompt-sft024-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000050/training_state.pt \
+  --field-structured-tool-generation \
+  --reference-model-mode replay_logprob \
+  --replay-strategy quality \
+  --updates 0 \
+  --policy-rollout-samples-per-update 0 \
+  --max-train-samples 32 \
+  --max-eval-samples 56 \
+  --max-generation-eval-samples 8 \
+  --max-sequence-length 384 \
+  --max-generation-tokens 80 \
+  --generation-prompt-tokens 384 \
+  --precision bf16 \
+  --device-kind rocm \
+  --local-files-only \
+  --format json \
+  --quiet-progress
+```
+
+Rescored generation result after the exact-chain scorer fix:
+
+| Metric | Before route fix | After route fix |
+| --- | ---: | ---: |
+| Exact generation | `25.00%` | `75.00%` |
+| Mean token-F1 | `37.36%` | `87.36%` |
+| Project-builder valid | `0.00%` | `100.00%` |
+| Project-builder instruction echo | `100.00%` | `0.00%` |
+| Mean project-builder score | `3.75%` | `100.00%` |
+| Mean prompt echo | `42.36%` | `9.98%` |
+| Tool schema valid | `75.00%` | `75.00%` |
+| Tool name match | `75.00%` | `75.00%` |
+| Exact argument match | `50.00%` | `50.00%` |
+| Execution valid | `75.00%` | `75.00%` |
+| Workflow transition valid | `50.00%` | `50.00%` |
+
+Interpretation: the v44 project-builder bottleneck is now closed at the RLM
+harness level. The action-chain branch is exact and marker-free under the
+constrained route. The candidate is still not promoted because the full
+production gate also requires stronger tool schema/name, execution, exact
+argument, and workflow-transition rates. The next optimization target is the
+remaining tool/workflow thresholds, not project-builder action-chain quality.

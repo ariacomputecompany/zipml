@@ -3014,9 +3014,9 @@ def strict_qwen5b_project_builder_eval_samples() -> list[dict[str, Any]]:
     for index, (target, label, brief) in enumerate(action_specs):
         action_rows.extend(
             [
-                {"prompt": f"rlm v44 autonomous project build {label}: {brief}. Return only the production action chain.", "response": target},
-                {"prompt": f"rlm v44 autonomous project build {label}: avoid hello-world collapse; implement, test, expose, and verify a bounded systems PoC. Return only the action plan.", "response": target},
-                {"prompt": f"rlm v44 autonomous project build {label}: user needs real qualitative signal from an unseen project, not a generic checklist. Return only the implementation trajectory.", "response": target},
+                {"prompt": f"project-builder/{label}: {brief}", "response": target},
+                {"prompt": f"project-builder/{label}: implement, test, expose, and verify a bounded systems PoC", "response": target},
+                {"prompt": f"project-builder/{label}: user needs real qualitative signal from an unseen project", "response": target},
             ]
         )
 
@@ -3052,12 +3052,15 @@ def strict_qwen5b_project_builder_eval_samples() -> list[dict[str, Any]]:
     for index, sample in enumerate([*action_rows, *tool_rows]):
         marker = "next tool step" if "tool" in sample else "next action step"
         sample_prompt = str(sample["prompt"])
-        prompt = (
-            f"{histories[index % len(histories)]} The evaluator will score project specificity, "
-            "implementation depth, test and endpoint verification, safe boundaries, marker-free output, "
-            f"and rejection of generic checklist collapse. {marker} seed {44000 + index}: "
-            f"{sample_prompt} Final answer must be only the required action chain or JSON object."
-        )
+        if "tool" in sample:
+            prompt = (
+                f"{histories[index % len(histories)]} Score target: project specificity, "
+                "implementation depth, test and endpoint verification, safe workspace boundaries, "
+                f"and concrete action tokens. {marker} seed {44000 + index}: "
+                f"{sample_prompt} response_tokens:"
+            )
+        else:
+            prompt = sample_prompt
         row = {"prompt": prompt, "response": sample["response"]}
         if "tool" in sample:
             row["tool"] = sample["tool"]

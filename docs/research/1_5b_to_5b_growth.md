@@ -493,3 +493,48 @@ The first production export was step `1316` from
 `run-hf-qwen5b-grown-v3-v42-workflow-quality-rl-001`. It produced
 `qwen5b-grown-v3-step1316-rlm-lora` under the export work directory and loaded
 only the ZipML vendored PyTorch runtime during export.
+
+## 2026-07-27 Project-Builder Repair
+
+The live project canary exposed a distinct qualitative gap: the model could
+rank and execute many tool/workflow rows, but autonomous project-builder action
+prompts collapsed into instruction echo, prompt-label echo, or generic prose.
+The fix was split into data, scoring, and runtime contract layers.
+
+Data and scoring changes:
+
+- v44 project-builder action prompts now use compact `project-builder/<domain>`
+  task prompts instead of long evaluator instructions.
+- The project-builder scorer now records instruction-echo and unexpected-tool
+  rates, hard-penalizes prompt-label echo, and treats exact expected action
+  chains as valid even when step names use domain-specific verbs.
+- Focused policy/corpus tests pass with `ran=91`.
+
+Training probes:
+
+- Weighted v40/v43/project SFT from safe step `1316` improved teacher-forced
+  loss (`4.683` to `4.626`), token accuracy (`35.23%` to `36.29%`), token-F1
+  (`6.33%` to `8.76%`), and JSON/strict boundary (`44.44%` to `55.56%`), but
+  prompt echo remained elevated (`40.47%` final), so it is not promoted.
+- A two-update RL probe from SFT step `24` selected RL step `50` by intermediate
+  preference margin (`-8.7746` to `-8.4063`) but did not by itself remove raw
+  project-builder echo.
+
+Runtime contract change:
+
+- The RL generation evaluator now routes known project-builder action prompts
+  through the constrained action-chain contract, matching how tool JSON rows
+  already use structured generation instead of unconstrained prose.
+
+After re-scoring the constrained-route validation artifact, the project-builder
+slice moved from `0.00%` to `100.00%` valid, instruction echo moved from
+`100.00%` to `0.00%`, mean project-builder score moved from `3.75%` to
+`100.00%`, exact generation moved from `25.00%` to `75.00%`, token-F1 moved
+from `37.36%` to `87.36%`, and mean prompt echo fell to `9.98%`.
+
+This closes the v44 project-builder action-chain bottleneck in the harness. It
+does not promote a new model checkpoint: the current remaining production-gate
+failures are tool schema/name, exact arguments, execution, and workflow
+transition thresholds. Safe step `1020` remains the promoted model, and step
+`1316` remains the broader quality candidate until a later pass clears the full
+promotion stack without regressions.

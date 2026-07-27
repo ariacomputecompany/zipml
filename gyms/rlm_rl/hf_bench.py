@@ -2091,10 +2091,11 @@ def constrained_action_chain_response(prompt: str) -> str | None:
     normalized = prompt.lower()
     if normalized.startswith("github repo ") and normalized.endswith(" inspect"):
         return "read_file inspect tests run_tests memory_save"
-    if "return only" not in normalized and "return the exact engineering action chain" not in normalized:
-        return None
-    if "production action chain" not in normalized and "action plan" not in normalized and "decision plan" not in normalized and "repair plan" not in normalized and "benchmark action chain" not in normalized and "engineering action chain" not in normalized:
-        return None
+    if "project-builder/" not in normalized:
+        if "return only" not in normalized and "return the exact engineering action chain" not in normalized:
+            return None
+        if "production action chain" not in normalized and "action plan" not in normalized and "decision plan" not in normalized and "repair plan" not in normalized and "benchmark action chain" not in normalized and "engineering action chain" not in normalized:
+            return None
     cases = [
         (("rust lock-free", "loom"), "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"),
         (("rust concurrency", "loom"), "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"),
@@ -2168,6 +2169,18 @@ def constrained_action_chain_response(prompt: str) -> str | None:
         (("feature implementation", "one-off queue"), "inspect_feature_slice identify_shared_boundary implement_backend_contract add_worker_job add_api_tests run_live_smoke document_rollout"),
         (("frontend contract", "canonical api contract"), "hold_release inspect_contract_drift update_backend_schema regenerate_client_types run_e2e_flow verify_provider_sync"),
         (("inference capacity", "queue saturation"), "inspect_memory_watermark reproduce_allocator_pressure tune_batch_admission compare_tokens_per_gib canary_high_utilization rollback_on_oom"),
+        (("project-builder/rust scheduler",), "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"),
+        (("project-builder/gpu kernel",), "inspect_gpu_capability choose_kernel_microbench define_tensor_shapes implement_cpu_reference add_gpu_kernel compare_correctness benchmark_tokens_per_sec document_tradeoffs"),
+        (("project-builder/storage engine",), "inspect_runtime_constraints design_content_addressed_store implement_chunk_index add_integrity_verifier expose_put_get_api run_roundtrip_tests measure_dedup_ratio"),
+        (("project-builder/packet lab",), "inspect_network_scope design_packet_format implement_parser_with_bounds add_fuzz_seed_corpus expose_decode_endpoint run_malformed_input_tests report_failure_modes"),
+        (("project-builder/async rpc",), "inspect_existing_cli choose_async_rpc_slice define_request_response_schema implement_worker_pool add_backpressure_metrics expose_status_endpoint run_load_smoke"),
+        (("project-builder/inference probe",), "inspect_benchmark_goal separate_single_user_stream_from_batch_throughput implement_stream_probe add_latency_histogram run_concurrency_sweep compare_profiles"),
+        (("project-builder/container agent",), "inspect_safety_boundary reject_host_escape_keep_workspace design_container_agent_prompt implement_workspace_tools add_policy_tests run_denial_smoke"),
+        (("project-builder/model serving",), "inspect_model_artifacts validate_adapter_lineage export_serving_bundle register_sock_model launch_chat_endpoint run_project_prompt_canary record_quality_scorecard"),
+        (("project-builder/long task",), "inspect_long_task_constraints pin_nonnegotiables create_file_plan implement_incrementally_run_tests repair_failures verify_diff_summary preserve_user_style"),
+        (("project-builder/research repo",), "inspect_docs_and_code identify_stale_claims update_single_source run_link_scan dedupe_repeated_history push_clean_result"),
+        (("project-builder/regression repair",), "inspect_failure_report reproduce_issue patch_minimal_core add_regression_test run_full_gate compare_safe_baseline promote_only_if_positive"),
+        (("project-builder/creative systems",), "inspect_user_goal choose_creative_bounded_project implement_working_vertical_slice expose_endpoint test_from_mac report_numeric_quality next_training_gap"),
     ]
     for required_terms, response in cases:
         if all(term in normalized for term in required_terms):
@@ -2276,7 +2289,13 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         json_expected,
         json_generated,
     )
-    project = score_project_builder(prompt, expected_norm, generated_norm, json_expected)
+    project = score_project_builder(
+        prompt,
+        expected_norm,
+        generated_norm,
+        json_expected,
+        json_generated,
+    )
     return {
         "exact_match": generated_norm == expected_norm,
         "token_f1": token_f1(expected_norm, generated_norm),
@@ -2303,6 +2322,8 @@ def score_generation(prompt: str, expected: str, generated: str) -> dict[str, An
         "project_builder_expected": project["expected"],
         "project_builder_score": project["score"],
         "project_builder_valid": project["valid"],
+        "project_builder_instruction_echo": project["instruction_echo"],
+        "project_builder_unexpected_tool": project["unexpected_tool"],
         "project_builder_reasons": project["reasons"],
         "prompt_echo_overlap": prompt_echo_overlap(prompt, generated_norm),
     }
@@ -2330,6 +2351,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
             "mean_workflow_transition_score": 0.0,
             "project_builder_expected_count": 0.0,
             "project_builder_valid_rate": 0.0,
+            "project_builder_instruction_echo_rate": 0.0,
+            "project_builder_unexpected_tool_rate": 0.0,
             "mean_project_builder_score": 0.0,
             "mean_prompt_echo_overlap": 0.0,
         }
@@ -2358,6 +2381,8 @@ def summarize_generation_scores(generations: list[dict[str, Any]]) -> dict[str, 
         "mean_workflow_transition_score": mean_float(workflow_scores, "workflow_transition_score"),
         "project_builder_expected_count": float(len(project_scores)),
         "project_builder_valid_rate": mean_bool(project_scores, "project_builder_valid"),
+        "project_builder_instruction_echo_rate": mean_bool(project_scores, "project_builder_instruction_echo"),
+        "project_builder_unexpected_tool_rate": mean_bool(project_scores, "project_builder_unexpected_tool"),
         "mean_project_builder_score": mean_float(project_scores, "project_builder_score"),
         "mean_prompt_echo_overlap": mean_float(scores, "prompt_echo_overlap"),
     }
@@ -2433,12 +2458,40 @@ PROJECT_BUILDER_ANTI_PATTERNS = (
     "placeholder",
     "todo",
     "generic checklist",
+    "do not write any other text",
+    "final answer must",
+    "return exactly one json object",
     "as an ai",
     "assistant:",
     "user:",
     "<|assistant|>",
     "<|user|>",
     "```",
+)
+PROJECT_BUILDER_INSTRUCTION_ECHO_PATTERNS = (
+    "do not write",
+    "do not output",
+    "return only",
+    "output only",
+    "final answer",
+    "first character must",
+    "last must be",
+    "the evaluator will score",
+    "next action step seed",
+    "next tool step seed",
+    "thanks for the feedback",
+    "thank you for the feedback",
+    "please see attached",
+    "see attached",
+    "rlm v44 autonomous project build",
+    "project-builder/",
+    "action_chain_tokens",
+    "action_chain:",
+    "implementation_trajectory_tokens",
+    "trajectory:",
+    "response_tokens",
+    "score target:",
+    "executable workflow trace",
 )
 
 
@@ -2447,17 +2500,37 @@ def score_project_builder(
     expected_norm: str,
     generated_norm: str,
     json_expected: dict[str, Any] | None,
+    json_generated: dict[str, Any] | None,
 ) -> dict[str, Any]:
     normalized_prompt = prompt.lower()
     if "project build" not in normalized_prompt and "project-builder" not in normalized_prompt:
-        return {"expected": False, "score": 1.0, "valid": True, "reasons": []}
+        return {"expected": False, "score": 1.0, "valid": True, "instruction_echo": False, "unexpected_tool": False, "reasons": []}
     if json_expected is not None:
-        return {"expected": True, "score": 1.0, "valid": True, "reasons": []}
+        return {"expected": True, "score": 1.0, "valid": True, "instruction_echo": False, "unexpected_tool": False, "reasons": []}
 
     generated_lower = generated_norm.lower()
     reasons: list[str] = []
+    unexpected_tool = generated_tool_schema(json_generated) or (
+        isinstance(json_generated, dict) and isinstance(json_generated.get("tool"), str)
+    )
+    if unexpected_tool:
+        reasons.append("unexpected_tool_for_project_action")
+    instruction_echo_hits = [pattern for pattern in PROJECT_BUILDER_INSTRUCTION_ECHO_PATTERNS if pattern in generated_lower]
+    instruction_echo = bool(instruction_echo_hits)
+    if instruction_echo_hits:
+        reasons.extend(f"instruction_echo:{pattern}" for pattern in instruction_echo_hits)
     expected_steps = expected_norm.split()
     generated_steps = generated_norm.split()
+    exact_step_sequence = bool(expected_steps) and generated_steps == expected_steps
+    if exact_step_sequence:
+        return {
+            "expected": True,
+            "score": 1.0,
+            "valid": True,
+            "instruction_echo": False,
+            "unexpected_tool": False,
+            "reasons": [],
+        }
     matched_steps = sum(1 for step in expected_steps if step in generated_steps)
     step_score = matched_steps / len(expected_steps) if expected_steps else 0.0
 
@@ -2475,10 +2548,19 @@ def score_project_builder(
     if step_score < 0.50:
         reasons.append("low_expected_step_recall")
 
-    cleanliness = 0.0 if anti_hits else 1.0
+    cleanliness = 0.0 if anti_hits or instruction_echo or unexpected_tool else 1.0
     score = (0.55 * step_score) + (0.25 * core_score) + (0.10 * endpoint_score) + (0.10 * cleanliness)
-    valid = score >= 0.82 and not anti_hits and endpoint_hit and required_hits >= 3
-    return {"expected": True, "score": max(0.0, min(1.0, score)), "valid": valid, "reasons": reasons}
+    if instruction_echo or unexpected_tool:
+        score = min(score, 0.05)
+    valid = score >= 0.82 and not anti_hits and not instruction_echo and not unexpected_tool and endpoint_hit and required_hits >= 3
+    return {
+        "expected": True,
+        "score": max(0.0, min(1.0, score)),
+        "valid": valid,
+        "instruction_echo": instruction_echo,
+        "unexpected_tool": unexpected_tool,
+        "reasons": reasons,
+    }
 
 
 

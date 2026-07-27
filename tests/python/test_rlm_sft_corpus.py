@@ -232,7 +232,7 @@ def test_qwen5b_project_builder_eval_samples_are_fresh_and_balanced() -> None:
     assert report["ok"]
     assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
     assert all(count == 2 for count in report["tool_counts"].values())
-    assert all("v44" in sample["prompt"] for sample in samples)
+    assert all("project-builder/" in sample["prompt"] or "toolcall v44 project" in sample["prompt"] for sample in samples)
     assert any("creative systems" in sample["prompt"] for sample in action_samples)
     assert any("gpu kernel" in sample["prompt"] for sample in action_samples)
     assert any("container agent" in sample["prompt"] for sample in action_samples)
@@ -252,4 +252,4 @@ def test_qwen5b_weighted_v40_v43_project_eval_samples_preserve_prior_gates() -> 
     assert all(count == 8 for count in report["tool_counts"].values())
     assert "v28 executable workflow" in samples[0]["prompt"]
     assert "v43 qualitative" in samples[2]["prompt"]
-    assert "v44" in samples[3]["prompt"]
+    assert "project-builder/" in samples[3]["prompt"] or "toolcall v44 project" in samples[3]["prompt"]
