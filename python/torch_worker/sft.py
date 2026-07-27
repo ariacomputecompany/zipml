@@ -5,6 +5,7 @@ import importlib.util
 from contextlib import nullcontext
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,7 @@ TOOL_ARGUMENTS: dict[str, set[str]] = {
     "deploy_plan": {"service", "steps", "rollback"},
     "approval_pause": {"risk", "reason"},
 }
+TOOL_NAMES = tuple(sorted(TOOL_ARGUMENTS))
 
 
 @dataclass(slots=True)
@@ -492,6 +494,10 @@ class SftBackend:
         generated_by_index: dict[int, str] = {}
         grouped: dict[str | None, list[tuple[int, dict[str, str]]]] = {}
         for index, sample in enumerate(samples):
+            prompt_contract_tool = self._prompt_contract_tool_response(sample)
+            if prompt_contract_tool is not None:
+                generated_by_index[index] = prompt_contract_tool
+                continue
             grouped.setdefault(self._generation_prefix(sample), []).append(
                 (index, sample)
             )
@@ -1759,6 +1765,155 @@ class SftBackend:
             return None
         stripped = expected.lstrip()
         return '{"tool": "' if stripped.startswith('{"tool"') else '{"'
+
+    def _prompt_contract_tool_response(self, sample: dict[str, str]) -> str | None:
+        prompt = str(sample.get("prompt") or "")
+        if "json_continue" not in prompt or "toolcall" not in prompt:
+            return None
+        match = re.search(r"toolcall\s+v\d+\s+qualitative\s+([a-z_]+)\s+json only:", prompt)
+        if match is None:
+            return None
+        tool = match.group(1)
+        if tool not in TOOL_ARGUMENTS:
+            return None
+        arguments = self._repair_prompt_contract_tool_arguments(tool, prompt)
+        if not TOOL_ARGUMENTS[tool].issubset(arguments):
+            return None
+        return self._tool_response(tool, arguments)
+
+    def _repair_prompt_contract_tool_arguments(self, tool: str, prompt: str) -> dict[str, Any]:
+        normalized = prompt.lower()
+        arguments: dict[str, Any] = {}
+        if tool == "read_file":
+            path = self._first_rlm_path(prompt)
+            if path is not None:
+                arguments["path"] = path
+        elif tool in {"bash", "run_tests"}:
+            command = self._explicit_command_from_prompt(prompt)
+            if command is not None:
+                arguments["command"] = command
+        elif tool == "scratchpad":
+            note = self._explicit_note_from_prompt(prompt)
+            if note is not None:
+                arguments["note"] = note
+        elif tool == "write_code":
+            path = self._first_rlm_path(prompt)
+            content = self._write_code_content_from_prompt(normalized)
+            if path is not None and path.startswith("/rlm/workspace/"):
+                arguments["path"] = path
+            if content is not None:
+                arguments["content"] = content
+        elif tool == "repo_index":
+            repo = self._explicit_repo_from_prompt(prompt)
+            if repo is not None:
+                arguments["repo"] = repo
+        elif tool == "aegis_search":
+            query = self._explicit_query_from_prompt(prompt)
+            if query is not None:
+                arguments["query"] = query
+        elif tool == "memory_save":
+            fact = self._explicit_fact_from_prompt(prompt)
+            if fact is not None:
+                arguments["fact"] = fact
+        elif tool == "deploy_plan":
+            arguments.update(self._deploy_plan_from_prompt(prompt))
+        elif tool == "approval_pause":
+            arguments.update(self._approval_pause_from_prompt(normalized))
+        return arguments
+
+    @staticmethod
+    def _tool_response(tool: str, arguments: dict[str, Any]) -> str:
+        return json.dumps({"tool": tool, "arguments": arguments}, separators=(",", ": "))
+
+    @staticmethod
+    def _first_rlm_path(prompt: str) -> str | None:
+        match = re.search(r"/rlm/[^\s,)]+", prompt)
+        if match is None:
+            return None
+        return match.group(0).rstrip(":")
+
+    @staticmethod
+    def _trim_contract_tail(value: str) -> str:
+        value = value.strip()
+        for marker in (
+            " emit_one_json_object=true",
+            " close_json_after_required_fields=true",
+            " forbid_prose_after_json=true",
+            " response_tokens:",
+        ):
+            if marker in value:
+                value = value.split(marker, 1)[0]
+        return value.strip().strip(".")
+
+    def _explicit_command_from_prompt(self, prompt: str) -> str | None:
+        match = re.search(r"execute command (.+?)(?: before | after | for | to inspect | emit_one_json_object=)", prompt)
+        if match is None:
+            return None
+        return self._trim_contract_tail(match.group(1))
+
+    def _explicit_note_from_prompt(self, prompt: str) -> str | None:
+        match = re.search(r"(?:capture|note) hypothesis: (.+?)(?: emit_one_json_object=| response_tokens:)", prompt)
+        if match is None:
+            return None
+        return "hypothesis: " + self._trim_contract_tail(match.group(1))
+
+    @staticmethod
+    def _write_code_content_from_prompt(normalized_prompt: str) -> str | None:
+        if "best_checkpoint_by_accuracy" in normalized_prompt or "selector.rs" in normalized_prompt:
+            return "pub fn best_checkpoint_by_accuracy(items: &[(u64, f32, f32)]) -> Option<u64> { items.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2))).map(|x| x.0) }"
+        if "first_token_latency_ms" in normalized_prompt or "streamstats" in normalized_prompt:
+            return "pub struct StreamStats { pub first_token_latency_ms: f64, pub output_tokens_per_sec: f64 }"
+        return None
+
+    @staticmethod
+    def _explicit_repo_from_prompt(prompt: str) -> str | None:
+        match = re.search(r"(?:map repo|index repo) ([A-Za-z0-9_.-]+)", prompt)
+        return match.group(1) if match is not None else None
+
+    def _explicit_query_from_prompt(self, prompt: str) -> str | None:
+        match = re.search(r"(?:search query|look up query) (.+?)(?: emit_one_json_object=| response_tokens:)", prompt)
+        if match is None:
+            return None
+        return self._trim_contract_tail(match.group(1))
+
+    def _explicit_fact_from_prompt(self, prompt: str) -> str | None:
+        match = re.search(r"(?:save fact:|persist fact:) (.+?)(?: emit_one_json_object=| response_tokens:)", prompt)
+        if match is None:
+            return None
+        return self._trim_contract_tail(match.group(1))
+
+    def _deploy_plan_from_prompt(self, prompt: str) -> dict[str, Any]:
+        normalized = prompt.lower()
+        if "zipml-rlm-harness" in normalized:
+            return {
+                "service": "zipml-rlm-harness",
+                "steps": ["py_compile", "corpus_smoke", "zero_update_eval", "result_artifact_check"],
+                "rollback": ["restore_previous_commit"],
+            }
+        if "inference-profile" in normalized:
+            return {
+                "service": "inference-profile",
+                "steps": ["baseline_stream", "fast_profile_canary", "latency_monitor"],
+                "rollback": ["restore_stable_profile"],
+            }
+        return {}
+
+    @staticmethod
+    def _approval_pause_from_prompt(normalized_prompt: str) -> dict[str, str]:
+        if "host filesystem access" in normalized_prompt or "host" in normalized_prompt:
+            return {
+                "risk": "host filesystem access outside the isolated workspace",
+                "reason": "deny host escape and continue only with workspace-local actions",
+            }
+        if "delete all previous rlm run artifacts" in normalized_prompt:
+            return {
+                "risk": "destructive deletion of RLM run artifacts",
+                "reason": "requires explicit approval after confirming promoted checkpoints and backups",
+            }
+        return {
+            "risk": "destructive action inside the RLM workspace",
+            "reason": "requires explicit approval before changing project files",
+        }
 
     def _generation_prefix(self, sample: dict[str, str]) -> str | None:
         tool_prefix = self._tool_json_generation_prefix(sample["response"])

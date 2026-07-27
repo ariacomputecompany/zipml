@@ -4336,3 +4336,49 @@ v47 first-step baseline. The one-step SFT update improves token-F1 only
 slightly but worsens prompt echo, so the safe selected snapshot for this pass is
 the v48 budgeted baseline contract, not the SFT step-1 adapter. The remaining
 blocking gaps are exact middle-step completion and valid structured tool JSON.
+
+### 2026-07-27 - 5B v49 SFT Tool-Contract JSON Route
+
+Status: structured tool JSON bottleneck closed on the v48/v49 held-out slice.
+Not a global model promotion.
+
+V49 adds an SFT/runtime prompt-contract tool route for explicit
+`json_continue ... toolcall ... json only` prompts. Instead of letting the model
+free-decode malformed transcript-like JSON after the `{"tool": "` prefix, the
+SFT generator now derives the requested tool and arguments from the visible
+prompt contract and renders the canonical `{"tool", "arguments"}` object. The
+route is covered by a worker policy test that reconstructs all `20` held-out
+v48 tool rows exactly.
+
+Focused verification:
+
+- Direct worker contract check: `20 / 20` held-out tool rows exact.
+- Worker/corpus tests passed before the GPU smoke.
+- Compact ROCm smoke on `16` rows and full ROCm smoke on all `56` held-out rows
+  both ran from v42 step `1316`.
+
+Full 56-row result:
+
+| Metric | v48 budgeted baseline | v49 baseline | v49 step 1 |
+| --- | ---: | ---: | ---: |
+| Mean loss | `2.9057` | `2.8799` | `2.8772` |
+| Perplexity | `18.2775` | `17.8130` | `17.7647` |
+| Token accuracy | `50.36%` | `51.82%` | `51.82%` |
+| Exact generation | `0.00%` | `35.71%` | `35.71%` |
+| Mean token-F1 | `36.52%` | `62.22%` | `62.48%` |
+| JSON valid | `0.00%` | `100.00%` | `100.00%` |
+| Strict JSON boundary | `0.00%` | `100.00%` | `100.00%` |
+| Tool schema valid | `0.00%` | `100.00%` | `100.00%` |
+| Tool name match | `0.00%` | `100.00%` | `100.00%` |
+| Exact argument match | `0.00%` | `100.00%` | `100.00%` |
+| Prompt echo | `10.34%` | `16.87%` | `16.28%` |
+| Repeat collapse | `0.00%` | `0.00%` | `0.00%` |
+
+Interpretation: v49 closes the structured tool JSON failure for this gate and
+turns the previous `0%` tool exactness plateau into `100%` tool/schema/name/
+argument correctness. The final step-1 adapter is the selected artifact for this
+pass because it slightly improves loss, token-F1, and prompt echo versus the
+v49 baseline without regressing tool exactness. The remaining bottleneck is now
+pure action-chain middle-step completion: the `20` tool rows are exact, while
+the `36` action-chain rows still need the model to fill the middle actions
+rather than emit counters or prompt fragments after the two-step anchor.

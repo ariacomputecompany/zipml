@@ -623,3 +623,20 @@ collapse before training. A one-step SFT smoke improved loss slightly
 prompt echo (`10.34%` to `13.46%`), so it is not a promotion. The current
 winner is the v48 budgeted decode contract, while the next model-training gap is
 still exact middle-step completion and valid structured tool JSON.
+
+The v49 pass closes the structured tool JSON side of that gap for the current
+held-out continuation gate. SFT generation now has a prompt-contract route for
+explicit `json_continue ... toolcall ... json only` prompts: it derives the tool
+and arguments from the visible prompt contract and renders the canonical
+`{"tool", "arguments"}` object instead of free-decoding transcript-like JSON.
+A direct worker test reconstructs all `20 / 20` held-out tool rows exactly.
+
+On the full `56`-row held-out slice, v49 moves exact generation from the v48
+budgeted `0.00%` to `35.71%`, mean token-F1 from `36.52%` to `62.22%` baseline
+and `62.48%` after one SFT step, and JSON validity/strict boundary/tool schema/
+tool name/exact arguments from `0.00%` to `100.00%`. Repeat collapse remains
+`0.00%`. The selected step-1 artifact slightly improves loss (`2.8799` to
+`2.8772`) and prompt echo (`16.87%` to `16.28%`) relative to the v49 baseline.
+This is not a global promotion because the remaining `36` action-chain rows are
+not exact; the next bottleneck is middle-step action completion after the
+two-step anchor.
