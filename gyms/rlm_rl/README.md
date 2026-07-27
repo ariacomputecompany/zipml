@@ -95,6 +95,11 @@ variant executes a failing verifier, patches the sandbox, reruns the same
 verifier, and requires the first test failure plus the recovered retest to match
 the scenario contract exactly.
 
+Use `--scenario patch_conflict` to inject a failed `write_code` attempt before
+workspace mutation, then require a retry patch and passing verifier. This covers
+the agent loop where a patch application fails but the original intent must be
+preserved and completed safely.
+
 Quality-shaped HF RL campaign:
 
 ```bash

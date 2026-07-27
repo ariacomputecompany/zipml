@@ -31,6 +31,75 @@ The native RL gym validates reward-shaped policy movement, checkpoint writing, a
 
 ## Runs
 
+### 2026-07-26 - HF Qwen 5B v3 v31 Live Patch-Conflict Canary
+
+Status: live sandboxed patch-conflict canary passes. This extends v30 from an
+expected verifier failure into an injected tool failure: the first generated
+`write_code` transition is rejected before mutation, the workflow records the
+conflict, retries the same minimal patch, and verifies recovery.
+
+Canary shape:
+
+- `6` sequential generated tool transitions using the promoted grown-5B policy
+  fixed at broad-v22 RL20 step `1020`.
+- The workflow runs `read_file -> write_code(expected patch conflict) ->
+  scratchpad -> write_code(retry) -> run_tests -> memory_save`.
+- The injected conflict is attached to the first `write_code` step only and is
+  applied before workspace mutation.
+- The retry patch must write the manifest equality guard, and the verifier must
+  pass after retry.
+
+Final run:
+
+| Metric | v31 patch-conflict canary 001 |
+| --- | ---: |
+| Steps passed | `6 / 6` |
+| Exact match | `100.00%` |
+| Tool-name match | `100.00%` |
+| Exact argument match | `100.00%` |
+| Execution-contract valid | `100.00%` |
+| Side-effect expected rate | `100.00%` |
+| Expected failure steps | `1` |
+| Observed expected failures | `1` |
+| Unexpected side-effect failures | `0` |
+| Mean prompt echo overlap | `26.98%` |
+| Canary result | pass |
+
+Per-step result:
+
+| Step | Tool | Expected side effect | Observed side effect | Generated contract |
+| --- | --- | ---: | ---: | ---: |
+| inspect | `read_file` | pass | pass | pass |
+| conflicting_patch | `write_code` | fail | fail | pass |
+| conflict_note | `scratchpad` | pass | pass | pass |
+| retry_patch | `write_code` | pass | pass | pass |
+| retest | `run_tests` | pass | pass | pass |
+| memory | `memory_save` | pass | pass | pass |
+
+Interpretation:
+
+- The grown 5B path now handles a simulated patch conflict without losing the
+  original patch intent or mutating the workspace on the rejected attempt.
+- The canary verifies conflict observation, retry behavior, post-retry side
+  effects, and verifier success under the same strict JSON/tool/argument gates.
+- The remaining promotion proof should package `basic`, `recovery`, and
+  `patch_conflict` into a deterministic multi-scenario replay lane.
+
+Command:
+
+```bash
+PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
+  --scenario patch_conflict \
+  --model-id gyms/rlm_sft/growth-qwen15-to-5b-v3-materialized \
+  --model-cache-dir gyms/rlm_sft/hf-cache \
+  --resume-checkpoint-path gyms/rlm_rl/run-hf-qwen5b-grown-v3-broad-v22-rl020-001/artifacts/checkpoints/hf-rl-ckpt-step-001020/training_state.pt \
+  --work-dir gyms/rlm_rl/run-hf-qwen5b-grown-v3-v31-live-patch-conflict-canary-001 \
+  --reference-model-mode replay_logprob \
+  --precision bf16 \
+  --device-kind rocm \
+  --format text
+```
+
 ### 2026-07-26 - HF Qwen 5B v3 v30 Live Recovery Canary
 
 Status: live sandboxed failure/recovery canary passes. This extends v29 from a

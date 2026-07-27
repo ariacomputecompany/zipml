@@ -319,6 +319,48 @@ def test_workflow_canary_recovery_scenario_counts_expected_failure(tmp_path=None
     assert metrics["passed"] is True
 
 
+def test_workflow_canary_patch_conflict_retries_after_injected_fault(tmp_path=None) -> None:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) if tmp_path is None else tmp_path
+    sandbox = workflow_canary.prepare_sandbox(root / "canary")
+    steps = workflow_canary.patch_conflict_canary_steps()
+    original = workflow_canary.hf_bench.generate_field_structured_tool_response
+
+    def fake_generate(_runtime, _loaded, prompt, **_kwargs):
+        step = next(candidate for candidate in steps if candidate.instruction in prompt)
+        return tool_response(step.tool, step.arguments), "{\"tool\": \"", {"fake": True}
+
+    workflow_canary.hf_bench.generate_field_structured_tool_response = fake_generate
+    try:
+        rows = workflow_canary.run_canary_steps(
+            object(),
+            object(),
+            sandbox,
+            steps,
+            max_generation_tokens=16,
+            generation_prompt_tokens=128,
+        )
+    finally:
+        workflow_canary.hf_bench.generate_field_structured_tool_response = original
+
+    metrics = workflow_canary.summarize_canary(rows)
+    workspace_file = sandbox.rlm_root / "workspace" / "src" / "checkpoint.rs"
+
+    assert rows[1]["step_id"] == "conflicting_patch"
+    assert rows[1]["execution"]["success"] is False
+    assert rows[1]["execution"]["error"] == "patch_conflict"
+    assert rows[1]["side_effect_expected"] is True
+    assert rows[3]["step_id"] == "retry_patch"
+    assert rows[3]["execution"]["success"] is True
+    assert "expected == actual" in workspace_file.read_text(encoding="utf-8")
+    assert rows[4]["execution"]["success"] is True
+    assert metrics["expected_failure_steps"] == 1
+    assert metrics["observed_expected_failures"] == 1
+    assert metrics["unexpected_side_effect_failures"] == 0
+    assert metrics["passed"] is True
+
+
 def test_workflow_canary_render_summary_uses_metric_keys() -> None:
     result = {
         "model_id": "model",

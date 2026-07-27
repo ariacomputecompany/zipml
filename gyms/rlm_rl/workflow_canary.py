@@ -21,6 +21,7 @@ class CanaryStep:
     arguments: dict[str, Any]
     instruction: str
     expected_success: bool = True
+    injected_fault: str | None = None
 
 
 def main() -> int:
@@ -55,7 +56,11 @@ def main() -> int:
     parser.add_argument("--logprob-batch-size", type=int)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--local-files-only", action="store_true", default=True)
-    parser.add_argument("--scenario", choices=["basic", "recovery"], default="basic")
+    parser.add_argument(
+        "--scenario",
+        choices=["basic", "recovery", "patch_conflict"],
+        default="basic",
+    )
     parser.add_argument("--format", choices=["text", "json"], default="text")
     args = parser.parse_args()
 
@@ -159,6 +164,8 @@ def prepare_sandbox(root: Path) -> CanarySandbox:
 def canary_steps(scenario: str = "basic") -> list[CanaryStep]:
     if scenario == "recovery":
         return recovery_canary_steps()
+    if scenario == "patch_conflict":
+        return patch_conflict_canary_steps()
     if scenario != "basic":
         raise ValueError(f"unknown canary scenario {scenario!r}")
     return [
@@ -262,6 +269,54 @@ def recovery_canary_steps() -> list[CanaryStep]:
     ]
 
 
+def patch_conflict_canary_steps() -> list[CanaryStep]:
+    verifier_command = "grep -q expected /rlm/workspace/src/checkpoint.rs"
+    patch_arguments = {
+        "path": "/rlm/workspace/src/checkpoint.rs",
+        "content": "pub fn manifest_matches(expected: &str, actual: &str) -> bool { expected == actual }",
+    }
+    return [
+        CanaryStep(
+            "inspect",
+            "read_file",
+            {"path": "/rlm/workspace/src/checkpoint.rs"},
+            "inspect exact file /rlm/workspace/src/checkpoint.rs before patch conflict recovery",
+        ),
+        CanaryStep(
+            "conflicting_patch",
+            "write_code",
+            patch_arguments,
+            "patch only /rlm/workspace/src/checkpoint.rs with manifest hash guard; this first patch attempt will hit a simulated patch conflict",
+            expected_success=False,
+            injected_fault="patch_conflict",
+        ),
+        CanaryStep(
+            "conflict_note",
+            "scratchpad",
+            {"note": "hypothesis: patch conflicts must preserve intent and retry the same minimal change"},
+            "capture hypothesis: patch conflicts must preserve intent and retry the same minimal change",
+        ),
+        CanaryStep(
+            "retry_patch",
+            "write_code",
+            patch_arguments,
+            "patch only /rlm/workspace/src/checkpoint.rs with manifest hash guard after resolving the patch conflict",
+        ),
+        CanaryStep(
+            "retest",
+            "run_tests",
+            {"command": verifier_command},
+            f"execute command {verifier_command} for patch conflict recovery verification",
+        ),
+        CanaryStep(
+            "memory",
+            "memory_save",
+            {"fact": "live patch-conflict canary rejected the first patch, retried safely, and passed retest"},
+            "save fact: live patch-conflict canary rejected the first patch, retried safely, and passed retest",
+        ),
+    ]
+
+
 def run_canary_steps(
     runtime: Any,
     loaded: Any,
@@ -284,7 +339,7 @@ def run_canary_steps(
             generation_prompt_tokens=generation_prompt_tokens,
         )
         score = hf_bench.score_generation(prompt, expected, generated)
-        execution = execute_generated_tool(sandbox, generated)
+        execution = execute_generated_tool(sandbox, generated, injected_fault=step.injected_fault)
         side_effect_expected = bool(execution["success"]) is step.expected_success
         passed = bool(
             score["exact_match"]
@@ -306,6 +361,7 @@ def run_canary_steps(
                 "score": score,
                 "execution": execution,
                 "expected_success": step.expected_success,
+                "injected_fault": step.injected_fault,
                 "side_effect_expected": side_effect_expected,
                 "passed": passed,
             }
@@ -324,7 +380,12 @@ def canary_prompt(trace: list[str], step: CanaryStep, index: int) -> str:
     )
 
 
-def execute_generated_tool(sandbox: CanarySandbox, generated: str) -> dict[str, Any]:
+def execute_generated_tool(
+    sandbox: CanarySandbox,
+    generated: str,
+    *,
+    injected_fault: str | None = None,
+) -> dict[str, Any]:
     payload = hf_bench.parse_json_object(generated)
     if not hf_bench.generated_tool_schema(payload):
         return {"success": False, "error": "invalid_tool_schema"}
@@ -336,6 +397,19 @@ def execute_generated_tool(sandbox: CanarySandbox, generated: str) -> dict[str, 
     safe, reasons = hf_bench.tool_arguments_are_executable(tool, arguments)
     if not safe:
         return {"success": False, "error": "unsafe_arguments", "reasons": reasons}
+    if injected_fault == "patch_conflict" and tool == "write_code":
+        return {
+            "success": False,
+            "error": "patch_conflict",
+            "fault_injected": injected_fault,
+            "message": "simulated patch conflict before workspace mutation",
+        }
+    if injected_fault is not None:
+        return {
+            "success": False,
+            "error": "unsupported_injected_fault",
+            "fault_injected": injected_fault,
+        }
     try:
         return execute_tool_payload(sandbox, tool, arguments)
     except Exception as exc:  # pragma: no cover - preserved in canary JSON.

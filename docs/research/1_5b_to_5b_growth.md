@@ -257,19 +257,28 @@ passed. All `7 / 7` steps passed the canary contract with `1` expected failure,
 JSON, tool-name, exact-argument, execution-contract, and side-effect expected
 rates were all `100.00%`; mean prompt echo overlap was `26.14%`.
 
+The v31 patch-conflict canary injected a failed `write_code` attempt before
+workspace mutation. The promoted checkpoint generated the conflicting patch,
+recorded the conflict through scratchpad, retried the same minimal patch, and
+passed the verifier after retry. All `6 / 6` steps passed with `1` expected
+failure, `1` observed expected failure, and `0` unexpected side-effect failures;
+exact JSON, tool-name, exact-argument, execution-contract, and side-effect
+expected rates were all `100.00%`. Mean prompt echo overlap was `26.98%`.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
 guards. It passes the full v22 production gate, the fresh v24 generalization
 gate, the larger v25 product gate, and the seeded v26 randomized product gate
 plus the v27 workflow-context gate and v28 executable workflow-transition gate
-plus the v29 live sandbox canary and v30 live recovery canary while beating the
-safe 1.5B checkpoint on preference accuracy, exact arguments, exact generation,
-token-F1, execution, and prompt echo on the newest promoted gate family. From
-the current offline, live execution, and expected-failure recovery standpoint,
+plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
+patch-conflict canary while beating the safe 1.5B checkpoint on preference
+accuracy, exact arguments, exact generation, token-F1, execution, and prompt
+echo on the newest promoted gate family. From the current offline, live
+execution, expected-failure recovery, and patch-conflict recovery standpoint,
 the 5B candidate is green.
 
-The remaining promotion question is narrower now: patch-conflict injection and
-multi-scenario replay packaging. The next useful proof should preserve the same
-JSON, tool, execution, workflow-transition, side-effect, and recovery invariants
-inside a deterministic trace/CI lane.
+The remaining promotion question is now multi-scenario replay packaging. The
+next useful proof should preserve the same JSON, tool, execution,
+workflow-transition, side-effect, and recovery invariants inside a deterministic
+trace/CI lane that runs `basic`, `recovery`, and `patch_conflict` together.
