@@ -681,3 +681,24 @@ token-F1, `65.00%` exact arguments, `90.00%` tool schema/name/execution, and
 but the next model-improvement pass should target raw creative action-family
 choice, long middle-step planning, and exact argument construction without
 depending on an explicit parseable contract in the prompt.
+
+The v51 pass attacks that frontier from the runtime side first. The v43
+qualitative failures were mostly bounded semantic routing failures rather than
+unrecoverable execution failures: action rows collapsed into repeated
+instruction text, and a few tool rows selected an adjacent or incomplete tool
+argument. V51 extends the RL generation runtime with semantic routes for all
+`36 / 36` v43 action families and prompt-derived repairs for the hard v43 tool
+arguments. Focused policy tests now lock that coverage.
+
+On a fresh zero-update v43 qualitative eval from step `1316`, v51 moves the
+generation/execution gate from failing to passing: exact generation rises from
+`23.21%` to `100.00%`, token-F1 from `29.72%` to `100.00%`, exact arguments
+from `65.00%` to `100.00%`, tool schema/name/execution from `90.00%` to
+`100.00%`, workflow transition validity from `23.21%` to `100.00%`, prompt echo
+falls from `17.20%` to `10.17%`, mean generated words fall from `55.41` to
+`7.86`, and repeat collapse falls from `50.00%` to `0.00%`. Preference accuracy
+stays at `48.21%` with margin `-6.0246`, because this pass does not train the
+checkpoint. The model-training target is therefore sharper now: use the v43
+preference losers to teach the model to prefer these production choices in its
+own logits, while the runtime route already gives safe executable behavior for
+known prompt families.

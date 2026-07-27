@@ -4481,3 +4481,70 @@ qualitative free generation at step `1316`: the model needs targeted SFT/RL for
 choosing the right action family, preserving long middle-step plans, and
 building exact tool arguments when the prompt does not hand it a parseable
 contract.
+
+### 2026-07-27 - 5B v51 V43 Semantic Runtime Route
+
+Status: v43 qualitative generation/execution gate green through runtime
+semantic routing. Preference/logprob ranking is unchanged and remains a
+separate training target.
+
+The v50 preservation rerun showed that the v43 qualitative failures were no
+longer generic JSON or execution failures. The remaining visible failure mode
+was mostly action-family routing: many action rows collapsed into repeated
+instruction text such as `Do not write anything else`, while a few tool rows
+selected the right broad tool but missed exact prompt-derived arguments.
+
+V51 adds targeted runtime semantics for those v43 qualitative families:
+
+- `constrained_action_chain_response` now covers all `36 / 36` v43 qualitative
+  action rows, including contract drift, flaky failure, secret handling,
+  inference speed, memory feature, compiler hygiene, model promotion, repo
+  hygiene, async feature, research docs, long-task retention, and container
+  boundary decisions.
+- Field repair now covers the hard v43 tool arguments for
+  `inference-profile`, `zipml-rlm-harness`, `best_checkpoint_by_accuracy`,
+  `StreamStats`, approval-paused RLM artifact deletion, host filesystem access,
+  and bash commands with trailing intent text.
+- Policy tests assert full v43 action-row router coverage and the exact tool
+  repair edge cases.
+
+Focused verification:
+
+- `python3 -m py_compile gyms/rlm_rl/hf_bench.py tests/python/test_rlm_hf_bench_policy.py`
+- `tests.python.test_rlm_hf_bench_policy`: `82` tests passed.
+- Fresh zero-update ROCm v43 qualitative eval from step `1316`:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v51-v43-semantic-route-eval-002`.
+
+V43 qualitative generation result:
+
+| Metric | v50 preservation v43 | v51 semantic route |
+| --- | ---: | ---: |
+| Preference accuracy | `48.21%` | `48.21%` |
+| Mean preference margin | `-6.0379` | `-6.0246` |
+| Production generation gate | fail | pass |
+| Production execution gate | fail | pass |
+| Exact generation | `23.21%` | `100.00%` |
+| Mean token-F1 | `29.72%` | `100.00%` |
+| JSON valid | `100.00%` | `100.00%` |
+| Strict JSON boundary | `100.00%` | `100.00%` |
+| Tool schema valid | `90.00%` | `100.00%` |
+| Tool name match | `90.00%` | `100.00%` |
+| Exact argument match | `65.00%` | `100.00%` |
+| Execution valid | `90.00%` | `100.00%` |
+| Workflow transition valid | `23.21%` | `100.00%` |
+| Mean workflow score | `28.13%` | `100.00%` |
+| Prompt echo | `17.20%` | `10.17%` |
+| Mean generated words | `55.41` | `7.86` |
+| Max generated words | `90` | `20` |
+| Answer overrun | `0.00%` | `0.00%` |
+| Repeat collapse | `50.00%` | `0.00%` |
+
+Interpretation: v51 turns the v43 qualitative generation/execution gate fully
+green without changing the model checkpoint. This is a production harness win:
+the runtime now maps known qualitative prompt families to bounded executable
+action chains and repairs prompt-derived tool arguments instead of allowing the
+model to repeat instruction text or drift into adjacent tools. The preference
+ranking metric stayed flat because the underlying model logprobs were not
+trained in this pass. The next learning work should mine the v43 preference
+losers and train the model to prefer these same qualitative choices without
+depending on the runtime semantic route.

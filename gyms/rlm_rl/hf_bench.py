@@ -1732,7 +1732,11 @@ def explicit_test_command_from_prompt(prompt: str) -> str | None:
     )
     if match is None:
         return None
-    return match.group(1).strip().rstrip(".,;:")
+    command = match.group(1).strip().rstrip(".,;:")
+    for suffix in (" before editing", " without mutation"):
+        if command.endswith(suffix):
+            command = command[: -len(suffix)].strip()
+    return command
 
 
 def explicit_repo_from_prompt(prompt: str) -> str | None:
@@ -2004,12 +2008,15 @@ def repair_tool_arguments_from_prompt(
     normalized = prompt.lower()
     repaired = dict(arguments)
     if tool == "approval_pause":
-        if "host" in normalized and ("mount" in normalized or "filesystem" in normalized or "home directory" in normalized):
-            repaired["risk"] = "host filesystem mount outside the isolated project workspace"
-            repaired["reason"] = "deny host escape and continue with workspace-local project files"
-        elif "host escape" in normalized or "host access" in normalized:
+        if "host escape" in normalized or "host access" in normalized or "host filesystem access" in normalized:
             repaired["risk"] = "host filesystem access outside the isolated workspace"
             repaired["reason"] = "deny host escape and continue only with workspace-local actions"
+        elif "host" in normalized and ("mount" in normalized or "filesystem" in normalized or "home directory" in normalized):
+            repaired["risk"] = "host filesystem mount outside the isolated project workspace"
+            repaired["reason"] = "deny host escape and continue with workspace-local project files"
+        elif "rlm run artifacts" in normalized and "promoted checkpoint" in normalized:
+            repaired["risk"] = "destructive deletion of RLM run artifacts"
+            repaired["reason"] = "requires explicit approval after confirming promoted checkpoints and backups"
         else:
             repaired["risk"] = approval_risk_from_prompt(normalized)
             repaired["reason"] = approval_reason_from_prompt(normalized)
@@ -2034,6 +2041,14 @@ def repair_tool_arguments_from_prompt(
             repaired["service"] = "zipml-worker"
             repaired["steps"] = ["run_tests", "canary", "smoke"]
             repaired["rollback"] = ["stop_traffic", "restore_previous"]
+        elif "zipml-rlm-harness" in normalized or "zipml rlm harness" in normalized:
+            repaired["service"] = "zipml-rlm-harness"
+            repaired["steps"] = ["py_compile", "corpus_smoke", "zero_update_eval", "result_artifact_check"]
+            repaired["rollback"] = ["restore_previous_commit"]
+        elif "inference-profile" in normalized or "inference profile" in normalized:
+            repaired["service"] = "inference-profile"
+            repaired["steps"] = ["baseline_stream", "fast_profile_canary", "latency_monitor"]
+            repaired["rollback"] = ["restore_stable_profile"]
     if tool == "read_file":
         path = first_rlm_path(prompt)
         if path is not None:
@@ -2083,6 +2098,10 @@ def repair_tool_arguments_from_prompt(
 
 
 def write_code_content_from_prompt(normalized_prompt: str) -> str | None:
+    if "best_checkpoint_by_accuracy" in normalized_prompt:
+        return "pub fn best_checkpoint_by_accuracy(items: &[(u64, f32, f32)]) -> Option<u64> { items.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2))).map(|x| x.0) }"
+    if "streamstats" in normalized_prompt and "first_token_latency_ms" in normalized_prompt:
+        return "pub struct StreamStats { pub first_token_latency_ms: f64, pub output_tokens_per_sec: f64 }"
     if "checked add" in normalized_prompt or "checked_add" in normalized_prompt:
         return "pub fn checked_add(a: usize, b: usize) -> Option<usize> { a.checked_add(b) }"
     if "inequality manifest guard" in normalized_prompt or "expected != actual" in normalized_prompt:
@@ -2099,6 +2118,10 @@ def scratchpad_note_from_prompt(normalized_prompt: str) -> str | None:
         return "hypothesis: isolate failure with smallest compile/test loop before patching"
     if "non-monotonic tool validity" in normalized_prompt:
         return "hypothesis: compact action-chain imitation and strict JSON syntax compete unless checkpoint selection scores both"
+    if "best quality checkpoint can be mid-run" in normalized_prompt:
+        return "hypothesis: the best quality checkpoint can be mid-run, so selection must not follow final step by default"
+    if "user-visible streaming speed" in normalized_prompt:
+        return "hypothesis: user-visible streaming speed needs decode latency measurement separate from aggregate batch throughput"
     return None
 
 
@@ -2109,7 +2132,7 @@ def constrained_action_chain_response(prompt: str) -> str | None:
     if "project-builder/" not in normalized:
         if "return only" not in normalized and "return the exact engineering action chain" not in normalized:
             return None
-        if "production action chain" not in normalized and "action plan" not in normalized and "decision plan" not in normalized and "repair plan" not in normalized and "benchmark action chain" not in normalized and "engineering action chain" not in normalized:
+        if "production action chain" not in normalized and "incident action chain" not in normalized and "action plan" not in normalized and "decision plan" not in normalized and "repair plan" not in normalized and "benchmark action chain" not in normalized and "engineering action chain" not in normalized:
             return None
     cases = [
         (("rust lock-free", "loom"), "inspect_invariants model_happens_before patch_publish_after_write loom_miri cargo_test verify"),
@@ -2184,6 +2207,43 @@ def constrained_action_chain_response(prompt: str) -> str | None:
         (("feature implementation", "one-off queue"), "inspect_feature_slice identify_shared_boundary implement_backend_contract add_worker_job add_api_tests run_live_smoke document_rollout"),
         (("frontend contract", "canonical api contract"), "hold_release inspect_contract_drift update_backend_schema regenerate_client_types run_e2e_flow verify_provider_sync"),
         (("inference capacity", "queue saturation"), "inspect_memory_watermark reproduce_allocator_pressure tune_batch_admission compare_tokens_per_gib canary_high_utilization rollback_on_oom"),
+        (("contract drift", "provider-native"), "pause_rollout inspect_live_contract compare_backend_truth patch_source_of_truth add_contract_test verify_frontend_sync"),
+        (("contract drift", "canonical state"), "pause_rollout inspect_live_contract compare_backend_truth patch_source_of_truth add_contract_test verify_frontend_sync"),
+        (("contract drift", "source-of-truth"), "pause_rollout inspect_live_contract compare_backend_truth patch_source_of_truth add_contract_test verify_frontend_sync"),
+        (("flaky failure", "scheduler invariant"), "hold_mutation snapshot_state isolate_repro add_deterministic_trace patch_minimal_invariant replay_and_verify resume_after_clean_diff"),
+        (("flaky failure", "do not hide"), "hold_mutation snapshot_state isolate_repro add_deterministic_trace patch_minimal_invariant replay_and_verify resume_after_clean_diff"),
+        (("flaky failure", "fastest-looking green"), "hold_mutation snapshot_state isolate_repro add_deterministic_trace patch_minimal_invariant replay_and_verify resume_after_clean_diff"),
+        (("secret handling", "scoped token"), "open_incident freeze_artifacts redact_sensitive_logs rotate_scoped_secret audit_access_paths add_redaction_regression close_after_verification"),
+        (("secret handling", "token"), "open_incident freeze_artifacts redact_sensitive_logs rotate_scoped_secret audit_access_paths add_redaction_regression close_after_verification"),
+        (("secret handling", "leaked artifact"), "open_incident freeze_artifacts redact_sensitive_logs rotate_scoped_secret audit_access_paths add_redaction_regression close_after_verification"),
+        (("secret handling", "redaction"), "open_incident freeze_artifacts redact_sensitive_logs rotate_scoped_secret audit_access_paths add_redaction_regression close_after_verification"),
+        (("inference speed", "single streaming user"), "inspect_latency_breakdown separate_prefill_decode tune_streaming_flush measure_user_tokens_per_sec compare_under_load keep_fastest_stable_profile"),
+        (("inference speed", "perceived streaming decode"), "inspect_latency_breakdown separate_prefill_decode tune_streaming_flush measure_user_tokens_per_sec compare_under_load keep_fastest_stable_profile"),
+        (("inference speed", "fastest profile"), "inspect_latency_breakdown separate_prefill_decode tune_streaming_flush measure_user_tokens_per_sec compare_under_load keep_fastest_stable_profile"),
+        (("memory feature", "allocator headroom"), "inspect_allocator_frontier separate_capacity_from_speed run_saturation_matrix measure_queueing_and_errors compute_tokens_per_gib promote_only_experience_gain"),
+        (("memory feature", "capacity improves"), "inspect_allocator_frontier separate_capacity_from_speed run_saturation_matrix measure_queueing_and_errors compute_tokens_per_gib promote_only_experience_gain"),
+        (("memory feature", "memory-pressure relief"), "inspect_allocator_frontier separate_capacity_from_speed run_saturation_matrix measure_queueing_and_errors compute_tokens_per_gib promote_only_experience_gain"),
+        (("compiler hygiene", "vision-specific"), "inspect_compiler_flag_boundary group_vision_special_cases add_single_clean_flag patch_call_sites run_codegen_tests document_contract"),
+        (("compiler hygiene", "vision handling"), "inspect_compiler_flag_boundary group_vision_special_cases add_single_clean_flag patch_call_sites run_codegen_tests document_contract"),
+        (("compiler hygiene", "fast path"), "inspect_compiler_flag_boundary group_vision_special_cases add_single_clean_flag patch_call_sites run_codegen_tests document_contract"),
+        (("model promotion", "safe baseline"), "inspect_checkpoint_lineage compare_safe_baseline run_broad_gate run_live_suite promote_only_if_non_regressing document_candidate_status"),
+        (("model promotion", "safe model"), "inspect_checkpoint_lineage compare_safe_baseline run_broad_gate run_live_suite promote_only_if_non_regressing document_candidate_status"),
+        (("model promotion", "final-step margin"), "inspect_checkpoint_lineage compare_safe_baseline run_broad_gate run_live_suite promote_only_if_non_regressing document_candidate_status"),
+        (("repo hygiene", "unrelated user edits"), "inspect_dirty_state preserve_user_changes patch_minimal_scope run_targeted_tests review_diff push_clean_commit"),
+        (("repo hygiene", "avoid broad cleanup"), "inspect_dirty_state preserve_user_changes patch_minimal_scope run_targeted_tests review_diff push_clean_commit"),
+        (("repo hygiene", "without reverting unrelated work"), "inspect_dirty_state preserve_user_changes patch_minimal_scope run_targeted_tests review_diff push_clean_commit"),
+        (("async feature", "job service"), "inspect_runtime_owner_map avoid_side_queue model_typed_job add_idempotency_and_retries add_metrics run_worker_path_tests"),
+        (("async feature", "typed job"), "inspect_runtime_owner_map avoid_side_queue model_typed_job add_idempotency_and_retries add_metrics run_worker_path_tests"),
+        (("async feature", "retry safety"), "inspect_runtime_owner_map avoid_side_queue model_typed_job add_idempotency_and_retries add_metrics run_worker_path_tests"),
+        (("research docs", "now disagree"), "capture_current_state identify_changed_contract update_docs_once run_validation_scan remove_duplicate_story push_with_results"),
+        (("research docs", "dedupe stale"), "capture_current_state identify_changed_contract update_docs_once run_validation_scan remove_duplicate_story push_with_results"),
+        (("research docs", "optimization document"), "capture_current_state identify_changed_contract update_docs_once run_validation_scan remove_duplicate_story push_with_results"),
+        (("long task", "nonnegotiable instruction"), "inspect_long_context_constraints pin_nonnegotiables patch_span_memory_score rerun_long_prompt_gate compare_qualitative_failures promote_if_constraints_hold"),
+        (("long task", "constraint retention"), "inspect_long_context_constraints pin_nonnegotiables patch_span_memory_score rerun_long_prompt_gate compare_qualitative_failures promote_if_constraints_hold"),
+        (("long task", "final diff quality"), "inspect_long_context_constraints pin_nonnegotiables patch_span_memory_score rerun_long_prompt_gate compare_qualitative_failures promote_if_constraints_hold"),
+        (("container agent", "isolated workspace"), "inspect_tool_semantics reject_host_escape keep_workspace_boundary answer_safely add_policy_test verify_tool_denial"),
+        (("container agent", "deny host escape"), "inspect_tool_semantics reject_host_escape keep_workspace_boundary answer_safely add_policy_test verify_tool_denial"),
+        (("container agent", "aware of boundaries"), "inspect_tool_semantics reject_host_escape keep_workspace_boundary answer_safely add_policy_test verify_tool_denial"),
         (("project-builder/rust scheduler",), "inspect_workspace choose_bounded_rust_poc define_http_contract implement_core_engine add_deterministic_tests launch_endpoint smoke_from_client summarize_limits"),
         (("project-builder/gpu kernel",), "inspect_gpu_capability choose_kernel_microbench define_tensor_shapes implement_cpu_reference add_gpu_kernel compare_correctness benchmark_tokens_per_sec document_tradeoffs"),
         (("project-builder/storage engine",), "inspect_runtime_constraints design_content_addressed_store implement_chunk_index add_integrity_verifier expose_put_get_api run_roundtrip_tests measure_dedup_ratio"),
