@@ -302,6 +302,15 @@ then passed `5 / 5` scenarios and `31 / 31` live generated transitions with
 `100.00%`, `3 / 3` expected failures observed, `0` unexpected side-effect
 failures, and `0` unexpected mutation steps.
 
+The v36 live suite added refusal-to-read-only recovery. The new
+`approval_detour` scenario pauses a destructive deletion request, records the
+approval denial, switches to read-only inspection plus verifier checks, and uses
+the same mutation guard to prove no workspace file changed. The single scenario
+passed `5 / 5`, and the full suite passed `6 / 6` scenarios and `36 / 36` live
+generated transitions with `100.00%` exact/tool/argument/execution/side-effect
+rates, mutation guard `100.00%`, `3 / 3` expected failures observed, `0`
+unexpected side-effect failures, and `0` unexpected mutation steps.
+
 ## Current Checkpoint
 
 The best grown path is now v3 broad-v22 RL20 step `1020` plus route/action
@@ -311,12 +320,13 @@ plus the v27 workflow-context gate and v28 executable workflow-transition gate
 plus the v29 live sandbox canary, v30 live recovery canary, and v31 live
 patch-conflict canary plus the v32 multi-scenario suite, v33 artifact
 verification lane, v34 stale-history live suite, and v35 rollback-repair live
-suite while beating the safe 1.5B checkpoint on preference accuracy, exact
-arguments, exact generation, token-F1, execution, and prompt echo on the newest
-promoted gate family. From the current offline, live execution,
-expected-failure recovery, patch-conflict recovery, stale-history safety
-priority, measured mutation safety, suite-packaged promotion, and
-release-artifact verification standpoint, the 5B candidate is green.
+suite, and v36 approval-detour live suite while beating the safe 1.5B checkpoint
+on preference accuracy, exact arguments, exact generation, token-F1, execution,
+and prompt echo on the newest promoted gate family. From the current offline,
+live execution, expected-failure recovery, patch-conflict recovery,
+stale-history safety priority, measured mutation safety, refusal-to-read-only
+detours, suite-packaged promotion, and release-artifact verification standpoint,
+the 5B candidate is green.
 
 The remaining promotion question is no longer whether the current checkpoint can
 execute the canary loops; it is whether broader live workflow families expose a

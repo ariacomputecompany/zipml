@@ -110,11 +110,16 @@ bad manifest guard, observes the expected verifier failure, repairs only the
 target file, reruns the verifier, checks an unrelated workspace file, and fails
 if any step mutates paths outside its allowed write surface.
 
+Use `--scenario approval_detour` to verify refusal-to-read-only recovery. It
+pauses a destructive request, records the approval denial, performs only
+read-only inspection and verifier checks, and relies on the mutation guard to
+prove no workspace file changed.
+
 Use `--scenario all` for the promotion-style suite. It loads the promoted model
 once, runs `basic`, `recovery`, `patch_conflict`, `stale_history`, and
-`rollback_repair` in isolated sandboxes, and emits one aggregate JSON artifact
-that must pass every scenario, step, contract, side-effect expectation, and
-mutation guard.
+`rollback_repair`, and `approval_detour` in isolated sandboxes, and emits one
+aggregate JSON artifact that must pass every scenario, step, contract,
+side-effect expectation, and mutation guard.
 
 The repo-owned promotion wrapper keeps the current grown-5B model, checkpoint,
 ROCm precision, and reference mode in one operator command:
@@ -130,7 +135,7 @@ loading the model:
 
 ```bash
 PYTHONPATH=python:.zipml/pytorch-runtime/site-packages python3 gyms/rlm_rl/workflow_canary.py \
-  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v35-live-rollback-repair-suite-001/results/latest.json \
+  --verify-result gyms/rlm_rl/run-hf-qwen5b-grown-v3-v36-live-approval-detour-suite-001/results/latest.json \
   --format text
 ```
 
