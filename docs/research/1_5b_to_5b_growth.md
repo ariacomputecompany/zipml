@@ -950,3 +950,32 @@ The improvement is not a finish line: many broad hard-negative action rows still
 lose in model ranking. The next training round should mine those remaining v65
 losers into a smaller, higher-signal continuation, with the same live and mixed
 generation preservation gates held fixed.
+
+Round 5, v66, adds that mining path as reusable tooling instead of another
+hand-built corpus. `gyms/rlm_sft/mine_preference_losers.py` reads `hf_bench`
+artifacts and emits explicit-choice JSONL rows from failed preference tasks. The
+v66 training corpus is mined from the v65 hard-negative run plus the v65 full
+mixed preservation run: `182` rows, `181` action-chain targets, and two-choice
+target-vs-previous-best-bad contrasts.
+
+The selected v66 checkpoint is
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v66-mined-loser-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000128/training_state.pt`.
+On the mined loser set, it doubles preference accuracy from `4.40%` to `8.79%`,
+improves mean margin from `-1.4732` to `-1.2774`, improves target logprob mean
+from `-125.8530` to `-124.5247`, and pushes best-bad logprob mean from
+`-115.7692` to `-119.1181`. Generated behavior remains fully green.
+
+The promotion result is again measured on the original full mixed preservation
+gate. V66 improves v65's `52.98%` preference accuracy and `+0.0651` margin to
+`53.57%` preference accuracy and `+0.1182` margin, while preserving `100.00%`
+exact generation, token-F1, JSON validity, strict boundary, tool schema, tool
+name, exact arguments, execution validity, workflow transition validity,
+project-builder validity, and project-builder score. The full live suite also
+stays green with `9 / 9` scenarios, `53 / 53` steps, `4 / 4` expected failures
+observed, and no unexpected mutations or side-effect failures.
+
+V66 step `128` is therefore the best promoted 5B surface under the current
+gates. The remaining problem is now sharply identified: compact shortcut
+families still dominate many action-chain logits. The next round should split
+the mined failures by shortcut class and train balanced slices, rather than just
+turning up the same loss weights.

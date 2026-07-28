@@ -5044,3 +5044,54 @@ Decision:
   action-chain ranking losers, so the next round should increase broad ranking
   pressure more effectively, likely by mining the remaining v65 losers into a
   smaller high-signal continuation rather than widening the corpus again.
+
+### 2026-07-28 - 5B v66 Mined-Loser Preference Round 5
+
+Status: mined-loser continuation produced another small promoted ranking win.
+V66 does not widen the task distribution. It mines the actual v65 preference
+losers and trains only target-vs-previous-best-bad pairs.
+
+Code and corpus changes:
+
+- Added `gyms/rlm_sft/mine_preference_losers.py`, a deterministic helper that
+  reads `hf_bench` artifacts and writes explicit-choice JSONL rows from failed
+  preference tasks.
+- Materialized `gyms/rlm_sft/corpus-out-qwen5b-v66-mined-losers` from the v65
+  hard-negative artifact and the v65 full mixed preservation artifact.
+- The mined corpus has `182` rows, `181` action-chain targets, and target-first
+  two-choice contrasts against the exact previous best-bad shortcut.
+
+Run artifacts:
+
+- V66 mined-loser RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v66-mined-loser-pref-rl-001`.
+- Selected v66 checkpoint:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v66-mined-loser-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000128/training_state.pt`.
+- V66 full mixed preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v66-weighted-v40-v43-project-preservation-eval-001`.
+- V66 full live canary:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v66-live-canary-suite-001`.
+
+Focused v66 mined-loser readout:
+
+| Run | Preference accuracy | Mean margin | Target logprob mean | Best-bad logprob mean | Generation result | Decision |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| v66 baseline from v65 | `4.40%` | `-1.4732` | `-125.8530` | `-115.7692` | `100.00%` exact/token-F1/JSON/schema/args/execution/workflow/project validity | Exposes hardest loser set |
+| v66 step `128` selected | `8.79%` | `-1.2774` | `-124.5247` | `-119.1181` | `100.00%` exact/token-F1/JSON/schema/args/execution/workflow/project validity | Diagnostic improvement |
+
+Promotion validation readout:
+
+| Gate | Result | Decision |
+| --- | --- | --- |
+| Full mixed v40/v43/project preservation | `53.57%` preference accuracy, margin `+0.1182`, target logprob mean `-96.1057`, best-bad logprob mean `-130.0327`; `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema, tool name, exact arguments, execution, workflow transition, project-builder validity, and project-builder score; echo `9.19%`, repeat `0.00%` | Pass, improves v65 mixed preference `52.98% -> 53.57%` |
+| Full live canary suite | `9 / 9` scenarios, `53 / 53` steps, `4 / 4` expected failures observed, `0` unexpected mutations, `0` unexpected side-effect failures | Pass |
+
+Decision:
+
+- V66 step `128` supersedes v65 as the best promoted 5B surface under the
+  current gates: same perfect generated production behavior and another broad
+  mixed ranking lift.
+- The mined-loser set is still extremely hard. The next round should not simply
+  increase weight again; it should split the mined failures by shortcut class
+  (`bash/git status`, `run_tests`, `deploy_plan`, `scratchpad`, `write_code`)
+  and train balanced slices so one shortcut family does not dominate the update.

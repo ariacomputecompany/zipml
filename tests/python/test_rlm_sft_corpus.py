@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -17,6 +18,19 @@ def load_corpus_module():
 corpus = load_corpus_module()
 
 
+def load_miner_module():
+    path = Path("gyms/rlm_sft/mine_preference_losers.py")
+    spec = importlib.util.spec_from_file_location("rlm_sft_mine_preference_losers", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+miner = load_miner_module()
+
+
 def test_argument_action_fidelity_samples_mix_tools_and_action_chains() -> None:
     samples = corpus.strict_argument_action_fidelity_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]
@@ -31,6 +45,41 @@ def test_argument_action_fidelity_samples_mix_tools_and_action_chains() -> None:
         "write_code",
     }
     assert any("inspect_generations" in sample["response"] for sample in action_samples)
+
+
+def test_mine_preference_losers_writes_target_first_rows() -> None:
+    artifact = {
+        "trained": {
+            "tasks": [
+                {
+                    "prompt": "hard prompt",
+                    "target": "inspect repair verify",
+                    "best_bad_completion": '{"tool": "run_tests","arguments": {"command": "cargo test"}}',
+                    "target_preferred": False,
+                    "choices": [
+                        "inspect repair verify",
+                        '{"tool": "run_tests","arguments": {"command": "cargo test"}}',
+                    ],
+                },
+                {
+                    "prompt": "already good",
+                    "target": "keep",
+                    "best_bad_completion": "bad",
+                    "target_preferred": True,
+                },
+            ]
+        }
+    }
+    with tempfile.TemporaryDirectory() as temp_dir:
+        artifact_path = Path(temp_dir) / "latest.json"
+        artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
+        rows = miner.mine_artifact(artifact_path, source="unit", start_index=0, max_choices=5)
+
+    assert len(rows) == 1
+    assert rows[0]["response"] == "inspect repair verify"
+    assert rows[0]["choices"][0] == "inspect repair verify"
+    assert rows[0]["choices"][1].startswith('{"tool": "run_tests"')
+    assert "v66-mined-unit" in rows[0]["prompt"]
 
 
 def test_argument_action_fidelity_tool_rows_validate() -> None:
