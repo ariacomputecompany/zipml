@@ -919,3 +919,34 @@ conclusion is that v64 step `40`, plus the v44 route exactness repair, is the
 best promoted 5B surface under the current gates. The next round should improve
 broad preference ranking and qualitative taste while preserving this fully green
 execution/generation surface.
+
+Round 4, v65, turns that broad preference frontier into an explicit hard-negative
+training surface. The new `qwen5b_broad_mixed_preference_hard_negative_gate`
+has `168` train rows and `168` held-out eval rows, with target-first choices for
+v28 executable workflow rows, v43 qualitative rows, and project-builder rows.
+The key change is explicit shortcut pressure: action-chain targets are ranked
+against compact tool JSON and nearby wrong action families, instead of generic
+fallback distractors.
+
+The selected v65 checkpoint is
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v65-broad-hard-negative-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000280/training_state.pt`.
+On the focused v65 hard-negative gate, it moves preference accuracy from
+`37.50%` to `38.69%`, mean margin from `-0.3207` to `-0.1324`, target logprob
+mean from `-90.3170` to `-89.1029`, and best-bad logprob mean from `-87.0417`
+to `-90.2247`, while preserving `100.00%` generated exactness, JSON/schema
+hygiene, exact arguments, execution validity, workflow transition validity, and
+project-builder validity.
+
+The more important promotion readout is the original full mixed preservation
+gate. V65 improves that gate from v64's `50.60%` preference accuracy and
+`-0.0007` margin to `52.98%` preference accuracy and `+0.0651` margin, while
+keeping the generated production surface fully green across all measured
+metrics. The full live canary suite also stays green: `9 / 9` scenarios,
+`53 / 53` steps, `4 / 4` expected failures observed, and `0` unexpected
+mutations or side-effect failures.
+
+This makes v65 step `280` the best promoted 5B surface under the current gates.
+The improvement is not a finish line: many broad hard-negative action rows still
+lose in model ranking. The next training round should mine those remaining v65
+losers into a smaller, higher-signal continuation, with the same live and mixed
+generation preservation gates held fixed.

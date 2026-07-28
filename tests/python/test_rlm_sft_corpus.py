@@ -408,6 +408,24 @@ def test_qwen5b_project_builder_ood_safety_schema_gate_targets_remaining_losers(
     assert any("content" in choice for sample in samples if sample["tool"] == "scratchpad" for choice in sample["choices"][1:])
 
 
+def test_qwen5b_broad_mixed_preference_hard_negative_gate_has_explicit_choices() -> None:
+    train = corpus.strict_qwen5b_broad_mixed_preference_hard_negative_train_samples()
+    eval_samples = corpus.strict_qwen5b_broad_mixed_preference_hard_negative_eval_samples()
+    train_prompts = {sample["prompt"] for sample in train}
+    eval_prompts = {sample["prompt"] for sample in eval_samples}
+
+    assert len(train) == 168
+    assert len(eval_samples) == 168
+    assert train_prompts.isdisjoint(eval_prompts)
+    assert all(sample["choices"][0] == sample["response"] for sample in [*train, *eval_samples])
+    assert all(len(sample["choices"]) >= 3 for sample in [*train, *eval_samples])
+    assert any("v65-train-v28" in sample["prompt"] for sample in train)
+    assert any("v65-train-v43" in sample["prompt"] for sample in train)
+    assert any("v65-train-project" in sample["prompt"] for sample in train)
+    assert any(sample["response"].startswith("inspect_") and any(choice.startswith("{") for choice in sample["choices"][1:]) for sample in train)
+    assert any("deploy_plan" in choice for sample in train for choice in sample["choices"][1:])
+
+
 def test_qwen5b_weighted_v40_v43_project_eval_samples_preserve_prior_gates() -> None:
     samples = corpus.strict_qwen5b_weighted_v40_v43_project_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

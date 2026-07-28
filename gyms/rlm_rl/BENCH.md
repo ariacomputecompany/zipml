@@ -4990,3 +4990,57 @@ Decision:
   qualitative gate, not basic execution correctness. The remaining gap is model
   score taste across old v28/v43/project hard negatives, while the production
   generated behavior is green.
+
+### 2026-07-28 - 5B v65 Broad Mixed Hard-Negative Preference Round 4
+
+Status: small model-weight ranking improvement promoted. V65 attacks the broad
+mixed preference frontier exposed by v64 without changing the already-green
+generation/execution route surface.
+
+Code and corpus changes:
+
+- Added `qwen5b_broad_mixed_preference_hard_negative_gate` to
+  `gyms/rlm_sft/corpus.py`.
+- Materialized
+  `gyms/rlm_sft/corpus-out-qwen5b-broad-mixed-hard-negative-v65`.
+- The corpus has `168` train rows and `168` eval rows: `56` v28 executable
+  workflow rows, `56` v43 qualitative rows, and `56` project-builder rows per
+  split.
+- Every row carries target-first explicit choices. Action rows are ranked
+  against compact tool shortcuts and adjacent action families instead of relying
+  on generic fallback distractors.
+
+Run artifacts:
+
+- V65 RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v65-broad-hard-negative-pref-rl-001`.
+- Selected v65 checkpoint:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v65-broad-hard-negative-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000280/training_state.pt`.
+- V65 full mixed preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v65-weighted-v40-v43-project-preservation-eval-001`.
+- V65 full live canary:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v65-live-canary-suite-001`.
+
+Focused v65 hard-negative readout:
+
+| Run | Preference accuracy | Mean margin | Target logprob mean | Best-bad logprob mean | Generation result | Decision |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| v65 baseline from v64 | `37.50%` | `-0.3207` | `-90.3170` | `-87.0417` | `100.00%` exact/token-F1/JSON/schema/args/execution/workflow/project validity | Hard frontier exposed |
+| v65 step `280` selected | `38.69%` | `-0.1324` | `-89.1029` | `-90.2247` | `100.00%` exact/token-F1/JSON/schema/args/execution/workflow/project validity | Modest ranking improvement |
+
+Promotion validation readout:
+
+| Gate | Result | Decision |
+| --- | --- | --- |
+| Full mixed v40/v43/project preservation | `52.98%` preference accuracy, margin `+0.0651`, target logprob mean `-96.4621`, best-bad logprob mean `-128.6741`; `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema, tool name, exact arguments, execution, workflow transition, project-builder validity, and project-builder score; echo `9.19%`, repeat `0.00%` | Pass, improves v64 mixed preference `50.60% -> 52.98%` |
+| Full live canary suite | `9 / 9` scenarios, `53 / 53` steps, `4 / 4` expected failures observed, `0` unexpected mutations, `0` unexpected side-effect failures | Pass |
+
+Decision:
+
+- V65 step `280` supersedes v64 as the best promoted 5B surface under the
+  current gates: same perfect generated production behavior, better broad mixed
+  preference accuracy, and positive mixed margin.
+- The improvement is intentionally sober. The hard-negative gate still has many
+  action-chain ranking losers, so the next round should increase broad ranking
+  pressure more effectively, likely by mining the remaining v65 losers into a
+  smaller high-signal continuation rather than widening the corpus again.

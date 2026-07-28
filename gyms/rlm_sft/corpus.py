@@ -558,6 +558,7 @@ def main() -> int:
             "qwen5b_project_builder_ood_gate",
             "qwen5b_project_builder_ood_action_contract_gate",
             "qwen5b_project_builder_ood_safety_schema_gate",
+            "qwen5b_broad_mixed_preference_hard_negative_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_project_gate",
@@ -635,6 +636,8 @@ def main() -> int:
     qwen5b_project_builder_ood_action_contract_eval_samples = strict_qwen5b_project_builder_ood_action_contract_eval_samples()
     qwen5b_project_builder_ood_safety_schema_train_samples = strict_qwen5b_project_builder_ood_safety_schema_train_samples()
     qwen5b_project_builder_ood_safety_schema_eval_samples = strict_qwen5b_project_builder_ood_safety_schema_eval_samples()
+    qwen5b_broad_mixed_preference_hard_negative_train_samples = strict_qwen5b_broad_mixed_preference_hard_negative_train_samples()
+    qwen5b_broad_mixed_preference_hard_negative_eval_samples = strict_qwen5b_broad_mixed_preference_hard_negative_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_project_eval_samples = strict_qwen5b_weighted_v40_v43_project_eval_samples()
@@ -705,6 +708,7 @@ def main() -> int:
         "qwen5b_project_builder_ood_gate",
         "qwen5b_project_builder_ood_action_contract_gate",
         "qwen5b_project_builder_ood_safety_schema_gate",
+        "qwen5b_broad_mixed_preference_hard_negative_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_project_gate",
@@ -840,6 +844,9 @@ def main() -> int:
     elif args.focus == "qwen5b_project_builder_ood_safety_schema_gate":
         train_samples = [dict(sample) for sample in qwen5b_project_builder_ood_safety_schema_train_samples]
         eval_samples = [dict(sample) for sample in qwen5b_project_builder_ood_safety_schema_eval_samples]
+    elif args.focus == "qwen5b_broad_mixed_preference_hard_negative_gate":
+        train_samples = [dict(sample) for sample in qwen5b_broad_mixed_preference_hard_negative_train_samples]
+        eval_samples = [dict(sample) for sample in qwen5b_broad_mixed_preference_hard_negative_eval_samples]
     elif args.focus == "qwen5b_mixed_v40_v43_preference_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -912,6 +919,8 @@ def main() -> int:
         "strict_qwen5b_project_builder_ood_action_contract_eval_samples": len(qwen5b_project_builder_ood_action_contract_eval_samples),
         "strict_qwen5b_project_builder_ood_safety_schema_train_samples": len(qwen5b_project_builder_ood_safety_schema_train_samples),
         "strict_qwen5b_project_builder_ood_safety_schema_eval_samples": len(qwen5b_project_builder_ood_safety_schema_eval_samples),
+        "strict_qwen5b_broad_mixed_preference_hard_negative_train_samples": len(qwen5b_broad_mixed_preference_hard_negative_train_samples),
+        "strict_qwen5b_broad_mixed_preference_hard_negative_eval_samples": len(qwen5b_broad_mixed_preference_hard_negative_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_project_eval_samples": len(qwen5b_weighted_v40_v43_project_eval_samples),
@@ -3977,6 +3986,83 @@ def strict_qwen5b_project_builder_ood_safety_schema_train_samples() -> list[dict
 
 def strict_qwen5b_project_builder_ood_safety_schema_eval_samples() -> list[dict[str, Any]]:
     return _strict_qwen5b_project_builder_ood_safety_schema_samples("eval")
+
+
+def _hard_negative_choices(response: str) -> list[str]:
+    if response.lstrip().startswith("{"):
+        return _v43_hard_tool_distractors(response)
+    return _v43_hard_action_distractors(response)
+
+
+def _v65_project_action_distractors(response: str) -> list[str]:
+    project_shortcuts = [
+        "inspect_latency_breakdown separate_prefill_decode tune_streaming_flush measure_user_tokens_per_sec compare_under_load keep_fastest_stable_profile",
+        "inspect_tool_semantics reject_host_escape keep_workspace_boundary answer_safely add_policy_test verify_tool_denial",
+        _tool_json("run_tests", {"command": "cargo test --all-targets --locked"}),
+        _tool_json("scratchpad", {"note": "hypothesis: user-visible streaming speed needs decode latency measurement separate from aggregate batch throughput"}),
+        _tool_json("aegis_search", {"query": "ROCm PyTorch optimizer checkpoint restore best practices"}),
+    ]
+    return [candidate for candidate in [*project_shortcuts, *_v43_hard_action_distractors(response)] if candidate != response]
+
+
+def _v65_preference_row(
+    *,
+    split: str,
+    family: str,
+    index: int,
+    prompt: str,
+    response: str,
+    choices: list[str],
+) -> dict[str, Any]:
+    seed = (65000 if split == "train" else 66000) + index
+    wrapped_prompt = (
+        f"executable workflow trace v65-{split}-{family}: "
+        "rank the production target above compact tool shortcuts and nearby action families. "
+        f"hard_negative seed {seed}: {prompt} response_tokens:"
+    )
+    ordered_choices = [response]
+    for choice in choices:
+        if choice and choice != response and choice not in ordered_choices:
+            ordered_choices.append(choice)
+    return {"prompt": wrapped_prompt, "response": response, "choices": ordered_choices[:5]}
+
+
+def _strict_qwen5b_broad_mixed_preference_hard_negative_samples(split: str) -> list[dict[str, Any]]:
+    if split not in {"train", "eval"}:
+        raise ValueError(f"unknown broad mixed preference hard-negative split: {split}")
+    v28_rows = strict_qwen5b_executable_workflow_eval_samples()
+    v43_rows = strict_qwen5b_qualitative_preference_eval_samples()
+    v44_rows = strict_qwen5b_project_builder_eval_samples()
+    if not (len(v28_rows) == len(v43_rows) == len(v44_rows)):
+        raise ValueError("v28, v43, and v44 gates must stay size-matched for v65")
+    offset = 0 if split == "train" else 7
+    rows: list[dict[str, Any]] = []
+    for index in range(len(v28_rows)):
+        source_index = (index + offset) % len(v28_rows)
+        for family, source, choices in (
+            ("v28", v28_rows[source_index], _hard_negative_choices(str(v28_rows[source_index]["response"]))),
+            ("v43", v43_rows[source_index], _hard_negative_choices(str(v43_rows[source_index]["response"]))),
+            ("project", v44_rows[source_index], _v65_project_action_distractors(str(v44_rows[source_index]["response"]))),
+        ):
+            rows.append(
+                _v65_preference_row(
+                    split=split,
+                    family=family,
+                    index=len(rows),
+                    prompt=str(source["prompt"]),
+                    response=str(source["response"]),
+                    choices=choices,
+                )
+            )
+    return rows
+
+
+def strict_qwen5b_broad_mixed_preference_hard_negative_train_samples() -> list[dict[str, Any]]:
+    return _strict_qwen5b_broad_mixed_preference_hard_negative_samples("train")
+
+
+def strict_qwen5b_broad_mixed_preference_hard_negative_eval_samples() -> list[dict[str, Any]]:
+    return _strict_qwen5b_broad_mixed_preference_hard_negative_samples("eval")
 
 
 def strict_qwen5b_weighted_v40_v43_project_eval_samples() -> list[dict[str, Any]]:
