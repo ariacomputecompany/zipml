@@ -4705,3 +4705,68 @@ Interpretation:
   qualitative breadth: more project-scale held-out tasks, fewer argument
   repairs in structured decoding, and stronger native free-generation before
   route repair has to intervene.
+
+### 2026-07-27 - 5B v59/v60 OOD Project-Builder Round 1
+
+Status: fresh OOD project-builder gate added; v60 is a useful ranking
+improvement but not a promotion checkpoint. The round confirms that the current
+model/runtime transfers partially to new project families, while native
+project-builder free generation still needs stronger action-contract learning.
+
+Corpus changes:
+
+- Added `qwen5b_project_builder_ood_gate` with `56` held-out eval rows and
+  `56` direct OOD train rows.
+- The gate keeps the v44 shape, but uses fresh project families: Tokio
+  watchdog, ROCm matmul, durable log, wire parser, priority worker, stream
+  latency lab, sandbox tools, adapter serving, multi-step feature, research
+  cleanup, throughput repair, and systems demo.
+- Held-out eval remains balanced at `36` action rows and `20` tool rows, with
+  all ten canonical tools represented twice and train/eval prompts disjoint.
+- Materialized corpus:
+  `gyms/rlm_sft/corpus-out-qwen5b-project-builder-ood-v59`.
+
+Run artifacts:
+
+- v59 zero-update OOD baseline:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v59-project-ood-baseline-eval-001`.
+- v59 SFT warm-start:
+  `gyms/rlm_sft/run-hf-qwen5b-grown-v3-v59-project-ood-sft-001`.
+- v60 OOD hard-negative RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v60-project-ood-pref-rl-001`.
+
+Focused results:
+
+| Run | Seed checkpoint | Preference accuracy | Mean margin | Exact generation | Token-F1 | Exact args | Execution valid | Workflow valid | Project valid / score | Decision |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v59 zero-update baseline | v57 step `432` | `42.86%` | `-0.3297` | `21.43%` | `28.96%` | `60.00%` | `90.00%` | `21.43%` | `0.00%` / `18.40%` | Baseline |
+| v60 RL baseline | v59 SFT step `6` | `42.86%` | `-0.3364` | `21.43%` | `28.81%` | `60.00%` | `90.00%` | `21.43%` | `0.00%` / `20.14%` | Seed |
+| v60 RL final | v59 SFT step `6` | `50.00%` | `-0.0487` | `21.43%` | `28.28%` | `60.00%` | `90.00%` | `21.43%` | `0.00%` / `25.52%` | Diagnostic only |
+
+SFT readout:
+
+| Run | Loss | Token accuracy | Token-F1 | Exact generation | JSON valid | Tool schema | Prompt echo | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v59 SFT baseline | `3.8554` | `38.10%` | `7.77%` | `0.00%` | `75.00%` | `5.00%` | `35.20%` | Baseline |
+| v59 SFT step `6` | `3.7913` | `39.07%` | `8.79%` | `0.00%` | `90.00%` | `5.00%` | `30.96%` | Recommended intermediate |
+| v59 SFT step `12` | `3.7569` | `39.07%` | `8.92%` | `0.00%` | `85.00%` | `5.00%` | `34.77%` | Final not selected |
+
+V60 selected
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v60-project-ood-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000140/training_state.pt`
+by preference accuracy then margin. Relative to the v60 seed, it raises
+preference accuracy by `+7.14` absolute points (`+16.67%` relative), improves
+mean margin by `+0.2877`, raises target logprob by `+5.8013`, pushes shortcut
+negatives down by about `-3.64`, and improves mean project-builder score from
+`20.14%` to `25.52%`.
+
+Interpretation:
+
+- Round 1 found a real OOD project-builder gap: tool routing is mostly healthy,
+  but native action-chain generation still collapses into prompt fragments,
+  generic project language, or adjacent project families.
+- SFT improved likelihood and prompt echo, and RL improved preference ranking,
+  but neither produced project-builder-valid outputs on this fresh OOD gate.
+- V60 should be kept as a diagnostic/ranking artifact and possible seed, not as
+  a promoted model. The next round should focus on native action-contract
+  learning for v59-style project prompts, with a smaller inner-loop generation
+  slice and full `56`-row OOD validation only at the round boundary.

@@ -344,6 +344,28 @@ def test_qwen5b_project_builder_eval_samples_are_fresh_and_balanced() -> None:
     assert any("container agent" in sample["prompt"] for sample in action_samples)
 
 
+def test_qwen5b_project_builder_ood_samples_are_fresh_balanced_and_disjoint() -> None:
+    train = corpus.strict_qwen5b_project_builder_ood_train_samples()
+    samples = corpus.strict_qwen5b_project_builder_ood_eval_samples()
+    tool_samples = [sample for sample in samples if "tool" in sample]
+    action_samples = [sample for sample in samples if "tool" not in sample]
+    report = corpus.validate_tool_samples(tool_samples)
+
+    assert len(train) == 56
+    assert len(samples) == 56
+    assert len(tool_samples) == 20
+    assert len(action_samples) == 36
+    assert {sample["prompt"] for sample in train}.isdisjoint(sample["prompt"] for sample in samples)
+    assert report["ok"]
+    assert set(report["tool_counts"]) == set(corpus.TOOL_SCHEMAS)
+    assert all(count == 2 for count in report["tool_counts"].values())
+    assert all("project-builder-v59/" in sample["prompt"] or "toolcall v59 project-ood" in sample["prompt"] for sample in samples)
+    assert any("tokio watchdog" in sample["prompt"] for sample in action_samples)
+    assert any("rocm matmul" in sample["prompt"] for sample in action_samples)
+    assert any("stream latency lab" in sample["prompt"] for sample in action_samples)
+    assert any("sandbox tools" in sample["prompt"] for sample in action_samples)
+
+
 def test_qwen5b_weighted_v40_v43_project_eval_samples_preserve_prior_gates() -> None:
     samples = corpus.strict_qwen5b_weighted_v40_v43_project_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

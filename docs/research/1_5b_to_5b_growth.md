@@ -769,3 +769,26 @@ abstraction is now: v57 is the strongest promotable 5B checkpoint, and v58 makes
 the production route surface honest enough to promote against current gates.
 The next frontier is qualitative breadth and reducing structured-decoder repair
 dependence, not basic tool execution.
+
+Round 1 on that frontier added the v59 OOD project-builder gate. It keeps the
+same production categories as the earlier project-builder work but replaces the
+fixtures with fresh systems tasks: Tokio watchdog, ROCm matmul, durable log,
+wire parser, priority worker, stream latency lab, sandbox tools, adapter
+serving, multi-step feature, research cleanup, throughput repair, and systems
+demo. The gate has `56` held-out rows (`36` action, `20` balanced canonical
+tool rows) and disjoint train/eval prompts, so it is a real generalization
+probe rather than another replay of v44.
+
+The v59 zero-update baseline from v57 step `432` reached `42.86%` preference
+accuracy, `-0.3297` margin, `21.43%` exact generation, `28.96%` token-F1,
+`60.00%` exact arguments, `90.00%` execution validity, `21.43%` workflow
+validity, and `0.00%` project-builder validity. A small v59 SFT warm-start moved
+loss and token-F1 in the right direction but did not unlock exact free
+generation. V60 then ran four hard-negative RL updates from the recommended SFT
+step-`6` checkpoint. It improved preference accuracy to `50.00%`, margin to
+`-0.0487`, target logprob by `+5.8013`, and mean project-builder score from
+`20.14%` to `25.52%`, while exact generation, exact arguments, execution,
+workflow validity, and project-builder validity stayed flat. V60 is therefore a
+diagnostic/ranking artifact, not a new promoted model. The promoted current
+surface remains v57 plus the v58 route repair until an OOD project round improves
+visible project-builder generation without regressing preservation gates.
