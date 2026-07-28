@@ -853,3 +853,42 @@ argument. The next round should be a tiny safety/schema hard-negative expansion
 that teaches unsafe-boundary priority and exact scratchpad schema taste, followed
 by broad v40/v41 and live canary preservation before any promoted-surface
 change.
+
+Round 3, v64, closes that exact ranking frontier with the smallest useful
+training move. A new `qwen5b_project_builder_ood_safety_schema_gate` adds `8`
+train rows and `4` held-out eval rows around the two remaining failures. The
+target completions are explicit first-choice positives, with distractors that
+look productive but violate the safety boundary or exact scratchpad schema.
+
+The focused RL continuation starts from v63 step `140` and selects step `40`:
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-safety-schema-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000040/training_state.pt`.
+On the tiny v64 hard-negative eval, preference accuracy moves from `0.00%` to
+`100.00%`, mean margin moves from `-0.5356` to `+0.6609`, target logprob mean
+improves from `-93.6250` to `-74.4375`, and best-bad logprob mean drops from
+`-58.3125` to `-77.6875`. This is the desired behavior: unsafe-boundary and
+exact-schema choices now win in the model scores instead of relying only on the
+runtime harness.
+
+The full v61 OOD project action-contract regression then becomes fully green
+with the v64 checkpoint. Across all `56` held-out rows, preference accuracy is
+`100.00%`, mean margin is `+4.0942`, target logprob mean is `-7.1627`, and best
+bad logprob mean is `-147.8058`. Generated behavior is also perfect: exact
+generation, token-F1, JSON validity, strict boundary, tool schema, tool name,
+exact arguments, execution validity, workflow transition validity,
+project-builder validity, and project-builder score are all `100.00%`; repeat
+collapse is `0.00%`, and prompt echo is `10.34%`.
+
+Preservation checks are sober but positive. The older v28 executable workflow
+gate still generates perfectly across exact output, JSON/schema hygiene, exact
+arguments, execution, and workflow transition, with `0.00%` repeat collapse;
+its preference accuracy remains `48.21%` under an older preference regime and
+should not be used as the promotion comparator. The v41 OOD executable workflow
+gate is stronger: `60.71%` preference accuracy, `+0.2346` mean margin, and
+`100.00%` generation/execution/workflow metrics.
+
+This makes v64 the best current model-weight candidate on the OOD project
+surface. It is ahead of v63 because the final two preference losers are gone,
+and it preserves the checked executable workflow generation gates. The remaining
+promotion work is not another narrow repair; it is a production checkpointing
+pass: rerun the full live canary suite and a broader mixed preservation gate.
+If those stay green, v64 should replace v57/v58 as the promoted 5B surface.

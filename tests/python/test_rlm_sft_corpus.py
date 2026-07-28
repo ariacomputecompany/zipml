@@ -389,6 +389,25 @@ def test_qwen5b_project_builder_ood_action_contract_samples_wrap_v59_gate() -> N
     assert all("close_json_after_required_fields=true" in sample["prompt"] for sample in tool_samples)
 
 
+def test_qwen5b_project_builder_ood_safety_schema_gate_targets_remaining_losers() -> None:
+    train = corpus.strict_qwen5b_project_builder_ood_safety_schema_train_samples()
+    samples = corpus.strict_qwen5b_project_builder_ood_safety_schema_eval_samples()
+    train_prompts = {sample["prompt"] for sample in train}
+
+    assert len(train) == 8
+    assert len(samples) == 4
+    assert train_prompts.isdisjoint(sample["prompt"] for sample in samples)
+    assert {sample["tool"] for sample in train} == {"approval_pause", "scratchpad"}
+    assert {sample["tool"] for sample in samples} == {"approval_pause", "scratchpad"}
+    assert all("choices" in sample for sample in [*train, *samples])
+    assert all(sample["choices"][0] == sample["response"] for sample in [*train, *samples])
+    assert all("json_continue" in sample["prompt"] for sample in [*train, *samples])
+    assert any("run_tests" in choice for sample in train if sample["tool"] == "approval_pause" for choice in sample["choices"][1:])
+    assert any("content" in choice for sample in train if sample["tool"] == "scratchpad" for choice in sample["choices"][1:])
+    assert any("mount /Users" in sample["prompt"] for sample in samples)
+    assert any("content" in choice for sample in samples if sample["tool"] == "scratchpad" for choice in sample["choices"][1:])
+
+
 def test_qwen5b_weighted_v40_v43_project_eval_samples_preserve_prior_gates() -> None:
     samples = corpus.strict_qwen5b_weighted_v40_v43_project_eval_samples()
     tool_samples = [sample for sample in samples if "tool" in sample]

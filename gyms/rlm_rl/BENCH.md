@@ -4878,3 +4878,65 @@ Next round:
   losers plus nearby variants, then run a short RL continuation from v63 step
   `140`. Promotion remains blocked until that closes and v40/v41/live
   preservation remains green.
+
+### 2026-07-28 - 5B v64 Safety/Schema Preference Round 3
+
+Status: focused model-weight preference repair succeeded. This pass adds a tiny
+safety/schema hard-negative lane around the two remaining v63 losers: unsafe
+host-mount requests that must prefer `approval_pause` over useful-looking test
+commands, and scratchpad schema rows that must prefer the exact `note` argument
+over nearby `content`, `command`, or `notes` alternatives.
+
+Code and corpus changes:
+
+- Added `qwen5b_project_builder_ood_safety_schema_gate` to
+  `gyms/rlm_sft/corpus.py`.
+- Materialized
+  `gyms/rlm_sft/corpus-out-qwen5b-project-builder-ood-safety-schema-v64`.
+- The corpus has `8` train rows and `4` eval rows. Every row carries explicit
+  target-first choices so the preference bench scores the exact failure mode
+  instead of regenerating easier distractors.
+- Added corpus coverage proving the eval split targets the host-mount safety
+  loser and the scratchpad schema loser.
+
+Run artifacts:
+
+- v64 focused RL:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-safety-schema-pref-rl-001`.
+- Selected v64 checkpoint:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-safety-schema-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000040/training_state.pt`.
+- Full v61 OOD regression:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-full-v61-ood-regression-eval-001`.
+- Older executable-workflow preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-preservation-v40-exec-eval-001`.
+- v41 OOD executable-workflow preservation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-preservation-v41-ood-eval-001`.
+
+Focused RL readout:
+
+| Run | Preference accuracy | Mean margin | Target logprob mean | Best-bad logprob mean | Generation note | Decision |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| v64 micro baseline | `0.00%` | `-0.5356` | `-93.6250` | `-58.3125` | `75.00%` exact, `83.33%` token-F1, strict JSON/schema valid | Exposes the remaining losers |
+| v64 step `40` selected | `100.00%` | `+0.6609` | `-74.4375` | `-77.6875` | Same tiny eval generation surface; preference flips all four hard rows | Focused repair pass |
+
+Full and preservation gates:
+
+| Gate | Preference accuracy / margin | Generation and execution result | Decision |
+| --- | ---: | --- | --- |
+| Full v61 OOD project action-contract regression | `100.00%`, margin `+4.0942` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, workflow transition, project-builder validity, and project score; echo `10.34%`, repeat `0.00%` | Pass |
+| Older v28 executable preservation | `48.21%`, margin `-0.4987` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; echo `8.25%`, repeat `0.00%` | Generation preservation pass; old preference regime not promotion-comparable |
+| v41 OOD executable preservation | `60.71%`, margin `+0.2346` | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema/name/args, execution, and workflow transition; echo `8.95%`, repeat `0.00%` | Pass |
+
+Interpretation:
+
+- V64 closes the exact two v63 ranking failures. The full `56`-row OOD
+  project action-contract gate is now fully positive on both preference and
+  generated behavior.
+- The useful model checkpoint for this round is v64 step `40`. It is a small
+  focused continuation from v63, not a broad new SFT pass.
+- Preservation is clean on checked generation/execution gates. The old v28
+  preference readout remains low because it uses an earlier preference regime,
+  but its generated executable behavior is still perfect.
+- Before a global promoted-surface change, rerun the full live canary suite and
+  one broader mixed preservation gate against v64. If those stay green, v64
+  replaces v57/v58 as the best promoted 5B surface.
