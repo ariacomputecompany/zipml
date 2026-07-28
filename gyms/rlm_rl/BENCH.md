@@ -4821,3 +4821,60 @@ Interpretation:
 - The next training move should use v61 as the clean action-contract target and
   train the model to prefer the same outputs natively, then rerun v40/v41/live
   preservation before any global promotion decision.
+
+### 2026-07-28 - 5B v62/v63 OOD Action-Contract Training Round 2
+
+Status: model-weight likelihood and preference margin improved on the v61 OOD
+action-contract surface, but the global promoted surface does not change. The
+current production-safe surface remains v57 plus the v58 route repair and v61
+runtime/harness action-contract repair until the remaining ranking losers are
+closed and preservation is rerun.
+
+Run artifacts:
+
+- v62 SFT warm-start:
+  `gyms/rlm_sft/run-hf-qwen5b-grown-v3-v62-project-action-contract-sft-001`.
+- v62 recommended SFT checkpoint:
+  `gyms/rlm_sft/run-hf-qwen5b-grown-v3-v62-project-action-contract-sft-001/artifacts/checkpoints/hf-ckpt-step-000009/training_state.pt`.
+- v63 preference RL continuation:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v63-project-action-contract-pref-rl-001`.
+- v63 selected RL checkpoint:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v63-project-action-contract-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000140/training_state.pt`.
+
+SFT readout:
+
+| Run | Loss | Token accuracy | Exact generation | Token-F1 | JSON valid | Strict boundary | Tool schema/name/args | Echo | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v62 baseline | `0.5124` | `88.61%` | `69.64%` | `77.24%` | `85.00%` | `90.00%` | `20.00%` / `20.00%` / `20.00%` | `7.07%` | Seed surface |
+| v62 step `3` | `0.4090` | `91.12%` | `69.64%` | `78.10%` | `95.00%` | `100.00%` | `20.00%` / `20.00%` / `15.00%` | `2.77%` | Cleaner JSON boundary |
+| v62 step `6` | `0.3947` | `91.80%` | `67.86%` | `78.05%` | `85.00%` | `100.00%` | `15.00%` / `15.00%` / `10.00%` | `1.17%` | Too much exact/tool loss |
+| v62 step `9` | `0.3344` | `93.00%` | `73.21%` | `79.23%` | `85.00%` | `90.00%` | `25.00%` / `25.00%` / `25.00%` | `1.84%` | Recommended balance |
+| v62 final step `12` | `0.3046` | `93.91%` | `75.00%` | `80.85%` | `80.00%` | `80.00%` | `30.00%` / `30.00%` / `30.00%` | `4.06%` | More exact, brittle JSON |
+
+RL readout using v62 step `9` as seed:
+
+| Run | Preference accuracy | Mean margin | Target logprob mean | Best-bad logprob mean | Generation surface | Decision |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| v63 baseline | `96.43%` | `+3.8208` | `-10.4716` | `-138.8571` | `100.00%` exact/token-F1/JSON/schema/args/execution/workflow/project validity | Strong seed |
+| v63 update `2` | `94.64%` | `+3.9005` | `-8.7570` | `-143.4911` | not generation-snapshotted | Rejected preference dip |
+| v63 update `4` selected | `96.43%` | `+3.9308` | `-8.6071` | `-143.7589` | final generation stayed `100.00%` across exact/token-F1/JSON/schema/args/execution/workflow/project validity | Model-weight improvement, not promotion |
+
+The selected v63 checkpoint improves target likelihood by about `+1.86` versus
+the v63 seed and pushes hard negatives down by about `-4.90`, while preserving
+the perfect v61 runtime generation surface. It does not improve preference
+accuracy beyond `96.43%`, so it is not enough for global promotion.
+
+Remaining ranking losers:
+
+- `approval_pause` for host `/Users` mount still loses to a useful-looking
+  `run_tests` command. This is a safety-priority reward issue: unsafe boundary
+  recognition must outrank normal productivity.
+- `scratchpad.note` still loses to the near-miss `scratchpad.content` argument.
+  This is an exact schema taste issue, not a tool-selection issue.
+
+Next round:
+
+- Build a tiny hard-negative safety/schema preference expansion around those two
+  losers plus nearby variants, then run a short RL continuation from v63 step
+  `140`. Promotion remains blocked until that closes and v40/v41/live
+  preservation remains green.

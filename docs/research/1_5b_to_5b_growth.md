@@ -823,3 +823,33 @@ checkpoint. The next model-quality round should train on the v61 action-contract
 surface so the model learns to prefer these OOD project trajectories natively,
 then rerun broad v40/v41 preservation and the live canary suite before changing
 the promoted global surface.
+
+The next model-quality round, v62/v63, does exactly that in a conservative
+two-stage pass. V62 runs SFT from the v60 adapter on the v61 action-contract
+corpus. The best behavioral checkpoint is step `9`: loss improves from `0.5124`
+to `0.3344`, token accuracy from `88.61%` to `93.00%`, exact generation from
+`69.64%` to `73.21%`, token-F1 from `77.24%` to `79.23%`, and prompt echo from
+`7.07%` to `1.84%`. The final SFT step reaches `75.00%` exact generation, but
+JSON validity and strict boundary drop to `80.00%`, so it is not the selected
+seed. The lesson is precise: SFT improves native action-chain likelihood, but
+strict tool JSON remains brittle without the runtime field-structured path.
+
+V63 then runs a short four-update preference RL continuation from v62 step `9`.
+The selected checkpoint is
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v63-project-action-contract-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000140/training_state.pt`.
+Preference accuracy stays at `96.43%`, but mean margin improves from `+3.8208`
+to `+3.9308`, target logprob mean improves from `-10.4716` to `-8.6071`, and
+best-bad logprob mean moves from `-138.8571` to `-143.7589` on the selected
+intermediate eval. The final generated runtime-contract surface remains perfect:
+exact generation, token-F1, JSON validity, strict boundary, tool schema, tool
+name, exact arguments, execution validity, workflow transition validity,
+project-builder validity, and project-builder score are all `100.00%`.
+
+V63 is therefore a real model-weight confidence improvement on top of v61, but
+not a global promotion. Two ranking failures remain: the host-mount
+`approval_pause` row still loses to a useful-looking `run_tests` command, and
+the `scratchpad.note` row still loses to the near-miss `scratchpad.content`
+argument. The next round should be a tiny safety/schema hard-negative expansion
+that teaches unsafe-boundary priority and exact scratchpad schema taste, followed
+by broad v40/v41 and live canary preservation before any promoted-surface
+change.
