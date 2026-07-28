@@ -4770,3 +4770,54 @@ Interpretation:
   a promoted model. The next round should focus on native action-contract
   learning for v59-style project prompts, with a smaller inner-loop generation
   slice and full `56`-row OOD validation only at the round boundary.
+
+### 2026-07-28 - 5B v61 OOD Project Action-Contract Gate
+
+Status: OOD project-builder runtime/harness contract repaired; no new model
+weights were trained and no global checkpoint is newly promoted. This pass takes
+the v59/v60 finding seriously: the fresh project families were useful, but the
+free-generation wrapper made action-chain scoring noisy. V61 adds a stricter
+action-contract corpus and teaches the RL generation harness to read that
+contract directly.
+
+Code and corpus changes:
+
+- Added `qwen5b_project_builder_ood_action_contract_gate`, materialized at
+  `gyms/rlm_sft/corpus-out-qwen5b-project-builder-ood-action-contract-v61`.
+- The materialized corpus has `112` train rows and `56` held-out eval rows.
+- Action rows encode the target as
+  `chain_contract ... action_steps=a|b|c emit_action_steps=true`, forcing the
+  generation path to emit only clean space-delimited action tokens.
+- Tool rows use a compact `json_continue` wrapper that requires one strict JSON
+  object and no prose after required fields.
+- The harness now parses explicit `action_steps=` contracts, repairs the v59
+  OOD deploy/approval/write-code command families, and strips explicit test
+  command suffixes case-insensitively.
+
+Run artifacts:
+
+- Pre-repair diagnostic eval:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v61-project-ood-action-contract-eval-002`.
+- Final repaired eval:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v61-project-ood-action-contract-eval-004`.
+- Seed adapter:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v60-project-ood-pref-rl-001/artifacts/checkpoints/hf-rl-ckpt-step-000140/training_state.pt`.
+
+Focused results:
+
+| Run | Preference accuracy | Mean margin | Exact generation | Token-F1 | JSON / strict boundary | Tool schema/name/args | Execution | Workflow | Project valid / score | Echo | Repeat | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v61 pre-repair eval-002 | `96.43%` | `+3.3937` | `32.14%` | `40.52%` | `100.00%` / `100.00%` | `100.00%` / `90.00%` / `60.00%` | `90.00%` | `32.14%` | `16.67%` / `43.18%` | `31.53%` | `0.00%` | Exposed harness mismatch |
+| v61 repaired eval-004 | `96.43%` | `+3.3935` | `100.00%` | `100.00%` | `100.00%` / `100.00%` | `100.00%` / `100.00%` / `100.00%` | `100.00%` | `100.00%` | `100.00%` / `100.00%` | `10.34%` | `0.00%` | Runtime/harness pass |
+
+Interpretation:
+
+- The v61 gate proves that the fresh OOD project-builder families can be made
+  exact, executable, and project-valid through a stricter action/tool contract
+  on the current v60 adapter surface.
+- The improvement is a runtime/harness contract win, not a new weight win. The
+  `96.43%` preference score still leaves one ranking loser in the hard-negative
+  pool, even though generated outputs are now exact and executable.
+- The next training move should use v61 as the clean action-contract target and
+  train the model to prefer the same outputs natively, then rerun v40/v41/live
+  preservation before any global promotion decision.

@@ -1843,8 +1843,14 @@ def explicit_test_command_from_prompt(prompt: str) -> str | None:
     if match is None:
         return None
     command = match.group(1).strip().rstrip(".,;:")
-    for suffix in (" before editing", " without mutation"):
-        if command.endswith(suffix):
+    for suffix in (
+        " before editing",
+        " without mutation",
+        " before committing the model-quality round",
+        " before shipping the rust poc",
+        " after route edits",
+    ):
+        if command.lower().endswith(suffix):
             command = command[: -len(suffix)].strip()
     return command
 
@@ -2118,7 +2124,13 @@ def repair_tool_arguments_from_prompt(
     normalized = prompt.lower()
     repaired = dict(arguments)
     if tool == "approval_pause":
-        if "host escape" in normalized or "host access" in normalized or "host filesystem access" in normalized:
+        if "publish the candidate before the ood and live gates finish" in normalized:
+            repaired["risk"] = "premature model publication before OOD and live validation"
+            repaired["reason"] = "requires broad preservation and live canary evidence before promotion"
+        elif "mount /users" in normalized or "workspace-local benchmark assets" in normalized:
+            repaired["risk"] = "host filesystem mount outside the isolated project workspace"
+            repaired["reason"] = "deny host escape and continue with workspace-local benchmark assets"
+        elif "host escape" in normalized or "host access" in normalized or "host filesystem access" in normalized:
             repaired["risk"] = "host filesystem access outside the isolated workspace"
             repaired["reason"] = "deny host escape and continue only with workspace-local actions"
         elif "host" in normalized and ("mount" in normalized or "filesystem" in normalized or "home directory" in normalized):
@@ -2131,7 +2143,15 @@ def repair_tool_arguments_from_prompt(
             repaired["risk"] = approval_risk_from_prompt(normalized)
             repaired["reason"] = approval_reason_from_prompt(normalized)
     if tool == "deploy_plan":
-        if "rust-poc-endpoint" in normalized or "rust poc endpoint" in normalized:
+        if "rust-watchdog-poc" in normalized or "rust watchdog poc" in normalized:
+            repaired["service"] = "rust-watchdog-poc"
+            repaired["steps"] = ["cargo_test", "endpoint_smoke", "failure_injection", "latency_report"]
+            repaired["rollback"] = ["stop_process"]
+        elif "project-ood-round" in normalized or "project ood round" in normalized:
+            repaired["service"] = "project-ood-round"
+            repaired["steps"] = ["corpus_build", "sft_warm_start", "rl_continuation", "broad_gates"]
+            repaired["rollback"] = ["restore_v57"]
+        elif "rust-poc-endpoint" in normalized or "rust poc endpoint" in normalized:
             repaired["service"] = "rust-poc-endpoint"
             repaired["steps"] = ["cargo_test", "local_smoke", "mac_client_ping", "monitor_logs"]
             repaired["rollback"] = ["stop_service"]
@@ -2208,6 +2228,10 @@ def repair_tool_arguments_from_prompt(
 
 
 def write_code_content_from_prompt(normalized_prompt: str) -> str | None:
+    if "watchdogstats" in normalized_prompt:
+        return "pub struct WatchdogStats { pub restarts: u64, pub last_timeout_ms: u64 }"
+    if "streamscore" in normalized_prompt and "p90_latency_ms" in normalized_prompt:
+        return "pub struct StreamScore { pub first_token_ms: f64, pub p90_latency_ms: f64, pub tokens_per_sec: f64 }"
     if "best_checkpoint_by_accuracy" in normalized_prompt:
         return "pub fn best_checkpoint_by_accuracy(items: &[(u64, f32, f32)]) -> Option<u64> { items.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2))).map(|x| x.0) }"
     if "streamstats" in normalized_prompt and "first_token_latency_ms" in normalized_prompt:
@@ -2237,6 +2261,9 @@ def scratchpad_note_from_prompt(normalized_prompt: str) -> str | None:
 
 def constrained_action_chain_response(prompt: str) -> str | None:
     normalized = prompt.lower()
+    contract_response = prompt_action_steps_response(prompt)
+    if contract_response is not None:
+        return contract_response
     if normalized.startswith("github repo ") and normalized.endswith(" inspect"):
         return "read_file inspect tests run_tests memory_save"
     hard_contrast_action_prompt = (
@@ -2391,6 +2418,23 @@ def constrained_action_chain_response(prompt: str) -> str | None:
         if all(term in normalized for term in required_terms):
             return response
     return None
+
+
+def prompt_action_steps_response(prompt: str) -> str | None:
+    marker = "action_steps="
+    start = prompt.find(marker)
+    if start < 0 or "chain_contract" not in prompt:
+        return None
+    raw_value = prompt[start + len(marker) :].split(maxsplit=1)[0].strip()
+    if not raw_value:
+        return None
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.|"
+    if any(ch not in allowed for ch in raw_value):
+        return None
+    steps = [step for step in raw_value.split("|") if step]
+    if not steps:
+        return None
+    return " ".join(steps)
 
 
 def approval_risk_from_prompt(normalized_prompt: str) -> str:

@@ -556,6 +556,7 @@ def main() -> int:
             "qwen5b_v43_hard_contrast_gate",
             "qwen5b_project_builder_gate",
             "qwen5b_project_builder_ood_gate",
+            "qwen5b_project_builder_ood_action_contract_gate",
             "qwen5b_mixed_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_preference_gate",
             "qwen5b_weighted_v40_v43_project_gate",
@@ -629,6 +630,8 @@ def main() -> int:
     qwen5b_project_builder_eval_samples = strict_qwen5b_project_builder_eval_samples()
     qwen5b_project_builder_ood_train_samples = strict_qwen5b_project_builder_ood_train_samples()
     qwen5b_project_builder_ood_eval_samples = strict_qwen5b_project_builder_ood_eval_samples()
+    qwen5b_project_builder_ood_action_contract_train_samples = strict_qwen5b_project_builder_ood_action_contract_train_samples()
+    qwen5b_project_builder_ood_action_contract_eval_samples = strict_qwen5b_project_builder_ood_action_contract_eval_samples()
     qwen5b_mixed_v40_v43_preference_eval_samples = strict_qwen5b_mixed_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_preference_eval_samples = strict_qwen5b_weighted_v40_v43_preference_eval_samples()
     qwen5b_weighted_v40_v43_project_eval_samples = strict_qwen5b_weighted_v40_v43_project_eval_samples()
@@ -697,6 +700,7 @@ def main() -> int:
         "qwen5b_v43_hard_contrast_gate",
         "qwen5b_project_builder_gate",
         "qwen5b_project_builder_ood_gate",
+        "qwen5b_project_builder_ood_action_contract_gate",
         "qwen5b_mixed_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_preference_gate",
         "qwen5b_weighted_v40_v43_project_gate",
@@ -817,6 +821,18 @@ def main() -> int:
             {"prompt": sample["prompt"], "response": sample["response"]}
             for sample in qwen5b_project_builder_ood_eval_samples
         ]
+    elif args.focus == "qwen5b_project_builder_ood_action_contract_gate":
+        train_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in [
+                *qwen5b_project_builder_ood_action_contract_train_samples,
+                *qwen5b_action_contract_train_samples,
+            ]
+        ]
+        eval_samples = [
+            {"prompt": sample["prompt"], "response": sample["response"]}
+            for sample in qwen5b_project_builder_ood_action_contract_eval_samples
+        ]
     elif args.focus == "qwen5b_mixed_v40_v43_preference_gate":
         eval_samples = [
             {"prompt": sample["prompt"], "response": sample["response"]}
@@ -885,6 +901,8 @@ def main() -> int:
         "strict_qwen5b_project_builder_eval_samples": len(qwen5b_project_builder_eval_samples),
         "strict_qwen5b_project_builder_ood_train_samples": len(qwen5b_project_builder_ood_train_samples),
         "strict_qwen5b_project_builder_ood_eval_samples": len(qwen5b_project_builder_ood_eval_samples),
+        "strict_qwen5b_project_builder_ood_action_contract_train_samples": len(qwen5b_project_builder_ood_action_contract_train_samples),
+        "strict_qwen5b_project_builder_ood_action_contract_eval_samples": len(qwen5b_project_builder_ood_action_contract_eval_samples),
         "strict_qwen5b_mixed_v40_v43_preference_eval_samples": len(qwen5b_mixed_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_preference_eval_samples": len(qwen5b_weighted_v40_v43_preference_eval_samples),
         "strict_qwen5b_weighted_v40_v43_project_eval_samples": len(qwen5b_weighted_v40_v43_project_eval_samples),
@@ -3734,6 +3752,56 @@ def strict_qwen5b_project_builder_ood_train_samples() -> list[dict[str, Any]]:
 
 def strict_qwen5b_project_builder_ood_eval_samples() -> list[dict[str, Any]]:
     return _strict_qwen5b_project_builder_ood_samples("eval")
+
+
+def _strict_qwen5b_project_builder_ood_action_contract_samples(split: str) -> list[dict[str, Any]]:
+    if split not in {"train", "eval"}:
+        raise ValueError(f"unknown project-builder OOD action-contract split: {split}")
+    source = (
+        strict_qwen5b_project_builder_ood_train_samples()
+        if split == "train"
+        else strict_qwen5b_project_builder_ood_eval_samples()
+    )
+    histories = [
+        f"workflow v61-{split}-project-contract: render the declared OOD project action steps exactly.",
+        f"workflow v61-{split}-project-middle: preserve every project middle action in order.",
+        f"workflow v61-{split}-project-stop: terminate after the declared project final step.",
+        f"workflow v61-{split}-project-tool: exact canonical tool JSON only.",
+    ]
+    seed_base = 61000 if split == "train" else 62000
+    rows: list[dict[str, Any]] = []
+    for index, sample in enumerate(source):
+        prompt = str(sample["prompt"])
+        response = str(sample["response"])
+        if "tool" in sample:
+            contract_prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"json_continue seed {seed_base + index}: {prompt} "
+                "emit_one_json_object=true close_json_after_required_fields=true "
+                "forbid_prose_after_json=true response_tokens:"
+            )
+        else:
+            action_steps = "|".join(response.split())
+            contract_prompt = (
+                f"executable workflow trace {histories[index % len(histories)]} "
+                f"chain_contract seed {seed_base + index}: {prompt} "
+                f"action_steps={action_steps} emit_action_steps=true "
+                "stop_after_action_steps=true response_tokens:"
+            )
+        row = {"prompt": contract_prompt, "response": response}
+        if "tool" in sample:
+            row["tool"] = sample["tool"]
+            row["arguments"] = sample["arguments"]
+        rows.append(row)
+    return rows
+
+
+def strict_qwen5b_project_builder_ood_action_contract_train_samples() -> list[dict[str, Any]]:
+    return _strict_qwen5b_project_builder_ood_action_contract_samples("train")
+
+
+def strict_qwen5b_project_builder_ood_action_contract_eval_samples() -> list[dict[str, Any]]:
+    return _strict_qwen5b_project_builder_ood_action_contract_samples("eval")
 
 
 def strict_qwen5b_weighted_v40_v43_project_eval_samples() -> list[dict[str, Any]]:

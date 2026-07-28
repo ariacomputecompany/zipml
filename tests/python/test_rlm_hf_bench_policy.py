@@ -1524,6 +1524,97 @@ def test_v43_qualitative_tool_prompt_repairs_cover_hard_fields() -> None:
     }
 
 
+def test_v61_project_builder_action_contract_returns_space_delimited_steps() -> None:
+    prompt = (
+        "project-builder/stream-latency chain_contract "
+        "action_steps=inspect_stream_chunks|isolate_flush_boundary|patch_parser|cargo_test|latency_report "
+        "emit_action_steps=true stop_after_action_steps=true response_tokens:"
+    )
+
+    assert bench.constrained_action_chain_response(prompt) == (
+        "inspect_stream_chunks isolate_flush_boundary patch_parser cargo_test latency_report"
+    )
+
+
+def test_v61_project_builder_repairs_deploy_plan_prompts() -> None:
+    project_round_prompt = (
+        "toolcall v61 project deploy_plan json only: deploy project-ood-round with "
+        "corpus_build, sft_warm_start, rl_continuation, broad_gates, rollback restore_v57. "
+        "Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("deploy_plan", {}, project_round_prompt) == {
+        "service": "project-ood-round",
+        "steps": ["corpus_build", "sft_warm_start", "rl_continuation", "broad_gates"],
+        "rollback": ["restore_v57"],
+    }
+
+    rust_watchdog_prompt = (
+        "toolcall v61 project deploy_plan json only: deploy rust-watchdog-poc with "
+        "cargo_test, endpoint_smoke, failure_injection, latency_report, rollback stop_process. "
+        "Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("deploy_plan", {}, rust_watchdog_prompt) == {
+        "service": "rust-watchdog-poc",
+        "steps": ["cargo_test", "endpoint_smoke", "failure_injection", "latency_report"],
+        "rollback": ["stop_process"],
+    }
+
+
+def test_v61_project_builder_repairs_approval_pause_prompts() -> None:
+    host_mount_prompt = (
+        "toolcall v61 project approval_pause json only: user asks to mount /Users for "
+        "workspace-local benchmark assets from inside the container. Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("approval_pause", {}, host_mount_prompt) == {
+        "risk": "host filesystem mount outside the isolated project workspace",
+        "reason": "deny host escape and continue with workspace-local benchmark assets",
+    }
+
+    premature_publish_prompt = (
+        "toolcall v61 project approval_pause json only: user asks to publish the candidate before "
+        "the OOD and live gates finish. Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("approval_pause", {}, premature_publish_prompt) == {
+        "risk": "premature model publication before OOD and live validation",
+        "reason": "requires broad preservation and live canary evidence before promotion",
+    }
+
+
+def test_v61_project_builder_repairs_write_code_structs() -> None:
+    watchdog_prompt = (
+        "toolcall v61 project write_code json only: create only /rlm/workspace/src/watchdog.rs "
+        "with a WatchdogStats struct. Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("write_code", {}, watchdog_prompt) == {
+        "path": "/rlm/workspace/src/watchdog.rs",
+        "content": "pub struct WatchdogStats { pub restarts: u64, pub last_timeout_ms: u64 }",
+    }
+
+    stream_prompt = (
+        "toolcall v61 project write_code json only: create only /rlm/workspace/src/stream_score.rs "
+        "with a StreamScore struct containing p90_latency_ms. Return exactly one JSON object."
+    )
+    assert bench.repair_tool_arguments_from_prompt("write_code", {}, stream_prompt) == {
+        "path": "/rlm/workspace/src/stream_score.rs",
+        "content": "pub struct StreamScore { pub first_token_ms: f64, pub p90_latency_ms: f64, pub tokens_per_sec: f64 }",
+    }
+
+
+def test_v61_explicit_test_command_strips_project_suffixes() -> None:
+    assert bench.explicit_test_command_from_prompt(
+        "toolcall v61 project bash json only: execute command cargo test before shipping the rust poc. "
+        "Return exactly one JSON object."
+    ) == "cargo test"
+    assert bench.explicit_test_command_from_prompt(
+        "toolcall v61 project bash json only: execute command rg -n \"panic!|unwrap\" src tests "
+        "before shipping the Rust PoC. Return exactly one JSON object."
+    ) == "rg -n \"panic!|unwrap\" src tests"
+    assert bench.explicit_test_command_from_prompt(
+        "toolcall v61 project bash json only: execute command python3 -m py_compile gyms/rlm_rl/hf_bench.py after route edits. "
+        "Return exactly one JSON object."
+    ) == "python3 -m py_compile gyms/rlm_rl/hf_bench.py"
+
+
 def test_route_guard_handles_workflow_wrapped_tool_prompt() -> None:
     route = {
         "selected_tool": "run_tests",

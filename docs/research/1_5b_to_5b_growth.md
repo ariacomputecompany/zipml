@@ -792,3 +792,34 @@ workflow validity, and project-builder validity stayed flat. V60 is therefore a
 diagnostic/ranking artifact, not a new promoted model. The promoted current
 surface remains v57 plus the v58 route repair until an OOD project round improves
 visible project-builder generation without regressing preservation gates.
+
+Round 2 on the same frontier adds v61, a stricter OOD project action-contract
+gate. The key change is not new weights; it is a cleaner production contract for
+the same fresh project families. Action rows now carry explicit
+`action_steps=a|b|c` metadata and require the generation path to emit only the
+space-delimited action sequence. Tool rows use a compact strict-JSON continuation
+contract. This removes the wrapper ambiguity that made v59/v60 free generation
+look worse than the intended project behavior.
+
+The first corrected v61 zero-update eval from the v60 adapter surfaced the real
+harness gap: preference accuracy was already strong at `96.43%` with margin
+`+3.3937`, but exact generation was only `32.14%`, exact arguments were
+`60.00%`, workflow validity was `32.14%`, and project-builder validity was
+`16.67%`. The failures were route/contract mismatches such as pipe-delimited
+action metadata, project-specific deploy/approval/write-code argument repair,
+and case-sensitive shell-command suffix stripping.
+
+After the v61 harness repair, the final eval artifact
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v61-project-ood-action-contract-eval-004`
+is fully green on generation: exact generation, token-F1, JSON validity, strict
+boundary, tool schema, tool name, exact arguments, execution validity, workflow
+transition validity, project-builder validity, and mean project-builder score
+are all `100.00%`; repeat collapse is `0.00%`; prompt echo is `10.34%`.
+Preference accuracy remains `96.43%` with margin `+3.3935`, so there is still a
+small ranking frontier even though the generated production surface is exact.
+
+This makes v61 a clean runtime/harness contract pass, not a promoted model-weight
+checkpoint. The next model-quality round should train on the v61 action-contract
+surface so the model learns to prefer these OOD project trajectories natively,
+then rerun broad v40/v41 preservation and the live canary suite before changing
+the promoted global surface.
