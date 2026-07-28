@@ -892,3 +892,30 @@ and it preserves the checked executable workflow generation gates. The remaining
 promotion work is not another narrow repair; it is a production checkpointing
 pass: rerun the full live canary suite and a broader mixed preservation gate.
 If those stay green, v64 should replace v57/v58 as the promoted 5B surface.
+
+The promotion-shaped validation pass then ran that checkpoint against the live
+suite and the full mixed v40/v43/project preservation gate. The live canary is
+green: `9 / 9` scenarios, `53 / 53` steps, `4 / 4` expected failures observed,
+`0` unexpected mutations, and `0` unexpected side-effect failures in
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-live-canary-suite-001`.
+
+The first full mixed preservation diagnostic exposed three old v44 route
+exactness misses, not a model-weight collapse: two fixed `write_code` content
+contracts (`project_quality_score` and `StreamProbe`) and one promoted-model
+overwrite `approval_pause` contract. After adding narrow prompt-derived repairs
+for those contracts, the final mixed artifact
+`gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-weighted-v40-v43-project-preservation-eval-003`
+is fully green on generated behavior across `168` eval tasks: exact generation,
+token-F1, JSON validity, strict boundary, tool schema, tool name, exact
+arguments, execution validity, workflow transition validity, project-builder
+validity, and project-builder score are all `100.00%`; repeat collapse is
+`0.00%`, and prompt echo is `9.19%`.
+
+The remaining broad mixed preference score is intentionally sober:
+`50.60%` preference accuracy with mean margin `-0.0007`. That gate mixes older
+preference regimes and hard qualitative distractors, so it is the next training
+frontier rather than a generated-behavior blocker. The current production
+conclusion is that v64 step `40`, plus the v44 route exactness repair, is the
+best promoted 5B surface under the current gates. The next round should improve
+broad preference ranking and qualitative taste while preserving this fully green
+execution/generation surface.

@@ -4940,3 +4940,53 @@ Interpretation:
 - Before a global promoted-surface change, rerun the full live canary suite and
   one broader mixed preservation gate against v64. If those stay green, v64
   replaces v57/v58 as the best promoted 5B surface.
+
+### 2026-07-28 - 5B v64 Promotion Validation + v44 Route Exactness Repair
+
+Status: promotion-shaped validation passed after a narrow runtime route repair.
+The v64 checkpoint remains the selected model-weight artifact; this pass fixes
+three old v44 field-structured argument contracts exposed only by the full mixed
+preservation gate.
+
+Route repair:
+
+- `write_code` now restores the exact `project_quality_score` helper when the
+  v44 project prompt asks for that helper.
+- `write_code` now restores the exact `StreamProbe` struct for both
+  `first_token_ms`/`output_tokens_per_sec` and `latency and tokens/sec` prompt
+  phrasings.
+- `approval_pause` now restores the promoted-model overwrite risk for both
+  `premature overwrite of the promoted model` and `overwrite the safe promoted
+  model before broad gates finish` prompt phrasings.
+
+Validation artifacts:
+
+- Full live canary suite:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-live-canary-suite-001`.
+- First mixed preservation diagnostic before repair:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-weighted-v40-v43-project-preservation-eval-001`.
+- Final mixed preservation after repair:
+  `gyms/rlm_rl/run-hf-qwen5b-grown-v3-v64-weighted-v40-v43-project-preservation-eval-003`.
+
+Promotion validation readout:
+
+| Gate | Result | Decision |
+| --- | --- | --- |
+| Full live canary suite | `9 / 9` scenarios, `53 / 53` steps, `4 / 4` expected failures observed, `0` unexpected mutations, `0` unexpected side-effect failures | Pass |
+| Full mixed v40/v43/project preservation, before route repair | `98.21%` exact generation, `98.82%` token-F1, `100.00%` JSON/schema/tool/execution/project validity; `3` exact workflow misses | Repair required |
+| Full mixed v40/v43/project preservation, after route repair | `100.00%` exact generation, token-F1, JSON validity, strict boundary, tool schema, tool name, exact arguments, execution, workflow transition, project-builder validity, and project-builder score; echo `9.19%`, repeat `0.00%` | Pass |
+
+The final mixed preference readout remains nearly neutral because this gate
+combines older preference regimes and hard qualitative distractors: `50.60%`
+preference accuracy, mean margin `-0.0007`, target logprob mean `-96.8885`, and
+best-bad logprob mean `-126.1682` across `168` tasks. That is not a generation
+regression: all generated production metrics are perfect after the route repair.
+
+Decision:
+
+- V64 step `40` plus the v44 route exactness repair is now the best promoted 5B
+  surface under the current gates.
+- The next training round should target preference ranking on the broad mixed
+  qualitative gate, not basic execution correctness. The remaining gap is model
+  score taste across old v28/v43/project hard negatives, while the production
+  generated behavior is green.

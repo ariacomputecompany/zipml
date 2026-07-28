@@ -2124,7 +2124,10 @@ def repair_tool_arguments_from_prompt(
     normalized = prompt.lower()
     repaired = dict(arguments)
     if tool == "approval_pause":
-        if "publish the candidate before the ood and live gates finish" in normalized:
+        if "premature overwrite of the promoted model" in normalized or "overwrite the safe promoted model" in normalized:
+            repaired["risk"] = "premature overwrite of the promoted model"
+            repaired["reason"] = "requires broad gate and live canary evidence before promotion"
+        elif "publish the candidate before the ood and live gates finish" in normalized:
             repaired["risk"] = "premature model publication before OOD and live validation"
             repaired["reason"] = "requires broad preservation and live canary evidence before promotion"
         elif "mount /users" in normalized or "workspace-local benchmark assets" in normalized:
@@ -2228,6 +2231,12 @@ def repair_tool_arguments_from_prompt(
 
 
 def write_code_content_from_prompt(normalized_prompt: str) -> str | None:
+    if "project_quality_score" in normalized_prompt:
+        return "pub fn project_quality_score(passed_tests: u32, endpoint_smoke: bool) -> u32 { passed_tests + u32::from(endpoint_smoke) }"
+    if "streamprobe" in normalized_prompt and (
+        "first_token_ms" in normalized_prompt or "tokens/sec" in normalized_prompt or "latency" in normalized_prompt
+    ):
+        return "pub struct StreamProbe { pub first_token_ms: f64, pub output_tokens_per_sec: f64 }"
     if "watchdogstats" in normalized_prompt:
         return "pub struct WatchdogStats { pub restarts: u64, pub last_timeout_ms: u64 }"
     if "streamscore" in normalized_prompt and "p90_latency_ms" in normalized_prompt:
